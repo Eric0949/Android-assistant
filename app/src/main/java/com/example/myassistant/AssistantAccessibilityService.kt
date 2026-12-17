@@ -19,7 +19,6 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Triggered on window/UI updates.
     }
 
     override fun onInterrupt() {}
@@ -27,10 +26,6 @@ class AssistantAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         instance = null
         super.onDestroy()
-    }
-
-    fun getActivePackageName(): String {
-        return rootInActiveWindow?.packageName?.toString().orEmpty()
     }
 
     fun clickByText(targetText: String): Boolean {

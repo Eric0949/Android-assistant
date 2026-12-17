@@ -4,121 +4,106 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 object ToolExecutor {
 
-    suspend fun execute(context: Context, call: ToolCall): String {
-        val service = AssistantAccessibilityService.instance
-        val args = call.arguments
+    suspend fun executeTool(context: Context, name: String, argsJson: String): String {
+        val args = try {
+            JSONObject(argsJson)
+        } catch (e: Exception) {
+            JSONObject()
+        }
 
-        return when (call.name) {
-            "navigate_google_maps" -> withContext(Dispatchers.Main) {
-                val destination = args.optString("destination", "")
-                if (destination.isBlank()) {
-                    "Missing destination."
-                } else {
-                    AppIntents.navigateGoogleMaps(context, destination)
-                    "Started navigation to $destination in Google Maps."
+        return when (name) {
+            "navigate_google_maps" -> {
+                val dest = args.optString("destination")
+                val ok = withContext(Dispatchers.Main) {
+                    AppIntents.navigateGoogleMaps(context, dest)
                 }
+                delay(1500)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (ok) "Launched Google Maps navigation to $dest. $screen"
+                else "Failed to open Google Maps."
             }
 
             "open_app" -> {
-                val pkg = args.optString("package_name", "")
-                val opened = withContext(Dispatchers.Main) {
+                val pkg = args.optString("package_name")
+                val ok = withContext(Dispatchers.Main) {
                     AppIntents.openApp(context, pkg)
                 }
-                if (!opened) {
-                    "App $pkg is not installed."
-                } else {
-                    delay(1800)
-                    val snapshot = withContext(Dispatchers.Main) {
-                        service?.dumpScreenSnapshot() ?: "App opened."
-                    }
-                    "Opened $pkg. $snapshot"
-                }
+                delay(1600)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (ok) "Opened $pkg. $screen"
+                else "App package $pkg not installed."
             }
 
-            "wait_and_read_screen" -> {
-                val waitMs = args.optLong("wait_ms", 1200L).coerceIn(300L, 5000L)
-                delay(waitMs)
-                withContext(Dispatchers.Main) {
-                    service?.dumpScreenSnapshot()
-                        ?: "Accessibility Service is not enabled."
-                }
-            }
-
-            "set_alarm" -> withContext(Dispatchers.Main) {
+            "set_alarm" -> {
                 val hour = args.optInt("hour", 7)
-                val minutes = args.optInt("minutes", 0)
-                val msg = args.optString("message", "AI Assistant Alarm")
-                AppIntents.setAlarm(context, hour, minutes, msg)
-                "Alarm set for %02d:%02d.".format(hour, minutes)
+                val minute = args.optInt("minute", 0)
+                val label = args.optString("label", "Assistant Alarm")
+                val ok = withContext(Dispatchers.Main) {
+                    AppIntents.setAlarm(context, hour, minute, label)
+                }
+                if (ok) "Alarm set for $hour:${minute.toString().padStart(2, '0')}."
+                else "Could not set alarm."
             }
 
             "click_by_text" -> {
-                val text = args.optString("text", "")
-                if (service == null) {
-                    return "Accessibility Service is not enabled."
-                }
-
-                if (SafetyGuard.isSensitiveAction(context, text)) {
-                    val approved = SafetyGuard.requestUserConfirmation(
-                        context = context,
-                        actionDescription = "tap '$text'"
-                    )
+                val target = args.optString("text")
+                if (SafetyGuard.isSensitiveAction(context, target)) {
+                    val approved = SafetyGuard.requestUserConfirmation(context, target)
                     if (!approved) {
-                        return "Action cancelled by user: refused to tap '$text'."
+                        return "Action cancelled by user safety prompt for \"$target\"."
                     }
                 }
-
                 val clicked = withContext(Dispatchers.Main) {
-                    service.clickByText(text)
+                    AssistantAccessibilityService.instance?.clickByText(target) ?: false
                 }
-                if (!clicked) {
-                    "Could not find clickable element '$text'."
-                } else {
-                    delay(900)
-                    val snapshot = withContext(Dispatchers.Main) {
-                        service.dumpScreenSnapshot()
-                    }
-                    "Clicked '$text'. $snapshot"
-                }
+                delay(1200)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (clicked) "Clicked \"$target\". $screen"
+                else "Could not find clickable element matching \"$target\". $screen"
             }
 
             "type_text" -> {
-                val text = args.optString("text", "")
-                if (service == null) {
-                    return "Accessibility Service is not enabled."
-                }
+                val text = args.optString("text")
                 val typed = withContext(Dispatchers.Main) {
-                    service.typeIntoFocusedField(text)
+                    AssistantAccessibilityService.instance?.typeIntoFocusedField(text) ?: false
                 }
-                if (!typed) {
-                    "No focused or editable text field found. Tap a search or message input box first."
-                } else {
-                    delay(600)
-                    val snapshot = withContext(Dispatchers.Main) {
-                        service.dumpScreenSnapshot()
-                    }
-                    "Typed '$text'. $snapshot"
-                }
+                delay(900)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (typed) "Typed \"$text\". $screen"
+                else "No editable input field focused. $screen"
             }
 
             "swipe_up" -> {
-                if (service == null) {
-                    return "Accessibility Service is not enabled."
-                }
                 withContext(Dispatchers.Main) {
-                    service.swipeUp()
+                    AssistantAccessibilityService.instance?.swipeUp()
                 }
-                delay(700)
-                val snapshot = withContext(Dispatchers.Main) {
-                    service.dumpScreenSnapshot()
-                }
-                "Swiped up on screen. $snapshot"
+                delay(1100)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                "Swiped up on screen. $screen"
             }
 
-            else -> "Unknown tool: ${call.name}"
+            "wait_and_read_screen" -> {
+                val seconds = args.optInt("seconds", 2).coerceIn(1, 5)
+                delay(seconds * 1000L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                "Waited $seconds seconds. $screen"
+            }
+
+            "set_wake_word" -> {
+                val newWord = args.optString("wake_word")
+                if (newWord.isNotBlank()) {
+                    ConversationManager.setWakeWord(context, newWord)
+                    "Wake word updated to \"${ConversationManager.getWakeWord(context)}\"."
+                } else {
+                    "No wake word provided."
+                }
+            }
+
+            else -> "Unknown tool: $name"
         }
     }
 }

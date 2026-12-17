@@ -3,103 +3,75 @@ package com.example.myassistant
 import android.app.AlertDialog
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.WindowManager
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 
 object SafetyGuard {
 
-    private const val PREFS_NAME = "assistant_prefs"
-    private const val KEY_SENSITIVE_KEYWORDS = "sensitive_keywords"
+    private const val PREFS_NAME = "safety_prefs"
+    private const val KEY_WORDS = "sensitive_keywords"
 
-    val defaultKeywords = listOf(
-        "send",
-        "pay",
-        "delete",
-        "remove",
-        "purchase",
-        "buy",
-        "transfer",
-        "confirm",
-        "post",
-        "call",
-        "submit"
+    val DEFAULT_KEYWORDS = listOf(
+        "send", "pay", "delete", "remove", "purchase",
+        "buy", "transfer", "confirm", "post", "call", "submit"
     )
 
     fun getKeywords(context: Context): List<String> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_SENSITIVE_KEYWORDS, null)
-        return if (saved == null) {
-            defaultKeywords
-        } else {
-            saved.split(",")
-                .map { it.trim().lowercase() }
-                .filter { it.isNotEmpty() }
-        }
+        val raw = prefs.getString(KEY_WORDS, null) ?: return DEFAULT_KEYWORDS
+        return raw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
     }
 
-    fun saveKeywords(context: Context, keywords: List<String>) {
-        val cleaned = keywords
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_SENSITIVE_KEYWORDS, cleaned.joinToString(",")).apply()
+    fun saveKeywords(context: Context, words: List<String>) {
+        val cleaned = words.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_WORDS, cleaned.joinToString(","))
+            .apply()
     }
 
-    fun resetToDefaults(context: Context): List<String> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().remove(KEY_SENSITIVE_KEYWORDS).apply()
-        return defaultKeywords
+    fun resetToDefaults(context: Context) {
+        saveKeywords(context, DEFAULT_KEYWORDS)
     }
 
-    fun isSensitiveAction(context: Context, targetLabel: String): Boolean {
-        val lower = targetLabel.trim().lowercase()
-        val activeKeywords = getKeywords(context)
-        return activeKeywords.any { keyword ->
-            lower == keyword || lower.contains(keyword)
-        }
+    fun isSensitiveAction(context: Context, buttonText: String): Boolean {
+        val lower = buttonText.trim().lowercase()
+        return getKeywords(context).any { kw -> lower == kw || lower.contains(kw) }
     }
 
-    suspend fun requestUserConfirmation(
-        context: Context,
-        actionDescription: String
-    ): Boolean = withContext(Dispatchers.Main) {
+    suspend fun requestUserConfirmation(context: Context, actionLabel: String): Boolean {
         if (!Settings.canDrawOverlays(context)) {
-            return@withContext false
+            return false
         }
+        return suspendCancellableCoroutine { continuation ->
+            Handler(Looper.getMainLooper()).post {
+                val dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Confirm Assistant Action")
+                    .setMessage("Allow assistant to tap \"$actionLabel\"?")
+                    .setCancelable(false)
+                    .setPositiveButton("Allow") { d, _ ->
+                        d.dismiss()
+                        if (continuation.isActive) continuation.resume(true)
+                    }
+                    .setNegativeButton("Cancel") { d, _ ->
+                        d.dismiss()
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                    .create()
 
-        suspendCancellableCoroutine { continuation ->
-            val dialog = AlertDialog.Builder(context, android.R.style.Theme_Material_Light_Dialog_Alert)
-                .setTitle("Confirm Assistant Action")
-                .setMessage("Allow MyAndroidAssistant to $actionDescription?")
-                .setCancelable(false)
-                .setPositiveButton("Allow") { d, _ ->
-                    d.dismiss()
-                    if (continuation.isActive) continuation.resume(true)
+                val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
                 }
-                .setNegativeButton("Cancel") { d, _ ->
-                    d.dismiss()
-                    if (continuation.isActive) continuation.resume(false)
-                }
-                .create()
-
-            val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
+                dialog.window?.setType(windowType)
+                dialog.show()
             }
-            dialog.window?.setType(windowType)
-
-            continuation.invokeOnCancellation {
-                if (dialog.isShowing) dialog.dismiss()
-            }
-
-            dialog.show()
         }
     }
 }

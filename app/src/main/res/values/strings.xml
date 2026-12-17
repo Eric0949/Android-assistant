@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">MyAndroidAssistant</string>
-    <string name="accessibility_service_description">Allows MyAndroidAssistant to read screen elements and perform taps, text input, and gestures across apps.</string>
+    <string name="accessibility_service_description">Allows MyAndroidAssistant to read screen elements and interact with apps like Maps, Messenger, and TikTok.</string>
 </resources>

@@ -7,17 +7,18 @@ import android.provider.AlarmClock
 
 object AppIntents {
 
-    const val PKG_GOOGLE_MAPS = "com.google.android.apps.maps"
-    const val PKG_MESSENGER = "com.facebook.orca"
-    const val PKG_TIKTOK = "com.zhiliaoapp.musically"
-
-    fun navigateGoogleMaps(context: Context, destination: String) {
-        val uri = Uri.parse("google.navigation:q=${Uri.encode(destination)}")
-        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-            setPackage(PKG_GOOGLE_MAPS)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun navigateGoogleMaps(context: Context, destination: String): Boolean {
+        return try {
+            val uri = Uri.parse("google.navigation:q=${Uri.encode(destination)}")
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.google.android.apps.maps")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            false
         }
-        context.startActivity(intent)
     }
 
     fun openApp(context: Context, packageName: String): Boolean {
@@ -31,14 +32,19 @@ object AppIntents {
         }
     }
 
-    fun setAlarm(context: Context, hour: Int, minutes: Int, message: String = "AI Assistant Alarm") {
-        val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-            putExtra(AlarmClock.EXTRA_HOUR, hour)
-            putExtra(AlarmClock.EXTRA_MINUTES, minutes)
-            putExtra(AlarmClock.EXTRA_MESSAGE, message)
-            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun setAlarm(context: Context, hour: Int, minutes: Int, label: String): Boolean {
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, hour)
+                putExtra(AlarmClock.EXTRA_MINUTES, minutes)
+                putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            false
         }
-        context.startActivity(alarmIntent)
     }
 }
