@@ -198,7 +198,7 @@ class LlmClient(
 
     private fun sanitizeForSpeech(text: String): String {
         return text
-            .replace(Regex("```[\s\S]*?```"), "")
+            .replace(Regex("```[\s\(\S\)]*?```"), "")
             .replace("*", "")
             .replace("#", "")
             .trim()
