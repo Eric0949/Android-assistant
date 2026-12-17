@@ -17,7 +17,7 @@ class LlmClient(
 
     companion object {
         private const val PREFS_NAME = "llm_prefs"
-        const val DEFAULT_BASE_URL = "https://googleapis.com"
+        const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
         const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
         private val conversationHistory = mutableListOf<JSONObject>()
@@ -197,8 +197,9 @@ class LlmClient(
     }
 
     private fun sanitizeForSpeech(text: String): String {
+        val codeFence = "\u0060\u0060\u0060"
         return text
-            .replace(Regex("```.*?```", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("$codeFence.*?$codeFence", RegexOption.DOT_MATCHES_ALL), "")
             .replace("*", "")
             .replace("#", "")
             .trim()
@@ -248,4 +249,3 @@ class LlmClient(
                     "Set an alarm on the device clock.",
                     JSONObject()
                         .put("hour", intProp("Hour in 24-hour format (0-23)"))
-                        .put("minute", intProp("Minute (0-59)"))
