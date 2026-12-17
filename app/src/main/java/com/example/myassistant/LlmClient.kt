@@ -197,11 +197,10 @@ class LlmClient(
     }
 
     private fun sanitizeForSpeech(text: String): String {
-        val codeFence = "\u0060\u0060\u0060"
         return text
-            .replace(Regex("$codeFence.*?$codeFence", RegexOption.DOT_MATCHES_ALL), "")
             .replace("*", "")
             .replace("#", "")
+            .replace("`", "")
             .trim()
             .ifEmpty { "Done." }
     }
@@ -249,3 +248,5 @@ class LlmClient(
                     "Set an alarm on the device clock.",
                     JSONObject()
                         .put("hour", intProp("Hour in 24-hour format (0-23)"))
+                        .put("minute", intProp("Minute (0-59)"))
+                        .put("label", strProp("Alarm label")),
