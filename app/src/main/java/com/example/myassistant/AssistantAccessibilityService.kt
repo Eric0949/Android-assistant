@@ -103,7 +103,7 @@ class AssistantAccessibilityService : AccessibilityService() {
                 if (node.isClickable) tags.add("clickable")
                 if (node.isEditable) tags.add("editable")
                 val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
-                items.add(""$label"$suffix")
+                items.add("\"$label\"$suffix")
             }
             for (i in 0 until node.childCount) {
                 traverse(node.getChild(i))
