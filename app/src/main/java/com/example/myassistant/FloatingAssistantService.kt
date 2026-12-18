@@ -399,10 +399,5 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
-```[cite: 1]
-
-### What was fixed
-* **`catch (: Exception)` → `catch (_: Exception)`**: Two `catch` blocks in `onDestroy()` were missing the `_` wildcard[cite: 1].
-* **Indentation & braces**: Restored proper formatting from `processUserQuery` through `onBind` so the file compiles cleanly[cite: 1].
 
 If you hit another compiler error from GitHub Actions, paste the error lines here and I'll track down the next one.
