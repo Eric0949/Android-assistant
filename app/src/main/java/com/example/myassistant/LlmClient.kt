@@ -42,9 +42,11 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
     ): String = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) return@withContext "Please add your API key in API Settings first."
 
+        val agent = AgentRouter.selectAgentForQuery(userPrompt)
         val memBlock = MemoryStore.buildPromptMemoryBlock(context)
-        val sysPrompt = "You are a fast, natural Siri-style Android assistant. Understand English, Tagalog, and Taglish. " +
-            "Reply in 1 short sentence (no markdown). Use tools to control apps, media, Maps, or memory. " +
+        val sysPrompt = "${agent.focusPrompt} Understand English, Tagalog, and Taglish. " +
+            "Reply in 1-2 short spoken sentences (no markdown). " +
+            "Proactively call remember_fact when learning user habits or contacts. " +
             "$memBlock Context: $screenContext"
 
         history.add(JSONObject().put("role", "user").put("content", userPrompt))
@@ -54,7 +56,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             put(JSONObject().put("role", "system").put("content", sysPrompt))
             history.forEach { put(it) }
         }
-        val tools = buildToolsSchema()
+        val tools = buildToolsSchema(agent.allowedTools)
 
         for (step in 0 until 8) {
             val res = postFast(messages, tools) ?: return@withContext "Server busy, try again."
@@ -116,14 +118,14 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         return null
     }
 
-    private fun buildToolsSchema(): JSONArray {
+    private fun buildToolsSchema(allowedTools: Set<String> = emptySet()): JSONArray {
         fun t(n: String, d: String, p: JSONObject, r: List<String>) = JSONObject().put("type", "function")
             .put("function", JSONObject().put("name", n).put("description", d)
                 .put("parameters", JSONObject().put("type", "object").put("properties", p).put("required", JSONArray(r))))
         fun s(d: String) = JSONObject().put("type", "string").put("description", d)
         fun i(d: String) = JSONObject().put("type", "integer").put("description", d)
 
-        return JSONArray().apply {
+        val allTools = JSONArray().apply {
             put(t("navigate_google_maps", "Navigate in Google Maps", JSONObject().put("destination", s("Place")), listOf("destination")))
             put(t("open_app", "Open installed app", JSONObject().put("package_name", s("App name")), listOf("package_name")))
             put(t("search_in_app", "Search in Netflix, YouTube, Facebook, TikTok, Lazada, Shopee", JSONObject().put("app", s("App")).put("query", s("Query")), listOf("app", "query")))
@@ -143,5 +145,16 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             put(t("save_custom_routine", "Save routine", JSONObject().put("trigger_phrase", s("Trigger")).put("steps", s("Steps")), listOf("trigger_phrase", "steps")))
             put(t("propose_code_upgrade", "Commit new Kotlin code to GitHub branch", JSONObject().put("file_path", s("Path")).put("kotlin_code", s("Code")).put("summary", s("Summary")), listOf("file_path", "kotlin_code", "summary")))
         }
+
+        if (allowedTools.isEmpty()) return allTools
+        val filtered = JSONArray()
+        for (idx in 0 until allTools.length()) {
+            val item = allTools.getJSONObject(idx)
+            val toolName = item.getJSONObject("function").getString("name")
+            if (allowedTools.contains(toolName)) {
+                filtered.put(item)
+            }
+        }
+        return filtered
     }
 }
