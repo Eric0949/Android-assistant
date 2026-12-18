@@ -14,6 +14,12 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     companion object {
         var instance: AssistantAccessibilityService? = null
+        private val recentUserActions = mutableListOf<String>()
+
+        fun getLearnedActionsSummary(): String {
+            return if (recentUserActions.isEmpty()) "None yet"
+            else recentUserActions.joinToString(" -> ")
+        }
     }
 
     override fun onServiceConnected() {
@@ -22,6 +28,30 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return
+
+        val entry = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "Opened screen in $pkg"
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val label = event.text?.joinToString(" ")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: event.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                if (label != null) "Tapped \"$label\" in $pkg" else null
+            }
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                val typed = event.text?.joinToString(" ")?.trim()?.takeIf { it.isNotEmpty() }
+                if (typed != null) "Typed \"$typed\" in $pkg" else null
+            }
+            else -> null
+        }
+
+        if (entry != null && recentUserActions.lastOrNull() != entry) {
+            recentUserActions.add(entry)
+            while (recentUserActions.size > 15) {
+                recentUserActions.removeAt(0)
+            }
+        }
     }
 
     override fun onInterrupt() {}
@@ -99,9 +129,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun navigateBack(): Boolean {
-        return performGlobalAction(GLOBAL_ACTION_BACK)
-    }
+    fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
         TouchRippleOverlay.showTapRipple(this, x, y)
@@ -127,23 +155,16 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun swipeUp() {
         val metrics = resources.displayMetrics
         val x = metrics.widthPixels / 2f
-        val startY = metrics.heightPixels * 0.8f
-        val endY = metrics.heightPixels * 0.2f
-        dragOnScreen(x, startY, x, endY, 260)
+        dragOnScreen(x, metrics.heightPixels * 0.8f, x, metrics.heightPixels * 0.2f, 260)
     }
 
     suspend fun closeCurrentApp(forceSwipeRecents: Boolean = true): Boolean {
-        if (!forceSwipeRecents) {
-            return performGlobalAction(GLOBAL_ACTION_HOME)
-        }
-        val openedRecents = performGlobalAction(GLOBAL_ACTION_RECENTS)
-        if (!openedRecents) return performGlobalAction(GLOBAL_ACTION_HOME)
+        if (!forceSwipeRecents) return performGlobalAction(GLOBAL_ACTION_HOME)
+        if (!performGlobalAction(GLOBAL_ACTION_RECENTS)) return performGlobalAction(GLOBAL_ACTION_HOME)
         delay(650)
         val metrics = resources.displayMetrics
         val cx = metrics.widthPixels / 2f
-        val startY = metrics.heightPixels * 0.55f
-        val endY = metrics.heightPixels * 0.12f
-        dragOnScreen(cx, startY, cx, endY, 240)
+        dragOnScreen(cx, metrics.heightPixels * 0.55f, cx, metrics.heightPixels * 0.12f, 240)
         delay(500)
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
@@ -162,14 +183,12 @@ class AssistantAccessibilityService : AccessibilityService() {
 
             if (label != null || node.isEditable) {
                 node.getBoundsInScreen(rect)
-                val cx = rect.centerX()
-                val cy = rect.centerY()
                 val tags = mutableListOf<String>()
                 if (node.isClickable) tags.add("clickable")
                 if (node.isEditable) tags.add("editable")
                 val name = label ?: "InputBox"
                 val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
-                items.add("\"$name\"@($cx,$cy)$suffix")
+                items.add("\"$name\"@(${rect.centerX()},${rect.centerY()})$suffix")
             }
             for (i in 0 until node.childCount) {
                 traverse(node.getChild(i))
@@ -177,6 +196,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
 
         traverse(root)
-        return "Screen: ${metrics.widthPixels}x${metrics.heightPixels} | App: $pkg | Elements: ${items.joinToString(", ")}"
+        return "Screen: ${metrics.widthPixels}x${metrics.heightPixels} | ActiveApp: $pkg | " +
+            "RecentUserActions: [${getLearnedActionsSummary()}] | Elements: ${items.joinToString(", ")}"
     }
 }
