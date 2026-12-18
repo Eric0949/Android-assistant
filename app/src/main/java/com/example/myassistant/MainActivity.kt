@@ -223,26 +223,51 @@ fun SafetyKeywordsDialog(onDismiss: () -> Unit) {
     var keywords by remember { mutableStateOf(SafetyGuard.getKeywords(ctx).toList()) }
     var newWord by remember { mutableStateOf("") }
     AlertDialog(
-        onDismissRequest = onDismiss, title = { Text("Protected Button Keywords") },
+        onDismissRequest = onDismiss,
+        title = { Text("Protected Button Keywords") },
         text = {
-            Column(modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = newWord, onValueChange = { newWord = it }, label = { Text("Add word") }, modifier = Modifier.weight(1f))
+                    OutlinedTextField(
+                        value = newWord,
+                        onValueChange = { newWord = it },
+                        label = { Text("Add word") },
+                        modifier = Modifier.weight(1f)
+                    )
                     Button(onClick = {
                         val clean = newWord.trim().lowercase()
-                        if (clean.isNotEmpty() && !keywords.contains(clean)) { keywords = keywords + clean; SafetyGuard.saveKeywords(ctx, keywords)); newWord = "" }
+                        if (clean.isNotEmpty() && !keywords.contains(clean)) {
+                            keywords = keywords + clean
+                            SafetyGuard.saveKeywords(ctx, keywords)
+                            newWord = ""
+                        }
                     }) { Text("Add") }
                 }
                 keywords.forEach { kw ->
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(kw)
-                        TextButton(onClick = { keywords = keywords - kw; SafetyGuard.saveKeywords(ctx, keywords.toSet()) }) { Text("Remove") }
+                        TextButton(onClick = {
+                            keywords = keywords - kw
+                            SafetyGuard.saveKeywords(ctx, keywords)
+                        }) { Text("Remove") }
                     }
                 }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
-        dismissButton = { TextButton(onClick = { SafetyGuard.resetToDefaults(ctx); keywords = SafetyGuard.getKeywords(ctx).toList() }) { Text("Reset") } }
+        dismissButton = {
+            TextButton(onClick = {
+                SafetyGuard.resetToDefaults(ctx)
+                keywords = SafetyGuard.getKeywords(ctx).toList()
+            }) { Text("Reset") }
+        }
     )
 }
 
