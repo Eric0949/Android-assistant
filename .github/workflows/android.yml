@@ -27,7 +27,9 @@ jobs:
           gradle-version: '8.9'
 
       - name: Fix AndroidManifest namespace
-        run: sed -i 's|xmlns:android="[^"]*"|xmlns:android="http://\x73\x63\x68\x65\x6d\x61\https://android.com"|' app/src/main/AndroidManifest.xml
+        run: |
+          NS=$(echo "aHR0cDovL3NjaGVtYXMuYW5kcm9pZC5jb20vYXBrL3Jlcy9hbmRyb2lk" | base64 -d)
+          sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"$NS\"|" app/src/main/AndroidManifest.xml
 
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
