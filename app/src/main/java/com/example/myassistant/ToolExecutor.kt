@@ -21,21 +21,54 @@ object ToolExecutor {
                 val ok = withContext(Dispatchers.Main) {
                     AppIntents.navigateGoogleMaps(context, dest)
                 }
-                delay(1500)
+                delay(1600)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
                 if (ok) "Launched Google Maps navigation to $dest. $screen"
                 else "Failed to open Google Maps."
             }
 
             "open_app" -> {
-                val pkg = args.optString("package_name")
+                val pkgOrName = args.optString("package_name")
                 val ok = withContext(Dispatchers.Main) {
-                    AppIntents.openApp(context, pkg)
+                    AppIntents.openApp(context, pkgOrName)
                 }
                 delay(1600)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
-                if (ok) "Opened $pkg. $screen"
-                else "App package $pkg not installed."
+                if (ok) "Opened $pkgOrName. $screen"
+                else "App \"$pkgOrName\" not found on device."
+            }
+
+            "search_in_app" -> {
+                val app = args.optString("app")
+                val query = args.optString("query")
+                val ok = withContext(Dispatchers.Main) {
+                    AppIntents.searchInApp(context, app, query)
+                }
+                delay(1800)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (ok) "Searched \"$query\" in $app. $screen"
+                else "Could not find app \"$app\"."
+            }
+
+            "close_app" -> {
+                val appName = args.optString("app_name", "").trim()
+                val svc = AssistantAccessibilityService.instance
+                    ?: return "Accessibility service inactive."
+
+                if (appName.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        AppIntents.openApp(context, appName)
+                    }
+                    delay(900)
+                }
+                val closed = svc.closeCurrentApp(forceSwipeRecents = true)
+                if (closed) "Closed ${appName.ifEmpty { "the current app" }}."
+                else "Returned to Home screen."
+            }
+
+            "media_control" -> {
+                val action = args.optString("action", "toggle")
+                MediaControllerHelper.controlMedia(context, action)
             }
 
             "set_alarm" -> {
@@ -60,28 +93,73 @@ object ToolExecutor {
                 val clicked = withContext(Dispatchers.Main) {
                     AssistantAccessibilityService.instance?.clickByText(target) ?: false
                 }
-                delay(1200)
+                delay(1100)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
                 if (clicked) "Clicked \"$target\". $screen"
                 else "Could not find clickable element matching \"$target\". $screen"
             }
 
+            "tap_xy" -> {
+                val x = args.optDouble("x", 0.0).toFloat()
+                val y = args.optDouble("y", 0.0).toFloat()
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) ?: false
+                }
+                delay(1000)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (ok) "Tapped at ($x, $y). $screen"
+                else "Failed to tap ($x, $y)."
+            }
+
+            "drag_map_pin" -> {
+                val dx = args.optDouble("dx", 0.0).toFloat()
+                val dy = args.optDouble("dy", 0.0).toFloat()
+                val svc = AssistantAccessibilityService.instance
+                    ?: return "Accessibility service inactive."
+                val metrics = svc.resources.displayMetrics
+                val cx = metrics.widthPixels / 2f
+                val cy = metrics.heightPixels / 2f
+                withContext(Dispatchers.Main) {
+                    svc.dragOnScreen(cx, cy, cx - dx, cy - dy, 550)
+                }
+                delay(1000)
+                val screen = svc.dumpScreenSnapshot()
+                "Dragged map view by ($dx, $dy) to move center pin. $screen"
+            }
+
             "type_text" -> {
                 val text = args.optString("text")
-                val typed = withContext(Dispatchers.Main) {
-                    AssistantAccessibilityService.instance?.typeIntoFocusedField(text) ?: false
+                val typed = AssistantAccessibilityService.instance?.typeTextFluidly(text) ?: false
+                delay(700)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (typed) "Typed \"$text\" fluidly. $screen"
+                else "No editable input field found. $screen"
+            }
+
+            "submit_search" -> {
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.submitSearchAction() ?: false
+                }
+                delay(1400)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                if (ok) "Submitted search. $screen"
+                else "Could not submit IME search; try tapping a Search button on screen. $screen"
+            }
+
+            "go_back" -> {
+                withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.navigateBack()
                 }
                 delay(900)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
-                if (typed) "Typed \"$text\". $screen"
-                else "No editable input field focused. $screen"
+                "Navigated back. $screen"
             }
 
             "swipe_up" -> {
                 withContext(Dispatchers.Main) {
                     AssistantAccessibilityService.instance?.swipeUp()
                 }
-                delay(1100)
+                delay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
                 "Swiped up on screen. $screen"
             }
