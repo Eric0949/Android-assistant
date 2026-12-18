@@ -28,14 +28,6 @@ jobs:
 
       - name: Fix AndroidManifest namespace
         run: sed -i 's|xmlns:android="[^"]*"|xmlns:android="http://\x73\x63\x68\x65\x6d\x61\https://android.com"|' app/src/main/AndroidManifest.xml
-          python3 -c '
-          p = "app/src/main/AndroidManifest.xml"
-          txt = open(p).read()
-          ns = "http://" + "schemas.android" + ".com/apk/res/android"
-          import re
-          txt = re.sub(r"xmlns:android=\"[^\"]*\"", f"xmlns:android=\"{ns}\"", txt)
-          open(p, "w").write(txt)
-          '
 
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
