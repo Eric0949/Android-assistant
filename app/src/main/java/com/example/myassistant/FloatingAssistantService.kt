@@ -31,6 +31,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
@@ -149,7 +150,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    val moved = Math.abs(event.rawX - touchX) + Math.abs(event.rawY - touchY)
+                    val moved = abs(event.rawX - touchX) + abs(event.rawY - touchY)
                     if (moved < 15f) {
                         inActiveConversation = true
                         startListeningCycle()
@@ -182,7 +183,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         mainHandler.post {
             try {
                 if (speechRecognizer == null) initSpeechRecognizer()
-                val localeTag = ConversationManager.getLocale(this)
+                val localeTag: String = ConversationManager.getLocale(this)
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
@@ -399,5 +400,3 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
-
-If you hit another compiler error from GitHub Actions, paste the error lines here and I'll track down the next one.
