@@ -60,6 +60,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     private var isProcessing = false
     private var inActiveConversation = false
     private var isListening = false
+    private var cachedAppsList = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -70,8 +71,18 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         startForeground(NOTIF_ID, buildNotification("Listening for \"${ConversationManager.getWakeWord(this)}\""))
         tts = TextToSpeech(this, this)
         setupBubbleOverlay()
+        cachedAppsList = AppIntents.listInstalledAppNames(this)
+        recreateSpeechRecognizer()
+        mainHandler.postDelayed({ startListeningSafe(forceRestart = true) }, 400)
+    }
+
+    private fun recreateSpeechRecognizer() {
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        mainHandler.postDelayed({ ensureListening(forceRestart = true) }, 400)
+        isListening = false
     }
 
     private fun wakeScreenIfOff() {
@@ -126,7 +137,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     if (Math.abs(e.rawX - tx) + Math.abs(e.rawY - ty) < 15f) {
                         inActiveConversation = true
                         bargeInInterrupt()
-                        ensureListening(forceRestart = true)
+                        startListeningSafe(forceRestart = true)
                     }
                     true
                 }
@@ -145,20 +156,24 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun ensureListening(forceRestart: Boolean = false) {
+    private fun startListeningSafe(forceRestart: Boolean = false) {
         mainHandler.post {
             if (isListening && !forceRestart) return@post
             try {
-                speechRecognizer?.cancel()
-                isListening = true
+                if (speechRecognizer == null) recreateSpeechRecognizer()
+                if (forceRestart && isListening) {
+                    speechRecognizer?.cancel()
+                    isListening = false
+                }
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, ConversationManager.getLocale(this@FloatingAssistantService))
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 750L)
                 }
                 speechRecognizer?.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(p: Bundle?) {
+                        isListening = true
                         if (!isProcessing && !isSpeaking) {
                             updateBubble(if (inActiveConversation) "MIC" else "AI", if (inActiveConversation) "#E53935" else "#1E88E5")
                         }
@@ -172,7 +187,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
                     override fun onPartialResults(partial: Bundle?) {
                         val txt = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                        if (txt.length >= 2 && (isSpeaking || isProcessing)) {
+                        if (txt.length >= 3 && (isSpeaking || isProcessing)) {
                             val wake = ConversationManager.getWakeWord(this@FloatingAssistantService)
                             if (inActiveConversation || ConversationManager.containsWakeWord(txt, wake)) {
                                 inActiveConversation = true
@@ -189,7 +204,11 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
                     override fun onError(e: Int) {
                         isListening = false
-                        mainHandler.postDelayed({ ensureListening(forceRestart = true) }, 250)
+                        if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || e == SpeechRecognizer.ERROR_CLIENT) {
+                            recreateSpeechRecognizer()
+                        }
+                        val delayMs = if (e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) 150L else 450L
+                        mainHandler.postDelayed({ startListeningSafe(forceRestart = false) }, delayMs)
                     }
 
                     override fun onRmsChanged(v: Float) {}
@@ -200,14 +219,17 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 speechRecognizer?.startListening(intent)
             } catch (_: Exception) {
                 isListening = false
-                mainHandler.postDelayed({ ensureListening(forceRestart = true) }, 600)
+                recreateSpeechRecognizer()
+                mainHandler.postDelayed({ startListeningSafe(forceRestart = false) }, 600)
             }
         }
     }
 
     private fun handleSpoken(spoken: String) {
-        if (spoken.isBlank()) { ensureListening(forceRestart = true); return }
-
+        if (spoken.isBlank()) {
+            startListeningSafe(forceRestart = false)
+            return
+        }
         val trained = ConversationManager.extractTrainedWakeWord(spoken)
         if (trained != null) {
             bargeInInterrupt()
@@ -216,7 +238,6 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             speak("Got it, I'll wake up when you say $trained.", true)
             return
         }
-
         if (!inActiveConversation) {
             val wake = ConversationManager.getWakeWord(this)
             if (ConversationManager.containsWakeWord(spoken, wake)) {
@@ -225,7 +246,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                 val rem = ConversationManager.stripWakeWord(spoken, wake)
                 if (rem.isBlank()) speak("Yeah? Go ahead.", true) else processQuery(rem)
             } else {
-                ensureListening(forceRestart = true)
+                startListeningSafe(forceRestart = false)
             }
             return
         }
@@ -239,17 +260,38 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
         processQuery(spoken)
     }
 
+    private fun buildCompactContext(query: String): String {
+        val lower = query.lowercase()
+        val needsApps = listOf("open", "launch", "close", "exit", "search", "play", "watch", "shop", "app", "buksan", "isara")
+            .any { lower.contains(it) }
+        val needsScreen = needsApps || listOf("tap", "click", "type", "scroll", "swipe", "back", "screen", "pin", "map", "send", "reply", "what", "doing", "pindot")
+            .any { lower.contains(it) }
+        val sb = StringBuilder()
+        if (needsScreen) {
+            val snap = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: "Accessibility inactive."
+            sb.append(snap)
+        } else {
+            sb.append("Casual voice chat (no UI action needed unless requested).")
+        }
+        if (needsApps) {
+            if (cachedAppsList.isBlank()) {
+                cachedAppsList = AppIntents.listInstalledAppNames(this)
+            }
+            sb.append(" | Installed apps: ").append(cachedAppsList)
+        }
+        return sb.toString()
+    }
+
     private fun processQuery(query: String) {
         bargeInInterrupt()
         isProcessing = true
         updateBubble("...", "#FB8C00")
-        ensureListening(forceRestart = true)
+        startListeningSafe(forceRestart = true)
         activeTaskJob = serviceScope.launch {
             try {
-                val apps = AppIntents.listInstalledAppNames(this@FloatingAssistantService)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: "Accessibility inactive."
+                val contextStr = buildCompactContext(query)
                 val reply = LlmClient.loadFromPrefs(this@FloatingAssistantService)
-                    .chatWithTools(this@FloatingAssistantService, query, "$screen | Installed apps: $apps") { t, a ->
+                    .chatWithTools(this@FloatingAssistantService, query, contextStr) { t, a ->
                         ToolExecutor.executeTool(this@FloatingAssistantService, t, a)
                     }
                 isProcessing = false
@@ -262,21 +304,28 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
     private fun speak(text: String, keepListening: Boolean) {
         updateBubble(if (keepListening) "SPK" else "AI", if (keepListening) "#43A047" else "#1E88E5")
-        if (!isTtsReady) { ensureListening(forceRestart = true); return }
+        if (!isTtsReady) {
+            startListeningSafe(forceRestart = false)
+            return
+        }
         isSpeaking = true
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {
                 isSpeaking = true
-                ensureListening(forceRestart = true)
+                startListeningSafe(forceRestart = false)
             }
 
             override fun onDone(id: String?) {
                 isSpeaking = false
-                if (!isProcessing) updateBubble(if (inActiveConversation) "MIC" else "AI", if (inActiveConversation) "#E53935" else "#1E88E5")
+                if (!isProcessing) {
+                    updateBubble(if (inActiveConversation) "MIC" else "AI", if (inActiveConversation) "#E53935" else "#1E88E5")
+                }
             }
 
             @Deprecated("Deprecated")
-            override fun onError(id: String?) { isSpeaking = false }
+            override fun onError(id: String?) {
+                isSpeaking = false
+            }
         })
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "utt")
     }
@@ -284,7 +333,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts.language = Locale.US
-            tts.setSpeechRate(1.10f)
+            tts.setSpeechRate(1.12f)
             isTtsReady = true
         }
     }
@@ -322,7 +371,9 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        isRunning = false; inActiveConversation = false; bargeInInterrupt(); serviceScope.cancel(); speechRecognizer?.destroy(); tts.shutdown()
+        isRunning = false; inActiveConversation = false; bargeInInterrupt(); serviceScope.cancel()
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        tts.shutdown()
         try { if (::bubbleView.isInitialized) windowManager.removeView(bubbleView) } catch (_: Exception) {}
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         super.onDestroy()
