@@ -2,7 +2,6 @@ package com.example.myassistant
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,9 +19,15 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
 
         fun loadFromPrefs(context: Context): LlmClient {
             val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val u = p.getString("base_url", DEFAULT_BASE_URL)?.trim().orEmpty().ifEmpty { DEFAULT_BASE_URL }
+            var u = p.getString("base_url", DEFAULT_BASE_URL)?.trim().orEmpty().ifEmpty { DEFAULT_BASE_URL }
             val k = p.getString("api_key", "ollama")?.trim().orEmpty().ifEmpty { "ollama" }
-            val m = p.getString("model", DEFAULT_MODEL)?.trim().orEmpty().ifEmpty { DEFAULT_MODEL }
+            var m = p.getString("model", DEFAULT_MODEL)?.trim().orEmpty().ifEmpty { DEFAULT_MODEL }
+
+            // Auto-migrate stale Google URLs if user switched to local Ollama without clearing data
+            if (u.contains("googleapis.com") && k == "ollama") {
+                u = DEFAULT_BASE_URL
+                m = DEFAULT_MODEL
+            }
             return LlmClient(u, k, m)
         }
 
@@ -30,7 +35,8 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putString("base_url", baseUrl.trim().trimEnd('/'))
                 .putString("api_key", apiKey.trim().ifEmpty { "ollama" })
-                .putString("model", model.trim()).apply()
+                .putString("model", model.trim().ifEmpty { DEFAULT_MODEL })
+                .apply()
         }
     }
 
@@ -41,28 +47,28 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         onToolCall: suspend (name: String, argsJson: String) -> String
     ): String = withContext(Dispatchers.IO) {
         val localResult = LocalCommandEngine.tryExecuteLocally(context, userPrompt)
-        if (localResult != null) {
-            return@withContext localResult
-        }
+        if (localResult != null) return@withContext localResult
 
         val agent = AgentRouter.selectAgentForQuery(userPrompt)
         val memBlock = MemoryStore.buildPromptMemoryBlock(context)
         val sysPrompt = "${agent.focusPrompt} Understand English, Tagalog, and Taglish. " +
-            "Reply in 1-2 short spoken sentences (no markdown). " +
-            "Proactively call remember_fact when learning user habits or contacts. " +
-            "$memBlock Context: $screenContext"
+            "Reply in 1-2 short spoken sentences (no markdown). $memBlock Context: $screenContext"
 
         history.add(JSONObject().put("role", "user").put("content", userPrompt))
-        while (history.size > 6) history.removeAt(0)
+        while (history.size > 4) history.removeAt(0)
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", sysPrompt))
             history.forEach { put(it) }
         }
-        val tools = buildToolsSchema(agent.allowedTools)
 
-        for (step in 0 until 8) {
-            val res = postToModel(messages, tools) ?: return@withContext "Could not reach AI server. Make sure Ollama is running in Termux."
+        // Only attach tools when the query actually needs device/app actions (makes local Ollama 3x faster)
+        val needsTools = agent != AgentRole.GENERAL
+        val tools = if (needsTools) buildToolsSchema(agent.allowedTools) else null
+
+        for (step in 0 until 5) {
+            val res = postToModel(messages, tools)
+                ?: return@withContext "Ollama isn't responding. Open Termux and run ollama serve."
             if (res.has("err")) return@withContext res.getString("err")
 
             val choices = res.optJSONArray("choices") ?: return@withContext "No response."
@@ -88,41 +94,36 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         "Done."
     }
 
-    private suspend fun postToModel(messages: JSONArray, tools: JSONArray): JSONObject? {
+    private fun postToModel(messages: JSONArray, tools: JSONArray?): JSONObject? {
         val clean = baseUrl.trimEnd('/')
         val url = if (clean.endsWith("/chat/completions")) clean else "$clean/chat/completions"
         val bodyJson = JSONObject()
             .put("model", model)
             .put("messages", messages)
-            .put("tools", tools)
-            .put("tool_choice", "auto")
-
-        for (attempt in 0 until 2) {
-            try {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Content-Type", "application/json")
-                    if (apiKey.isNotBlank()) {
-                        setRequestProperty("Authorization", "Bearer $apiKey")
-                    }
-                    connectTimeout = 10000
-                    readTimeout = 45000
-                    doOutput = true
-                }
-                conn.outputStream.use { it.write(bodyJson.toString().toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                val text = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
-                if (code in 200..299) return JSONObject(text)
-                if (code == 503 || code == 429) delay(600L)
-                else return JSONObject().put("err", "Model error $code. Check Ollama or Base URL.")
-            } catch (_: Exception) {
-                delay(400L)
-            }
+        if (tools != null && tools.length() > 0) {
+            bodyJson.put("tools", tools).put("tool_choice", "auto")
         }
-        return null
+
+        return try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json")
+                if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")
+                connectTimeout = 5000
+                readTimeout = 30000
+                doOutput = true
+            }
+            conn.outputStream.use { it.write(bodyJson.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code in 200..299) JSONObject(text)
+            else JSONObject().put("err", "AI error $code. Check Base URL ($clean) or model ($model).")
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    private fun buildToolsSchema(allowedTools: Set<String> = emptySet()): JSONArray {
+    private fun buildToolsSchema(allowedTools: Set<String>): JSONArray {
         fun t(n: String, d: String, p: JSONObject, r: List<String>) = JSONObject().put("type", "function")
             .put("function", JSONObject().put("name", n).put("description", d)
                 .put("parameters", JSONObject().put("type", "object").put("properties", p).put("required", JSONArray(r))))
@@ -147,17 +148,13 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             put(t("set_wake_word", "Set wake word", JSONObject().put("wake_word", s("Word")), listOf("wake_word")))
             put(t("remember_fact", "Save user fact/habit", JSONObject().put("fact", s("Fact")), listOf("fact")))
             put(t("save_custom_routine", "Save routine", JSONObject().put("trigger_phrase", s("Trigger")).put("steps", s("Steps")), listOf("trigger_phrase", "steps")))
-            put(t("propose_code_upgrade", "Commit new Kotlin code to GitHub branch", JSONObject().put("file_path", s("Path")).put("kotlin_code", s("Code")).put("summary", s("Summary")), listOf("file_path", "kotlin_code", "summary")))
         }
 
         if (allowedTools.isEmpty()) return allTools
         val filtered = JSONArray()
         for (idx in 0 until allTools.length()) {
             val item = allTools.getJSONObject(idx)
-            val toolName = item.getJSONObject("function").getString("name")
-            if (allowedTools.contains(toolName)) {
-                filtered.put(item)
-            }
+            if (allowedTools.contains(item.getJSONObject("function").getString("name"))) filtered.put(item)
         }
         return filtered
     }
