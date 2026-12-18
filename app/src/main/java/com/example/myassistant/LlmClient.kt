@@ -43,14 +43,12 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         if (apiKey.isBlank()) return@withContext "Please add your API key in API Settings first."
 
         val memBlock = MemoryStore.buildPromptMemoryBlock(context)
-        val sysPrompt = "You are a natural, conversational Siri-style Android assistant talking like a real person. " +
-            "Understand English, Tagalog, and Taglish. Keep spoken replies brief, warm, and natural (1-2 sentences, no markdown). " +
-            "Proactively evolve: whenever you discover a user preference, frequent contact, destination, or habit, call remember_fact silently. " +
-            "If the user teaches a workflow, call save_custom_routine. If the user asks for a brand-new capability not in your tools, write clean Kotlin code and call propose_code_upgrade. " +
-            "$memBlock Current state: $screenContext"
+        val sysPrompt = "You are a fast, natural Siri-style Android assistant. Understand English, Tagalog, and Taglish. " +
+            "Reply in 1 short sentence (no markdown). Use tools to control apps, media, Maps, or memory. " +
+            "$memBlock Context: $screenContext"
 
         history.add(JSONObject().put("role", "user").put("content", userPrompt))
-        while (history.size > 12) history.removeAt(0)
+        while (history.size > 6) history.removeAt(0)
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", sysPrompt))
@@ -58,8 +56,8 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         }
         val tools = buildToolsSchema()
 
-        for (step in 0 until 12) {
-            val res = postWithRetry(messages, tools) ?: return@withContext "AI server is busy right now."
+        for (step in 0 until 8) {
+            val res = postFast(messages, tools) ?: return@withContext "Server busy, try again."
             if (res.has("err")) return@withContext res.getString("err")
 
             val choices = res.optJSONArray("choices") ?: return@withContext "No response."
@@ -82,32 +80,40 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
                 return@withContext reply.replace("*", "").replace("#", "").trim().ifEmpty { "Done." }
             }
         }
-        "Completed the steps."
+        "Done."
     }
 
-    private suspend fun postWithRetry(messages: JSONArray, tools: JSONArray): JSONObject? {
+    private suspend fun postFast(messages: JSONArray, tools: JSONArray): JSONObject? {
         val clean = baseUrl.trimEnd('/')
         val url = if (clean.endsWith("/chat/completions")) clean else "$clean/chat/completions"
-        val bodyJson = JSONObject().put("model", model).put("messages", messages).put("tools", tools).put("tool_choice", "auto")
+        val bodyJson = JSONObject()
+            .put("model", model)
+            .put("messages", messages)
+            .put("tools", tools)
+            .put("tool_choice", "auto")
+            .put("reasoning_effort", "none")
 
-        var lastErr = "Network error"
-        for (attempt in 0 until 3) {
+        for (attempt in 0 until 2) {
             try {
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
                     setRequestProperty("Authorization", "Bearer $apiKey")
-                    connectTimeout = 20000; readTimeout = 30000; doOutput = true
+                    connectTimeout = 8000
+                    readTimeout = 15000
+                    doOutput = true
                 }
                 conn.outputStream.use { it.write(bodyJson.toString().toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
                 val text = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code in 200..299) return JSONObject(text)
-                if (code == 503 || code == 429) { lastErr = "Busy ($code)"; delay(1500L * (attempt + 1)) }
-                else return JSONObject().put("err", "API error $code. Check Base URL or API key.")
-            } catch (e: Exception) { lastErr = e.message ?: "Connection failed"; delay(1000L * (attempt + 1)) }
+                if (code == 503 || code == 429) delay(600L)
+                else return JSONObject().put("err", "API error $code.")
+            } catch (_: Exception) {
+                delay(400L)
+            }
         }
-        return JSONObject().put("err", "Could not reach AI service: $lastErr")
+        return null
     }
 
     private fun buildToolsSchema(): JSONArray {
@@ -119,23 +125,23 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
 
         return JSONArray().apply {
             put(t("navigate_google_maps", "Navigate in Google Maps", JSONObject().put("destination", s("Place")), listOf("destination")))
-            put(t("open_app", "Open any installed app", JSONObject().put("package_name", s("App name")), listOf("package_name")))
-            put(t("search_in_app", "Search movie/video/item inside Netflix, YouTube, Facebook, TikTok, Lazada, Shopee", JSONObject().put("app", s("App")).put("query", s("Query")), listOf("app", "query")))
+            put(t("open_app", "Open installed app", JSONObject().put("package_name", s("App name")), listOf("package_name")))
+            put(t("search_in_app", "Search in Netflix, YouTube, Facebook, TikTok, Lazada, Shopee", JSONObject().put("app", s("App")).put("query", s("Query")), listOf("app", "query")))
             put(t("close_app", "Close active or named app", JSONObject().put("app_name", s("App or empty")), listOf("app_name")))
-            put(t("media_control", "Control playback/volume: play, pause, toggle, next, previous, volume_up, volume_down, mute", JSONObject().put("action", s("Action")), listOf("action")))
+            put(t("media_control", "Media: play, pause, toggle, next, previous, volume_up, volume_down, mute", JSONObject().put("action", s("Action")), listOf("action")))
             put(t("set_alarm", "Set alarm", JSONObject().put("hour", i("0-23")).put("minute", i("0-59")).put("label", s("Label")), listOf("hour", "minute")))
-            put(t("click_by_text", "Tap button by text", JSONObject().put("text", s("Text")), listOf("text")))
-            put(t("tap_xy", "Tap screen coordinates (x, y)", JSONObject().put("x", i("X")).put("y", i("Y")), listOf("x", "y")))
-            put(t("drag_map_pin", "Pan map to move center pin", JSONObject().put("dx", i("dx")).put("dy", i("dy")), listOf("dx", "dy")))
-            put(t("type_text", "Type character-by-character into focused box", JSONObject().put("text", s("Text")), listOf("text")))
-            put(t("submit_search", "Press keyboard Enter/Search", JSONObject().put("confirm", s("true")), listOf("confirm")))
-            put(t("go_back", "Press Android Back button", JSONObject().put("confirm", s("true")), listOf("confirm")))
-            put(t("swipe_up", "Swipe up on screen", JSONObject().put("direction", s("up")), listOf("direction")))
-            put(t("wait_and_read_screen", "Wait and read screen elements", JSONObject().put("seconds", i("1-5")), listOf("seconds")))
-            put(t("set_wake_word", "Change voice wake word", JSONObject().put("wake_word", s("Wake word")), listOf("wake_word")))
-            put(t("remember_fact", "Save a learned user preference, contact, address, or habit permanently", JSONObject().put("fact", s("Fact")), listOf("fact")))
-            put(t("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", s("Trigger")).put("steps", s("Steps")), listOf("trigger_phrase", "steps")))
-            put(t("propose_code_upgrade", "Write new Kotlin/XML code to a GitHub review branch to evolve new capabilities", JSONObject().put("file_path", s("Repo path")).put("kotlin_code", s("File contents")).put("summary", s("Summary")), listOf("file_path", "kotlin_code", "summary")))
+            put(t("click_by_text", "Tap text on screen", JSONObject().put("text", s("Text")), listOf("text")))
+            put(t("tap_xy", "Tap (x, y)", JSONObject().put("x", i("X")).put("y", i("Y")), listOf("x", "y")))
+            put(t("drag_map_pin", "Pan map pin", JSONObject().put("dx", i("dx")).put("dy", i("dy")), listOf("dx", "dy")))
+            put(t("type_text", "Type text", JSONObject().put("text", s("Text")), listOf("text")))
+            put(t("submit_search", "Press Enter/Search", JSONObject().put("confirm", s("true")), listOf("confirm")))
+            put(t("go_back", "Press Back", JSONObject().put("confirm", s("true")), listOf("confirm")))
+            put(t("swipe_up", "Swipe up", JSONObject().put("direction", s("up")), listOf("direction")))
+            put(t("wait_and_read_screen", "Wait & read screen", JSONObject().put("seconds", i("1-5")), listOf("seconds")))
+            put(t("set_wake_word", "Set wake word", JSONObject().put("wake_word", s("Word")), listOf("wake_word")))
+            put(t("remember_fact", "Save user fact/habit", JSONObject().put("fact", s("Fact")), listOf("fact")))
+            put(t("save_custom_routine", "Save routine", JSONObject().put("trigger_phrase", s("Trigger")).put("steps", s("Steps")), listOf("trigger_phrase", "steps")))
+            put(t("propose_code_upgrade", "Commit new Kotlin code to GitHub branch", JSONObject().put("file_path", s("Path")).put("kotlin_code", s("Code")).put("summary", s("Summary")), listOf("file_path", "kotlin_code", "summary")))
         }
     }
 }
