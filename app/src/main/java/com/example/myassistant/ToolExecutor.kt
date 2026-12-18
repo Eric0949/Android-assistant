@@ -16,14 +16,14 @@ object ToolExecutor {
                 val dest = args.optString("destination")
                 val ok = AppIntents.navigateGoogleMaps(context, dest)
                 delay(1600)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Launched Google Maps navigation to $dest. $screen" else "Failed to open Google Maps."
             }
             "open_app" -> {
                 val pkg = args.optString("package_name")
                 val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
                 delay(1600)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Opened $pkg. $screen" else "App \"$pkg\" not found."
             }
             "search_in_app" -> {
@@ -31,7 +31,7 @@ object ToolExecutor {
                 val query = args.optString("query")
                 val ok = withContext(Dispatchers.Main) { AppIntents.searchInApp(context, app, query) }
                 delay(1800)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Searched \"$query\" in $app. $screen" else "Could not find app \"$app\"."
             }
             "close_app" -> {
@@ -58,7 +58,7 @@ object ToolExecutor {
                 }
                 val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByText(target) ?: false }
                 delay(1100)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (clicked) "Clicked \"$target\". $screen" else "Could not find \"$target\". $screen"
             }
             "tap_xy" -> {
@@ -66,7 +66,7 @@ object ToolExecutor {
                 val y = args.optDouble("y", 0.0).toFloat()
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) ?: false }
                 delay(1000)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
             }
             "drag_map_pin" -> {
@@ -77,35 +77,35 @@ object ToolExecutor {
                 val cx = m.widthPixels / 2f; val cy = m.heightPixels / 2f
                 withContext(Dispatchers.Main) { svc.dragOnScreen(cx, cy, cx - dx, cy - dy, 550) }
                 delay(1000)
-                "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot()}"
+                "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot(25)}"
             }
             "type_text" -> {
                 val text = args.optString("text")
                 val typed = AssistantAccessibilityService.instance?.typeTextFluidly(text) ?: false
                 delay(600)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
-                if (typed) "Typed \"$text\". $screen" else "Typing stopped or no input field found. $screen"
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
+                if (typed) "Typed \"$text\". $screen" else "No input field found. $screen"
             }
             "submit_search" -> {
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.submitSearchAction() ?: false }
                 delay(1400)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Submitted search. $screen" else "Press search button manually. $screen"
             }
             "go_back" -> {
                 withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.navigateBack() }
                 delay(900)
-                "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""}"
+                "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
             }
             "swipe_up" -> {
                 withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeUp() }
                 delay(1000)
-                "Swiped up. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""}"
+                "Swiped up. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
             }
             "wait_and_read_screen" -> {
                 val s = args.optInt("seconds", 2).coerceIn(1, 5)
                 delay(s * 1000L)
-                "Waited $s seconds. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: ""}"
+                "Waited $s seconds. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
             }
             "set_wake_word" -> {
                 val w = args.optString("wake_word")
@@ -124,14 +124,6 @@ object ToolExecutor {
                 val steps = args.optString("steps")
                 MemoryStore.saveRoutine(context, trig, steps)
                 "Saved routine \"$trig\" -> $steps."
-            }
-            "propose_code_upgrade" -> {
-                GitHubSelfCoder.proposeCodeUpgrade(
-                    context,
-                    args.optString("file_path"),
-                    args.optString("kotlin_code"),
-                    args.optString("summary")
-                )
             }
             else -> "Unknown tool: $name"
         }
