@@ -166,6 +166,13 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
     private fun listenNextTurn() {
         if (isSpeaking || isProcessing) return
+        if (!LlmClient.isOnline(this)) {
+            inActiveConversation = false
+            updateBubble("OFF", "#757575")
+            mainHandler.postDelayed({ listenNextTurn() }, 3000L)
+            return
+        }
+
         mainHandler.post {
             try {
                 mainHandler.removeCallbacks(commitSpeechRunnable)
@@ -176,7 +183,6 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, ConversationManager.getLocale(this@FloatingAssistantService))
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 400L)
                 }
@@ -355,7 +361,7 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             ACTION_INCOMING_MESSAGE -> {
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty()
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty()
-                if (sender.isNotBlank() && msg.isNotBlank() && !isProcessing && !isSpeaking) {
+                if (sender.isNotBlank() && msg.isNotBlank() && !isProcessing && !isSpeaking && LlmClient.isOnline(this)) {
                     wakeScreenIfOff()
                     inActiveConversation = true
                     LlmClient.clearHistory()
