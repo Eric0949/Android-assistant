@@ -37,6 +37,9 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_STOP = "com.example.myassistant.STOP_FLOATING"
+        const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
+        const val EXTRA_SENDER = "sender"
+        const val EXTRA_MESSAGE = "message"
         private const val CHANNEL_ID = "assistant_overlay_channel"
         private const val NOTIF_ID = 1001
         var isRunning = false
