@@ -1,6 +1,8 @@
 package com.example.myassistant
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -11,22 +13,29 @@ import java.net.URL
 class LlmClient(private val baseUrl: String, private val apiKey: String, private val model: String) {
     companion object {
         private const val PREFS_NAME = "llm_prefs"
-        val DEFAULT_BASE_URL = "http://" + "127.0.0.1:11434/v1"
-        const val DEFAULT_MODEL = "qwen2.5:1.5b"
+        val DEFAULT_BASE_URL = "https://" + "https://googleapis.com"
+        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
         private val history = mutableListOf<JSONObject>()
 
         fun clearHistory() = history.clear()
 
+        fun isOnline(context: Context): Boolean {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+
         fun loadFromPrefs(context: Context): LlmClient {
             val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             var u = p.getString("base_url", DEFAULT_BASE_URL)?.trim().orEmpty().ifEmpty { DEFAULT_BASE_URL }
-            val k = p.getString("api_key", "ollama")?.trim().orEmpty().ifEmpty { "ollama" }
+            var k = p.getString("api_key", "")?.trim().orEmpty()
             var m = p.getString("model", DEFAULT_MODEL)?.trim().orEmpty().ifEmpty { DEFAULT_MODEL }
 
-            // Auto-migrate stale Google URLs if user switched to local Ollama without clearing data
-            if (u.contains("googleapis.com") && k == "ollama") {
+            if (u.contains("127.0.0.1") || u.contains("localhost")) {
                 u = DEFAULT_BASE_URL
                 m = DEFAULT_MODEL
+                if (k == "ollama") k = ""
             }
             return LlmClient(u, k, m)
         }
@@ -34,7 +43,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         fun saveToPrefs(context: Context, baseUrl: String, apiKey: String, model: String) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putString("base_url", baseUrl.trim().trimEnd('/'))
-                .putString("api_key", apiKey.trim().ifEmpty { "ollama" })
+                .putString("api_key", apiKey.trim())
                 .putString("model", model.trim().ifEmpty { DEFAULT_MODEL })
                 .apply()
         }
@@ -46,8 +55,16 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         screenContext: String,
         onToolCall: suspend (name: String, argsJson: String) -> String
     ): String = withContext(Dispatchers.IO) {
+        if (!isOnline(context)) {
+            return@withContext "You are offline."
+        }
+
         val localResult = LocalCommandEngine.tryExecuteLocally(context, userPrompt)
         if (localResult != null) return@withContext localResult
+
+        if (apiKey.isBlank()) {
+            return@withContext "Please add your API key in API Settings first."
+        }
 
         val agent = AgentRouter.selectAgentForQuery(userPrompt)
         val memBlock = MemoryStore.buildPromptMemoryBlock(context)
@@ -62,13 +79,12 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             history.forEach { put(it) }
         }
 
-        // Only attach tools when the query actually needs device/app actions (makes local Ollama 3x faster)
         val needsTools = agent != AgentRole.GENERAL
         val tools = if (needsTools) buildToolsSchema(agent.allowedTools) else null
 
         for (step in 0 until 5) {
             val res = postToModel(messages, tools)
-                ?: return@withContext "Ollama isn't responding. Open Termux and run ollama serve."
+                ?: return@withContext "Could not reach AI server."
             if (res.has("err")) return@withContext res.getString("err")
 
             val choices = res.optJSONArray("choices") ?: return@withContext "No response."
@@ -108,16 +124,16 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json")
-                if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")
-                connectTimeout = 5000
-                readTimeout = 30000
+                setRequestProperty("Authorization", "Bearer $apiKey")
+                connectTimeout = 8000
+                readTimeout = 20000
                 doOutput = true
             }
             conn.outputStream.use { it.write(bodyJson.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val text = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code in 200..299) JSONObject(text)
-            else JSONObject().put("err", "AI error $code. Check Base URL ($clean) or model ($model).")
+            else JSONObject().put("err", "API error $code. Check Base URL or API key.")
         } catch (_: Exception) {
             null
         }
