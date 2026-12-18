@@ -12,8 +12,8 @@ import java.net.URL
 class LlmClient(private val baseUrl: String, private val apiKey: String, private val model: String) {
     companion object {
         private const val PREFS_NAME = "llm_prefs"
-        val DEFAULT_BASE_URL = "https://" + "https://googleapis.com"
-        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+        val DEFAULT_BASE_URL = "http://" + "127.0.0.1:11434/v1"
+        const val DEFAULT_MODEL = "qwen2.5:1.5b"
         private val history = mutableListOf<JSONObject>()
 
         fun clearHistory() = history.clear()
@@ -21,7 +21,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         fun loadFromPrefs(context: Context): LlmClient {
             val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val u = p.getString("base_url", DEFAULT_BASE_URL)?.trim().orEmpty().ifEmpty { DEFAULT_BASE_URL }
-            val k = p.getString("api_key", "")?.trim().orEmpty()
+            val k = p.getString("api_key", "ollama")?.trim().orEmpty().ifEmpty { "ollama" }
             val m = p.getString("model", DEFAULT_MODEL)?.trim().orEmpty().ifEmpty { DEFAULT_MODEL }
             return LlmClient(u, k, m)
         }
@@ -29,7 +29,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         fun saveToPrefs(context: Context, baseUrl: String, apiKey: String, model: String) {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putString("base_url", baseUrl.trim().trimEnd('/'))
-                .putString("api_key", apiKey.trim())
+                .putString("api_key", apiKey.trim().ifEmpty { "ollama" })
                 .putString("model", model.trim()).apply()
         }
     }
@@ -40,7 +40,10 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         screenContext: String,
         onToolCall: suspend (name: String, argsJson: String) -> String
     ): String = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext "Please add your API key in API Settings first."
+        val localResult = LocalCommandEngine.tryExecuteLocally(context, userPrompt)
+        if (localResult != null) {
+            return@withContext localResult
+        }
 
         val agent = AgentRouter.selectAgentForQuery(userPrompt)
         val memBlock = MemoryStore.buildPromptMemoryBlock(context)
@@ -59,7 +62,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         val tools = buildToolsSchema(agent.allowedTools)
 
         for (step in 0 until 8) {
-            val res = postFast(messages, tools) ?: return@withContext "Server busy, try again."
+            val res = postToModel(messages, tools) ?: return@withContext "Could not reach AI server. Make sure Ollama is running in Termux."
             if (res.has("err")) return@withContext res.getString("err")
 
             val choices = res.optJSONArray("choices") ?: return@withContext "No response."
@@ -85,7 +88,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         "Done."
     }
 
-    private suspend fun postFast(messages: JSONArray, tools: JSONArray): JSONObject? {
+    private suspend fun postToModel(messages: JSONArray, tools: JSONArray): JSONObject? {
         val clean = baseUrl.trimEnd('/')
         val url = if (clean.endsWith("/chat/completions")) clean else "$clean/chat/completions"
         val bodyJson = JSONObject()
@@ -93,16 +96,17 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             .put("messages", messages)
             .put("tools", tools)
             .put("tool_choice", "auto")
-            .put("reasoning_effort", "none")
 
         for (attempt in 0 until 2) {
             try {
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Authorization", "Bearer $apiKey")
-                    connectTimeout = 8000
-                    readTimeout = 15000
+                    if (apiKey.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer $apiKey")
+                    }
+                    connectTimeout = 10000
+                    readTimeout = 45000
                     doOutput = true
                 }
                 conn.outputStream.use { it.write(bodyJson.toString().toByteArray(Charsets.UTF_8)) }
@@ -110,7 +114,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
                 val text = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code in 200..299) return JSONObject(text)
                 if (code == 503 || code == 429) delay(600L)
-                else return JSONObject().put("err", "API error $code.")
+                else return JSONObject().put("err", "Model error $code. Check Ollama or Base URL.")
             } catch (_: Exception) {
                 delay(400L)
             }
