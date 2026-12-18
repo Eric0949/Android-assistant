@@ -37,6 +37,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showSafetyDialog by mutableStateOf(false)
     private var showWakeDialog by mutableStateOf(false)
     private var showAppsDialog by mutableStateOf(false)
+    private var showMemoryDialog by mutableStateOf(false)
+    private var showGithubDialog by mutableStateOf(false)
     private var currentWakeWord by mutableStateOf("maple")
     private var currentLocale by mutableStateOf("en-PH")
     private var installedAppsList by mutableStateOf<List<Pair<String, String>>>(emptyList())
@@ -73,6 +75,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         OutlinedButton(onClick = { toggleFloatingBubble() }, modifier = Modifier.fillMaxWidth()) {
                             Text("Start Floating Wake-Word Bubble")
                         }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { showMemoryDialog = true }, modifier = Modifier.weight(1f)) { Text("Memory & Routines") }
+                            OutlinedButton(onClick = { showGithubDialog = true }, modifier = Modifier.weight(1f)) { Text("GitHub Coder") }
+                        }
                         OutlinedButton(onClick = { installedAppsList = AppIntents.listInstalledApps(this@MainActivity); showAppsDialog = true }, modifier = Modifier.fillMaxWidth()) {
                             Text("View Installed Apps (${installedAppsList.size})")
                         }
@@ -107,6 +113,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         showWakeDialog = false
                     }) { showWakeDialog = false }
                     if (showAppsDialog) InstalledAppsDialog(installedAppsList) { showAppsDialog = false }
+                    if (showMemoryDialog) MemoryAndRoutinesDialog { showMemoryDialog = false }
+                    if (showGithubDialog) GitHubSettingsDialog { showGithubDialog = false }
                 }
             }
         }
@@ -154,7 +162,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 lifecycleScope.launch {
                     val apps = AppIntents.listInstalledAppNames(this@MainActivity)
                     val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: "Accessibility inactive."
-                    val reply = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(spoken, "$screen | Installed apps: $apps") { t, a ->
+                    val reply = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(this@MainActivity, spoken, "$screen | Installed apps: $apps") { t, a ->
                         ToolExecutor.executeTool(this@MainActivity, t, a)
                     }
                     speakReply(reply)
@@ -223,51 +231,26 @@ fun SafetyKeywordsDialog(onDismiss: () -> Unit) {
     var keywords by remember { mutableStateOf(SafetyGuard.getKeywords(ctx).toList()) }
     var newWord by remember { mutableStateOf("") }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Protected Button Keywords") },
+        onDismissRequest = onDismiss, title = { Text("Protected Button Keywords") },
         text = {
-            Column(
-                modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
+            Column(modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(
-                        value = newWord,
-                        onValueChange = { newWord = it },
-                        label = { Text("Add word") },
-                        modifier = Modifier.weight(1f)
-                    )
+                    OutlinedTextField(value = newWord, onValueChange = { newWord = it }, label = { Text("Add word") }, modifier = Modifier.weight(1f))
                     Button(onClick = {
                         val clean = newWord.trim().lowercase()
-                        if (clean.isNotEmpty() && !keywords.contains(clean)) {
-                            keywords = keywords + clean
-                            SafetyGuard.saveKeywords(ctx, keywords)
-                            newWord = ""
-                        }
+                        if (clean.isNotEmpty() && !keywords.contains(clean)) { keywords = keywords + clean; SafetyGuard.saveKeywords(ctx, keywords); newWord = "" }
                     }) { Text("Add") }
                 }
                 keywords.forEach { kw ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text(kw)
-                        TextButton(onClick = {
-                            keywords = keywords - kw
-                            SafetyGuard.saveKeywords(ctx, keywords)
-                        }) { Text("Remove") }
+                        TextButton(onClick = { keywords = keywords - kw; SafetyGuard.saveKeywords(ctx, keywords) }) { Text("Remove") }
                     }
                 }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
-        dismissButton = {
-            TextButton(onClick = {
-                SafetyGuard.resetToDefaults(ctx)
-                keywords = SafetyGuard.getKeywords(ctx).toList()
-            }) { Text("Reset") }
-        }
+        dismissButton = { TextButton(onClick = { SafetyGuard.resetToDefaults(ctx); keywords = SafetyGuard.getKeywords(ctx).toList() }) { Text("Reset") } }
     )
 }
 
@@ -281,5 +264,52 @@ fun InstalledAppsDialog(apps: List<Pair<String, String>>, onDismiss: () -> Unit)
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}
+
+@Composable
+fun MemoryAndRoutinesDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var facts by remember { mutableStateOf(MemoryStore.getFacts(ctx)) }
+    var routines by remember { mutableStateOf(MemoryStore.getRoutines(ctx).toList()) }
+    AlertDialog(
+        onDismissRequest = onDismiss, title = { Text("Learned Memory & Routines") },
+        text = {
+            Column(modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Facts (${facts.size}):", style = MaterialTheme.typography.titleSmall)
+                facts.forEach { f ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(f, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { MemoryStore.removeFact(ctx, f); facts = MemoryStore.getFacts(ctx) }) { Text("Forget") }
+                    }
+                }
+                Text("Routines (${routines.size}):", style = MaterialTheme.typography.titleSmall)
+                routines.forEach { (trig, steps) ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("\"$trig\" -> $steps", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { MemoryStore.removeRoutine(ctx, trig); routines = MemoryStore.getRoutines(ctx).toList() }) { Text("Delete") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}
+
+@Composable
+fun GitHubSettingsDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var repo by remember { mutableStateOf(GitHubSelfCoder.getRepo(ctx)) }
+    var token by remember { mutableStateOf(GitHubSelfCoder.getToken(ctx)) }
+    AlertDialog(
+        onDismissRequest = onDismiss, title = { Text("GitHub Self-Coding Settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = repo, onValueChange = { repo = it }, label = { Text("Repo (username/Android-assistant)") })
+                OutlinedTextField(value = token, onValueChange = { token = it }, label = { Text("GitHub Personal Access Token") })
+            }
+        },
+        confirmButton = { TextButton(onClick = { GitHubSelfCoder.saveConfig(ctx, repo, token); onDismiss() }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
 }
