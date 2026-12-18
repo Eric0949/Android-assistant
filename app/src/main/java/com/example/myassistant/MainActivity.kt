@@ -41,12 +41,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var currentWakeWord by mutableStateOf("maple")
     private var currentLocale by mutableStateOf("en-PH")
     private var installedAppsList by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    private var voiceLockEnabled by mutableStateOf(false)
+    private var enrolledPitchHz by mutableStateOf(0f)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         currentWakeWord = ConversationManager.getWakeWord(this)
         currentLocale = ConversationManager.getLocale(this)
         installedAppsList = AppIntents.listInstalledApps(this)
+        voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
+        enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this)
 
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) perms.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -73,6 +77,33 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         }
                         OutlinedButton(onClick = { toggleFloatingBubble() }, modifier = Modifier.fillMaxWidth()) {
                             Text("Start Floating Wake-Word Bubble")
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    speechRecognizer.cancel()
+                                    lifecycleScope.launch {
+                                        statusText = "Speak naturally for 2.5 seconds..."
+                                        statusText = VoiceProfileManager.enrollOwnerVoice(this@MainActivity)
+                                        voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
+                                        enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (enrolledPitchHz > 0f) "Re-Enroll (${enrolledPitchHz.toInt()}Hz)" else "Enroll My Voice")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val next = !voiceLockEnabled
+                                    VoiceProfileManager.setVoiceLockEnabled(this@MainActivity, next)
+                                    voiceLockEnabled = next
+                                    statusText = if (next) "Voice-Only Lock: ON" else "Voice-Only Lock: OFF"
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(if (voiceLockEnabled) "Voice Lock: ON" else "Voice Lock: OFF")
+                            }
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { showMemoryDialog = true }, modifier = Modifier.weight(1f)) { Text("Memory & Routines") }
@@ -196,7 +227,7 @@ fun ApiSettingsDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("llm_prefs", android.content.Context.MODE_PRIVATE) }
     var baseUrl by remember { mutableStateOf(prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL) ?: "") }
-    var apiKey by remember { mutableStateOf(prefs.getString("api_key", "ollama") ?: "") }
+    var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
     var model by remember { mutableStateOf(prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: "") }
     AlertDialog(
         onDismissRequest = onDismiss, title = { Text("API Settings") },
