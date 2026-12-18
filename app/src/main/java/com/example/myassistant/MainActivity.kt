@@ -93,10 +93,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                if (continuousMode) "Listening (Hands-Free)..."
-                                else "Start Hands-Free Conversation"
-                            )
+                            Text(if (continuousMode) "Listening (Hands-Free)..." else "Start Hands-Free Conversation")
                         }
 
                         OutlinedButton(
