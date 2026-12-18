@@ -20,10 +20,14 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
         fun clearHistory() = history.clear()
 
         fun isOnline(context: Context): Boolean {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val net = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(net) ?: return false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            } catch (_: Exception) {
+                true
+            }
         }
 
         fun loadFromPrefs(context: Context): LlmClient {
@@ -32,7 +36,7 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             var k = p.getString("api_key", "")?.trim().orEmpty()
             var m = p.getString("model", DEFAULT_MODEL)?.trim().orEmpty().ifEmpty { DEFAULT_MODEL }
 
-            if (u.contains("127.0.0.1") || u.contains("localhost")) {
+            if (u.contains("127.0.0.1") || u.contains("localhost") || u == "https://googleapis.com") {
                 u = DEFAULT_BASE_URL
                 m = DEFAULT_MODEL
                 if (k == "ollama") k = ""
@@ -98,8 +102,15 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
                 for (i in 0 until calls.length()) {
                     val c = calls.getJSONObject(i)
                     val fn = c.getJSONObject("function")
-                    val out = onToolCall(fn.getString("name"), fn.optString("arguments", "{}"))
-                    messages.put(JSONObject().put("role", "tool").put("tool_call_id", c.getString("id")).put("content", out))
+                    val fnName = fn.getString("name")
+                    val out = onToolCall(fnName, fn.optString("arguments", "{}"))
+                    messages.put(
+                        JSONObject()
+                            .put("role", "tool")
+                            .put("tool_call_id", c.getString("id"))
+                            .put("name", fnName)
+                            .put("content", out)
+                    )
                 }
             } else {
                 val reply = msg.optString("content", "Done.").trim()
@@ -132,8 +143,14 @@ class LlmClient(private val baseUrl: String, private val apiKey: String, private
             conn.outputStream.use { it.write(bodyJson.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val text = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (code in 200..299) JSONObject(text)
-            else JSONObject().put("err", "API error $code. Check Base URL or API key.")
+            if (code in 200..299) {
+                JSONObject(text)
+            } else {
+                val detail = try {
+                    JSONObject(text).optJSONObject("error")?.optString("message").orEmpty().take(80)
+                } catch (_: Exception) { "" }
+                JSONObject().put("err", "API error $code. $detail".trim())
+            }
         } catch (_: Exception) {
             null
         }
