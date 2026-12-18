@@ -38,7 +38,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showWakeDialog by mutableStateOf(false)
     private var showAppsDialog by mutableStateOf(false)
     private var showMemoryDialog by mutableStateOf(false)
-    private var showGithubDialog by mutableStateOf(false)
     private var currentWakeWord by mutableStateOf("maple")
     private var currentLocale by mutableStateOf("en-PH")
     private var installedAppsList by mutableStateOf<List<Pair<String, String>>>(emptyList())
@@ -77,10 +76,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { showMemoryDialog = true }, modifier = Modifier.weight(1f)) { Text("Memory & Routines") }
-                            OutlinedButton(onClick = { showGithubDialog = true }, modifier = Modifier.weight(1f)) { Text("GitHub Coder") }
-                        }
-                        OutlinedButton(onClick = { installedAppsList = AppIntents.listInstalledApps(this@MainActivity); showAppsDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                            Text("View Installed Apps (${installedAppsList.size})")
+                            OutlinedButton(onClick = {
+                                installedAppsList = AppIntents.listInstalledApps(this@MainActivity)
+                                showAppsDialog = true
+                            }, modifier = Modifier.weight(1f)) { Text("Apps (${installedAppsList.size})") }
                         }
                         OutlinedButton(onClick = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, modifier = Modifier.fillMaxWidth()) {
                             Text("Enable Accessibility Service")
@@ -114,7 +113,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }) { showWakeDialog = false }
                     if (showAppsDialog) InstalledAppsDialog(installedAppsList) { showAppsDialog = false }
                     if (showMemoryDialog) MemoryAndRoutinesDialog { showMemoryDialog = false }
-                    if (showGithubDialog) GitHubSettingsDialog { showGithubDialog = false }
                 }
             }
         }
@@ -161,7 +159,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 }
                 lifecycleScope.launch {
                     val apps = AppIntents.listInstalledAppNames(this@MainActivity)
-                    val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot() ?: "Accessibility inactive."
+                    val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: "Accessibility inactive."
                     val reply = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(this@MainActivity, spoken, "$screen | Installed apps: $apps") { t, a ->
                         ToolExecutor.executeTool(this@MainActivity, t, a)
                     }
@@ -198,7 +196,7 @@ fun ApiSettingsDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("llm_prefs", android.content.Context.MODE_PRIVATE) }
     var baseUrl by remember { mutableStateOf(prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL) ?: "") }
-    var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
+    var apiKey by remember { mutableStateOf(prefs.getString("api_key", "ollama") ?: "") }
     var model by remember { mutableStateOf(prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: "") }
     AlertDialog(
         onDismissRequest = onDismiss, title = { Text("API Settings") },
@@ -293,23 +291,5 @@ fun MemoryAndRoutinesDialog(onDismiss: () -> Unit) {
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
-    )
-}
-
-@Composable
-fun GitHubSettingsDialog(onDismiss: () -> Unit) {
-    val ctx = LocalContext.current
-    var repo by remember { mutableStateOf(GitHubSelfCoder.getRepo(ctx)) }
-    var token by remember { mutableStateOf(GitHubSelfCoder.getToken(ctx)) }
-    AlertDialog(
-        onDismissRequest = onDismiss, title = { Text("GitHub Self-Coding Settings") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = repo, onValueChange = { repo = it }, label = { Text("Repo (username/Android-assistant)") })
-                OutlinedTextField(value = token, onValueChange = { token = it }, label = { Text("GitHub Personal Access Token") })
-            }
-        },
-        confirmButton = { TextButton(onClick = { GitHubSelfCoder.saveConfig(ctx, repo, token); onDismiss() }) { Text("Save") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
 }
