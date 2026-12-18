@@ -6,8 +6,10 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 object VoiceProfileManager {
     private const val PREFS = "voice_profile_prefs"
@@ -30,18 +32,13 @@ object VoiceProfileManager {
     @SuppressLint("MissingPermission")
     suspend fun enrollOwnerVoice(context: Context, durationMs: Long = 2500L): String = withContext(Dispatchers.IO) {
         val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minBuf <= 0) return@withContext "Microphone unavailable for voice enrollment."
+        if (minBuf <= 0) return@withContext "Microphone unavailable."
 
         val recorder = AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2
         )
 
         val totalSamples = ((SAMPLE_RATE * durationMs) / 1000L).toInt()
@@ -58,21 +55,22 @@ object VoiceProfileManager {
         } catch (e: Exception) {
             return@withContext "Enrollment failed: ${e.message}"
         } finally {
-            recorder.release()
+            try { recorder.release() } catch (_: Exception) {}
         }
 
-        val stats = analyzeVocalSignature(buffer, offset)
-        if (stats.first <= 0f) {
-            return@withContext "No clear voice detected. Speak closer to the mic and try again."
+        delay(80)
+        val (pitch, zcr) = analyzeVocalSignature(buffer, offset)
+        if (pitch <= 0f) {
+            return@withContext "Didn't hear your voice clearly. Tap Enroll again and speak naturally."
         }
 
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putFloat("enrolled_pitch", stats.first)
-            .putFloat("enrolled_zcr", stats.second)
+            .putFloat("enrolled_pitch", pitch)
+            .putFloat("enrolled_zcr", zcr)
             .putBoolean("voice_lock_enabled", true)
             .apply()
 
-        "Voice enrolled! Pitch: ${stats.first.toInt()} Hz. Voice-only lock is now ON."
+        "Voice saved (${pitch.toInt()} Hz)! Voice-Only Lock is now ON."
     }
 
     @SuppressLint("MissingPermission")
@@ -83,21 +81,16 @@ object VoiceProfileManager {
         val targetZcr = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getFloat("enrolled_zcr", 0f)
 
         val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuf <= 0) return@withContext true
 
         val recorder = AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf
         )
 
-        val probe = ShortArray(SAMPLE_RATE / 2) // 0.5s quick vocal check
+        val probe = ShortArray(SAMPLE_RATE / 3) // 0.33s fast check
         var offset = 0
         try {
             recorder.startRecording()
@@ -109,15 +102,16 @@ object VoiceProfileManager {
         } catch (_: Exception) {
             return@withContext true
         } finally {
-            recorder.release()
+            try { recorder.release() } catch (_: Exception) {}
         }
 
+        delay(60)
         val (pitch, zcr) = analyzeVocalSignature(probe, offset)
-        if (pitch <= 0f) return@withContext true // Low-volume check fallback
+        if (pitch <= 0f) return@withContext true // If user already finished speaking before probe, allow wake word
 
         val pitchDiff = abs(pitch - targetPitch)
         val zcrDiff = abs(zcr - targetZcr)
-        pitchDiff <= 55f && zcrDiff <= 0.08f
+        pitchDiff <= 45f && zcrDiff <= 0.07f
     }
 
     private fun analyzeVocalSignature(samples: ShortArray, count: Int): Pair<Float, Float> {
@@ -131,10 +125,9 @@ object VoiceProfileManager {
                 zeroCrossings++
             }
         }
-        val rms = kotlin.math.sqrt(energy / count)
-        if (rms < 350.0) return 0f to 0f
+        val rms = sqrt(energy / count)
+        if (rms < 300.0) return 0f to 0f
 
-        // Autocorrelation pitch estimation (75 Hz - 320 Hz human vocal range)
         val minLag = SAMPLE_RATE / 320
         val maxLag = SAMPLE_RATE / 75
         var bestLag = -1
