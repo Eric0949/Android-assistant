@@ -77,13 +77,16 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             return
         }
         isRunning = true
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyAssistant::Wake").apply { acquire(3600000L) }
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyAssistant::Wake").apply { acquire(3600000L) }
+        } catch (_: Exception) {}
+
         createNotificationChannel()
         val notif = buildNotification("Listening for \"${ConversationManager.getWakeWord(this)}\"")
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else {
                 startForeground(NOTIF_ID, notif)
             }
@@ -91,11 +94,12 @@ class FloatingAssistantService : Service(), TextToSpeech.OnInitListener {
             stopSelf()
             return
         }
+
         tts = TextToSpeech(this, this)
         setupBubbleOverlay()
-        cachedAppsList = AppIntents.listInstalledAppNames(this)
+        cachedAppsList = try { AppIntents.listInstalledAppNames(this) } catch (_: Exception) { "" }
         recreateSpeechRecognizer()
-        mainHandler.postDelayed({ listenNextTurn() }, 300)
+        mainHandler.postDelayed({ listenNextTurn() }, 350)
     }
 
     private fun recreateSpeechRecognizer() {
