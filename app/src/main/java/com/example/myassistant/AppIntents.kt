@@ -5,20 +5,46 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.AlarmClock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 object AppIntents {
 
-    fun navigateGoogleMaps(context: Context, destination: String): Boolean {
+    suspend fun navigateGoogleMaps(context: Context, destination: String): Boolean {
         return try {
-            val uri = Uri.parse("google.navigation:q=${Uri.encode(destination)}")
-            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                setPackage("com.google.android.apps.maps")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val svc = AssistantAccessibilityService.instance
+            val activePkg = svc?.dumpScreenSnapshot().orEmpty()
+
+            if (svc != null && activePkg.contains("com.google.android.apps.maps")) {
+                withContext(Dispatchers.Main) {
+                    svc.clickByText("Exit navigation") ||
+                        svc.clickByText("Exit") ||
+                        svc.clickByText("Close")
+                }
+                delay(700)
             }
-            context.startActivity(intent)
+
+            val encoded = Uri.encode(destination)
+            val navUri = Uri.parse("google.navigation:q=$encoded&mode=d")
+            val navIntent = Intent(Intent.ACTION_VIEW, navUri).apply {
+                setPackage("com.google.android.apps.maps")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            context.startActivity(navIntent)
             true
-        } catch (e: Exception) {
-            false
+        } catch (_: Exception) {
+            try {
+                val geoUri = Uri.parse("geo:0,0?q=${Uri.encode(destination)}")
+                val fallback = Intent(Intent.ACTION_VIEW, geoUri).apply {
+                    setPackage("com.google.android.apps.maps")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(fallback)
+                true
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -38,14 +64,8 @@ object AppIntents {
 
             val encoded = Uri.encode(query)
             val deepUri = when {
-                pkg.contains("youtube") ->
-                    Uri.parse("https://youtube.com")
-                pkg.contains("netflix") ->
-                    Uri.parse("https://netflix.com")
-                pkg.contains("shopee") ->
-                    Uri.parse("shopee://search?keyword=$encoded")
-                pkg.contains("lazada") ->
-                    Uri.parse("lazada://search?q=$encoded")
+                pkg.contains("shopee") -> Uri.parse("shopee://search?keyword=$encoded")
+                pkg.contains("lazada") -> Uri.parse("lazada://search?q=$encoded")
                 else -> null
             }
 
@@ -61,7 +81,7 @@ object AppIntents {
             }
 
             openApp(context, pkg)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             openApp(context, pkg)
         }
     }
@@ -122,7 +142,7 @@ object AppIntents {
             }
             context.startActivity(intent)
             true
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
