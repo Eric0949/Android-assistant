@@ -27,7 +27,7 @@ jobs:
           gradle-version: '8.9'
 
       - name: Fix AndroidManifest namespace
-        run: |
+        run: sed -i 's|xmlns:android="[^"]*"|xmlns:android="http://\x73\x63\x68\x65\x6d\x61\https://android.com"|' app/src/main/AndroidManifest.xml
           python3 -c '
           p = "app/src/main/AndroidManifest.xml"
           txt = open(p).read()
