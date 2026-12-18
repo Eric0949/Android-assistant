@@ -14,18 +14,17 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     companion object {
         var instance: AssistantAccessibilityService? = null
+        @Volatile
+        var cancelCurrentAction = false
         private val recentUserActions = mutableListOf<String>()
 
-        fun getLearnedActionsSummary(): String {
-            return if (recentUserActions.isEmpty()) "None yet"
-            else recentUserActions.joinToString(" -> ")
-        }
+        fun getLearnedActionsSummary(): String =
+            if (recentUserActions.isEmpty()) "None yet" else recentUserActions.joinToString(" -> ")
     }
 
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        instance = this
-    }
+    override fun onServiceConnected() { super.onServiceConnected(); instance = this }
+    override fun onInterrupt() {}
+    override fun onDestroy() { instance = null; super.onDestroy() }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
@@ -48,17 +47,8 @@ class AssistantAccessibilityService : AccessibilityService() {
 
         if (entry != null && recentUserActions.lastOrNull() != entry) {
             recentUserActions.add(entry)
-            while (recentUserActions.size > 15) {
-                recentUserActions.removeAt(0)
-            }
+            while (recentUserActions.size > 15) recentUserActions.removeAt(0)
         }
-    }
-
-    override fun onInterrupt() {}
-
-    override fun onDestroy() {
-        instance = null
-        super.onDestroy()
     }
 
     fun clickByText(targetText: String): Boolean {
@@ -80,10 +70,10 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     suspend fun typeTextFluidly(text: String): Boolean {
+        cancelCurrentAction = false
         val root = rootInActiveWindow ?: return false
         val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: findFirstEditableNode(root)
-            ?: return false
+            ?: findFirstEditableNode(root) ?: return false
 
         val rect = Rect()
         target.getBoundsInScreen(rect)
@@ -95,15 +85,12 @@ class AssistantAccessibilityService : AccessibilityService() {
 
         val currentTyped = StringBuilder()
         for (ch in text) {
+            if (cancelCurrentAction) return false
             currentTyped.append(ch)
             val args = Bundle().apply {
-                putCharSequence(
-                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                    currentTyped.toString()
-                )
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, currentTyped.toString())
             }
-            val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (!ok) return false
+            if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
             delay(45L)
         }
         return true
@@ -113,20 +100,16 @@ class AssistantAccessibilityService : AccessibilityService() {
         if (node == null) return null
         if (node.isEditable) return node
         for (i in 0 until node.childCount) {
-            val found = findFirstEditableNode(node.getChild(i))
-            if (found != null) return found
+            findFirstEditableNode(node.getChild(i))?.let { return it }
         }
         return null
     }
 
     fun submitSearchAction(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-        } else {
-            false
-        }
+        } else false
     }
 
     fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -134,37 +117,30 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
         TouchRippleOverlay.showTapRipple(this, x, y)
         val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
-            .build()
+        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 80)).build()
         return dispatchGesture(gesture, null, null)
     }
 
     fun dragOnScreen(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 500): Boolean {
         TouchRippleOverlay.showTapRipple(this, startX, startY)
-        val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
-        }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
-            .build()
+        val path = Path().apply { moveTo(startX, startY); lineTo(endX, endY) }
+        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, durationMs)).build()
         return dispatchGesture(gesture, null, null)
     }
 
     fun swipeUp() {
-        val metrics = resources.displayMetrics
-        val x = metrics.widthPixels / 2f
-        dragOnScreen(x, metrics.heightPixels * 0.8f, x, metrics.heightPixels * 0.2f, 260)
+        val m = resources.displayMetrics
+        val x = m.widthPixels / 2f
+        dragOnScreen(x, m.heightPixels * 0.8f, x, m.heightPixels * 0.2f, 260)
     }
 
     suspend fun closeCurrentApp(forceSwipeRecents: Boolean = true): Boolean {
         if (!forceSwipeRecents) return performGlobalAction(GLOBAL_ACTION_HOME)
         if (!performGlobalAction(GLOBAL_ACTION_RECENTS)) return performGlobalAction(GLOBAL_ACTION_HOME)
         delay(650)
-        val metrics = resources.displayMetrics
-        val cx = metrics.widthPixels / 2f
-        dragOnScreen(cx, metrics.heightPixels * 0.55f, cx, metrics.heightPixels * 0.12f, 240)
+        val m = resources.displayMetrics
+        val cx = m.widthPixels / 2f
+        dragOnScreen(cx, m.heightPixels * 0.55f, cx, m.heightPixels * 0.12f, 240)
         delay(500)
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
@@ -172,7 +148,7 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun dumpScreenSnapshot(maxItems: Int = 55): String {
         val root = rootInActiveWindow ?: return "Screen unavailable (Accessibility Service disconnected)."
         val pkg = root.packageName?.toString() ?: "unknown"
-        val metrics = resources.displayMetrics
+        val m = resources.displayMetrics
         val items = mutableListOf<String>()
         val rect = Rect()
 
@@ -180,7 +156,6 @@ class AssistantAccessibilityService : AccessibilityService() {
             if (node == null || items.size >= maxItems) return
             val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-
             if (label != null || node.isEditable) {
                 node.getBoundsInScreen(rect)
                 val tags = mutableListOf<String>()
@@ -190,13 +165,9 @@ class AssistantAccessibilityService : AccessibilityService() {
                 val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
                 items.add("\"$name\"@(${rect.centerX()},${rect.centerY()})$suffix")
             }
-            for (i in 0 until node.childCount) {
-                traverse(node.getChild(i))
-            }
+            for (i in 0 until node.childCount) traverse(node.getChild(i))
         }
-
         traverse(root)
-        return "Screen: ${metrics.widthPixels}x${metrics.heightPixels} | ActiveApp: $pkg | " +
-            "RecentUserActions: [${getLearnedActionsSummary()}] | Elements: ${items.joinToString(", ")}"
+        return "Screen: ${m.widthPixels}x${m.heightPixels} | ActiveApp: $pkg | RecentUserActions: [${getLearnedActionsSummary()}] | Elements: ${items.joinToString(", ")}"
     }
 }
