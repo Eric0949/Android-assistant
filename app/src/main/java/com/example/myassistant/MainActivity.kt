@@ -22,6 +22,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
@@ -45,7 +46,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         currentWakeWord = ConversationManager.getWakeWord(this)
         currentLocale = ConversationManager.getLocale(this)
         installedAppsList = AppIntents.listInstalledApps(this)
@@ -117,12 +117,17 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         }
 
                         OutlinedButton(
-                            onClick = {
-                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            },
+                            onClick = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Enable Accessibility Service")
+                        }
+
+                        OutlinedButton(
+                            onClick = { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Enable Messenger Notification Reader")
                         }
 
                         OutlinedButton(
@@ -136,16 +141,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = { showApiDialog = true },
-                                modifier = Modifier.weight(1f)
-                            ) {
+                            OutlinedButton(onClick = { showApiDialog = true }, modifier = Modifier.weight(1f)) {
                                 Text("API Settings")
                             }
-                            OutlinedButton(
-                                onClick = { showWakeDialog = true },
-                                modifier = Modifier.weight(1f)
-                            ) {
+                            OutlinedButton(onClick = { showWakeDialog = true }, modifier = Modifier.weight(1f)) {
                                 Text("Wake Word")
                             }
                         }
@@ -154,10 +153,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = { showSafetyDialog = true },
-                                modifier = Modifier.weight(1f)
-                            ) {
+                            OutlinedButton(onClick = { showSafetyDialog = true }, modifier = Modifier.weight(1f)) {
                                 Text("Safety Keywords")
                             }
                             OutlinedButton(
@@ -178,12 +174,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         }
                     }
 
-                    if (showApiDialog) {
-                        ApiSettingsDialog(onDismiss = { showApiDialog = false })
-                    }
-                    if (showSafetyDialog) {
-                        SafetyKeywordsDialog(onDismiss = { showSafetyDialog = false })
-                    }
+                    if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
+                    if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
                     if (showWakeDialog) {
                         WakeWordDialog(
                             currentWord = currentWakeWord,
@@ -208,32 +200,21 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private fun toggleFloatingBubble() {
         if (!Settings.canDrawOverlays(this)) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
-            )
-            startActivity(intent)
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             statusText = "Allow 'Display over other apps', then tap Start Floating Bubble again."
             return
         }
-        val svcIntent = Intent(this, FloatingAssistantService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(svcIntent)
-        } else {
-            startService(svcIntent)
-        }
+        val i = Intent(this, FloatingAssistantService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
         statusText = "Floating bubble started! Say \"$currentWakeWord\" anywhere."
     }
 
     private fun requestIgnoreBatteryOptimizations() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
         } else {
-            statusText = "Background battery exemption is already active."
+            statusText = "Background battery exemption already active."
         }
     }
 
@@ -243,12 +224,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLocale)
         }
         speechRecognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
+            override fun onReadyForSpeech(p: Bundle?) {
                 statusText = "Listening ($currentLocale)..."
             }
 
-            override fun onResults(results: Bundle?) {
-                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            override fun onResults(r: Bundle?) {
+                val spoken = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()?.trim().orEmpty()
                 if (spoken.isBlank()) {
                     if (continuousMode) startListening()
@@ -265,31 +246,31 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 if (ConversationManager.isStopPhrase(spoken)) {
                     continuousMode = false
                     LlmClient.clearHistory()
-                    speakReply("Goodbye! Say $currentWakeWord anytime.")
+                    speakReply("Goodbye!")
                     return
                 }
                 lifecycleScope.launch {
                     val apps = AppIntents.listInstalledAppNames(this@MainActivity)
                     val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot()
-                        ?: "Accessibility service inactive."
-                    val client = LlmClient.loadFromPrefs(this@MainActivity)
-                    val reply = client.chatWithTools(spoken, "$screen | Installed apps: $apps") { toolName, argsJson ->
-                        ToolExecutor.executeTool(this@MainActivity, toolName, argsJson)
-                    }
+                        ?: "Accessibility inactive."
+                    val reply = LlmClient.loadFromPrefs(this@MainActivity)
+                        .chatWithTools(spoken, "$screen | Installed apps: $apps") { t, a ->
+                            ToolExecutor.executeTool(this@MainActivity, t, a)
+                        }
                     speakReply(reply)
                 }
             }
 
-            override fun onError(error: Int) {
+            override fun onError(e: Int) {
                 if (continuousMode) startListening()
             }
 
             override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onRmsChanged(v: Float) {}
+            override fun onBufferReceived(b: ByteArray?) {}
             override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
+            override fun onPartialResults(p: Bundle?) {}
+            override fun onEvent(t: Int, p: Bundle?) {}
         })
         speechRecognizer.startListening(intent)
     }
@@ -297,18 +278,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun speakReply(text: String) {
         statusText = text
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) {
-                if (continuousMode) {
-                    runOnUiThread { startListening() }
-                }
+            override fun onStart(id: String?) {}
+            override fun onDone(id: String?) {
+                if (continuousMode) runOnUiThread { startListening() }
             }
 
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) {
-                if (continuousMode) {
-                    runOnUiThread { startListening() }
-                }
+            @Deprecated("Deprecated")
+            override fun onError(id: String?) {
+                if (continuousMode) runOnUiThread { startListening() }
             }
         })
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "main_reply")
@@ -327,14 +304,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
 @Composable
 fun ApiSettingsDialog(onDismiss: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val prefs = remember { context.getSharedPreferences("llm_prefs", android.content.Context.MODE_PRIVATE) }
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("llm_prefs", android.content.Context.MODE_PRIVATE) }
     var baseUrl by remember { mutableStateOf(prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL) ?: "") }
     var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
     var model by remember { mutableStateOf(prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: "") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("OpenAI-Compatible API Settings") },
+        title = { Text("API Settings") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("Base URL") })
@@ -344,7 +321,7 @@ fun ApiSettingsDialog(onDismiss: () -> Unit) {
         },
         confirmButton = {
             TextButton(onClick = {
-                LlmClient.saveToPrefs(context, baseUrl, apiKey, model)
+                LlmClient.saveToPrefs(ctx, baseUrl, apiKey, model)
                 onDismiss()
             }) { Text("Save") }
         },
@@ -361,10 +338,7 @@ fun WakeWordDialog(currentWord: String, onSave: (String) -> Unit, onDismiss: () 
         onDismissRequest = onDismiss,
         title = { Text("Activation Wake Word") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Or say: \"Please activate when I say [name]\"")
-                OutlinedTextField(value = word, onValueChange = { word = it }, label = { Text("Wake word") })
-            }
+            OutlinedTextField(value = word, onValueChange = { word = it }, label = { Text("Wake word") })
         },
         confirmButton = {
             TextButton(onClick = { if (word.isNotBlank()) onSave(word) }) { Text("Save") }
@@ -377,15 +351,17 @@ fun WakeWordDialog(currentWord: String, onSave: (String) -> Unit, onDismiss: () 
 
 @Composable
 fun SafetyKeywordsDialog(onDismiss: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var keywords by remember { mutableStateOf(SafetyGuard.getKeywords(context).toList()) }
+    val ctx = LocalContext.current
+    var keywords by remember { mutableStateOf(SafetyGuard.getKeywords(ctx).toList()) }
     var newWord by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Protected Button Keywords") },
         text = {
             Column(
-                modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .heightIn(max = 300.dp)
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -399,7 +375,7 @@ fun SafetyKeywordsDialog(onDismiss: () -> Unit) {
                         val clean = newWord.trim().lowercase()
                         if (clean.isNotEmpty() && !keywords.contains(clean)) {
                             keywords = keywords + clean
-                            SafetyGuard.saveKeywords(context, keywords.toSet())
+                            SafetyGuard.saveKeywords(ctx, keywords.toSet())
                             newWord = ""
                         }
                     }) { Text("Add") }
@@ -413,7 +389,7 @@ fun SafetyKeywordsDialog(onDismiss: () -> Unit) {
                         Text(kw)
                         TextButton(onClick = {
                             keywords = keywords - kw
-                            SafetyGuard.saveKeywords(context, keywords.toSet())
+                            SafetyGuard.saveKeywords(ctx, keywords.toSet())
                         }) { Text("Remove") }
                     }
                 }
@@ -424,9 +400,9 @@ fun SafetyKeywordsDialog(onDismiss: () -> Unit) {
         },
         dismissButton = {
             TextButton(onClick = {
-                SafetyGuard.resetToDefaults(context)
-                keywords = SafetyGuard.getKeywords(context).toList()
-            }) { Text("Reset Defaults") }
+                SafetyGuard.resetToDefaults(ctx)
+                keywords = SafetyGuard.getKeywords(ctx).toList()
+            }) { Text("Reset") }
         }
     )
 }
@@ -438,7 +414,9 @@ fun InstalledAppsDialog(apps: List<Pair<String, String>>, onDismiss: () -> Unit)
         title = { Text("Installed Apps (${apps.size})") },
         text = {
             Column(
-                modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())
+                modifier = Modifier
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState())
             ) {
                 apps.forEach { (label, pkg) ->
                     Text(
