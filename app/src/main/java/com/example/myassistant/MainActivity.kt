@@ -230,7 +230,7 @@ fun SafetyKeywordsDialog(onDismiss: () -> Unit) {
                     OutlinedTextField(value = newWord, onValueChange = { newWord = it }, label = { Text("Add word") }, modifier = Modifier.weight(1f))
                     Button(onClick = {
                         val clean = newWord.trim().lowercase()
-                        if (clean.isNotEmpty() && !keywords.contains(clean)) { keywords = keywords + clean; SafetyGuard.saveKeywords(ctx, keywords.toSet()); newWord = "" }
+                        if (clean.isNotEmpty() && !keywords.contains(clean)) { keywords = keywords + clean; SafetyGuard.saveKeywords(ctx, keywords)); newWord = "" }
                     }) { Text("Add") }
                 }
                 keywords.forEach { kw ->
