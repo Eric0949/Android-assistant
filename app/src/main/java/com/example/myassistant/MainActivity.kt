@@ -60,8 +60,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -96,8 +94,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private lateinit var speechRecognizer: SpeechRecognizer
     private lateinit var tts: TextToSpeech
 
-    private val messages = mutableStateListOf<ChatMessageItem>()
-    private var nextMsgId by mutableLongStateOf(1L)
+    private val messages = ChatUiBridge.messages
     private var promptInput by mutableStateOf("")
     private var isGenerating by mutableStateOf(false)
     private var isListening by mutableStateOf(false)
@@ -153,23 +150,284 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             .fillMaxSize()
                             .imePadding()
                     ) {
-                        TopBarSection()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MapleTheme.surface)
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isGenerating) MapleTheme.secondary else MapleTheme.primary)
+                                )
+                                Column {
+                                    Text(
+                                        text = "Maple",
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MapleTheme.onBackground
+                                    )
+                                    Text(
+                                        text = "Wake: $currentWakeWord • $currentLocale",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MapleTheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilledTonalButton(
+                                    onClick = { toggleFloatingBubble() },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Text("Orb", style = MaterialTheme.typography.labelMedium)
+                                }
+                                OutlinedButton(
+                                    onClick = { showControlsSheet = true },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Text("Settings", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
 
                         if (messages.isEmpty()) {
-                            EmptyStateSection()
-                        } else {
-                            MessageListSection(
-                                listState = listState,
+                            Column(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
-                            )
+                                    .padding(horizontal = 24.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = "Ask Maple anything",
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MapleTheme.onBackground
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Search the web, generate images, find videos, or launch the Live orb.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MapleTheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(18.dp))
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    StarterChip("Generate an image of a neon motorcycle at night") {
+                                        submitUserPrompt(it)
+                                    }
+                                    StarterChip("Find YouTube videos about motorcycle maintenance") {
+                                        submitUserPrompt(it)
+                                    }
+                                    StarterChip("Best scenic motorcycle routes in Bulacan") {
+                                        submitUserPrompt(it)
+                                    }
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(messages, key = { it.id }) { item ->
+                                    ChatBubbleRow(
+                                        item = item,
+                                        onOpenLink = { card -> openWebOrVideo(card) }
+                                    )
+                                }
+                                if (isGenerating) {
+                                    item {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.padding(start = 6.dp, top = 4.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MapleTheme.primary
+                                            )
+                                            Text(
+                                                text = "Thinking...",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MapleTheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        ComposerSection()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MapleTheme.surface)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = promptInput,
+                                onValueChange = { promptInput = it },
+                                placeholder = { Text("Message Maple or say generate image...") },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(24.dp),
+                                maxLines = 4
+                            )
+                            FilledTonalButton(
+                                onClick = {
+                                    if (isListening) {
+                                        isListening = false
+                                        speechRecognizer.cancel()
+                                    } else {
+                                        isListening = true
+                                        speakReplies = true
+                                        startListening()
+                                    }
+                                },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(46.dp)
+                            ) {
+                                Text(if (isListening) "..." else "Mic", style = MaterialTheme.typography.labelSmall)
+                            }
+                            Button(
+                                onClick = {
+                                    val text = promptInput.trim()
+                                    if (text.isNotEmpty() && !isGenerating) {
+                                        promptInput = ""
+                                        speakReplies = false
+                                        submitUserPrompt(text)
+                                    }
+                                },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(46.dp)
+                            ) {
+                                Text("Go", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
 
-                    DialogsSection()
+                    activeVideoUrl?.let { videoUrl ->
+                        AlertDialog(
+                            onDismissRequest = { activeVideoUrl = null },
+                            title = { Text("Video Player") },
+                            text = {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        VideoView(ctx).apply {
+                                            setVideoURI(Uri.parse(videoUrl))
+                                            setOnPreparedListener { mp ->
+                                                mp.isLooping = false
+                                                start()
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(220.dp)
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { activeVideoUrl = null }) { Text("Close") }
+                            }
+                        )
+                    }
+
+                    if (showControlsSheet) {
+                        ControlsDialog(
+                            currentWakeWord = currentWakeWord,
+                            currentLocale = currentLocale,
+                            voiceLockEnabled = voiceLockEnabled,
+                            autoReplyEnabled = autoReplyEnabled,
+                            enrolledPitchHz = enrolledPitchHz,
+                            appCount = installedAppsList.size,
+                            onEnrollVoice = {
+                                speechRecognizer.cancel()
+                                lifecycleScope.launch {
+                                    val res = VoiceProfileManager.enrollOwnerVoice(this@MainActivity)
+                                    voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
+                                    enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
+                                    appendAssistantMessage(res)
+                                }
+                            },
+                            onToggleVoiceLock = {
+                                val next = !voiceLockEnabled
+                                VoiceProfileManager.setVoiceLockEnabled(this@MainActivity, next)
+                                voiceLockEnabled = next
+                            },
+                            onToggleAutoReply = {
+                                val next = !autoReplyEnabled
+                                StyleMemoryStore.setAutoReplyEnabled(this@MainActivity, next)
+                                autoReplyEnabled = next
+                            },
+                            onCycleLocale = {
+                                val next = when (currentLocale) {
+                                    "en-PH" -> "fil-PH"
+                                    "fil-PH" -> "en-US"
+                                    else -> "en-PH"
+                                }
+                                ConversationManager.setLocale(this@MainActivity, next)
+                                currentLocale = next
+                            },
+                            onOpenApi = { showControlsSheet = false; showApiDialog = true },
+                            onOpenWake = { showControlsSheet = false; showWakeDialog = true },
+                            onOpenMemory = { showControlsSheet = false; showMemoryDialog = true },
+                            onOpenApps = {
+                                installedAppsList = AppIntents.listInstalledApps(this@MainActivity)
+                                showControlsSheet = false
+                                showAppsDialog = true
+                            },
+                            onOpenSafety = { showControlsSheet = false; showSafetyDialog = true },
+                            onOpenAccessibility = {
+                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            },
+                            onOpenNotifications = {
+                                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            },
+                            onOpenBattery = { requestIgnoreBatteryOptimizations() },
+                            onClearChat = {
+                                ChatUiBridge.clear()
+                                LlmClient.clearHistory()
+                                showControlsSheet = false
+                            },
+                            onDismiss = { showControlsSheet = false }
+                        )
+                    }
+
+                    if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
+                    if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
+                    if (showWakeDialog) {
+                        WakeWordDialog(
+                            currentWord = currentWakeWord,
+                            onSave = {
+                                ConversationManager.setWakeWord(this@MainActivity, it)
+                                currentWakeWord = ConversationManager.getWakeWord(this@MainActivity)
+                                showWakeDialog = false
+                            },
+                            onDismiss = { showWakeDialog = false }
+                        )
+                    }
+                    if (showAppsDialog) InstalledAppsDialog(installedAppsList) { showAppsDialog = false }
+                    if (showMemoryDialog) MemoryAndRoutinesDialog { showMemoryDialog = false }
                 }
             }
         }
@@ -193,313 +451,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    // Compose UI sections
-
-    @Composable
-    private fun TopBarSection() {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MapleTheme.surface)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(if (isGenerating) MapleTheme.secondary else MapleTheme.primary)
-                )
-                Column {
-                    Text(
-                        text = "Maple",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MapleTheme.onBackground
-                    )
-                    Text(
-                        text = "Wake: $currentWakeWord • $currentLocale",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MapleTheme.onSurfaceVariant
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilledTonalButton(
-                    onClick = { toggleFloatingBubble() },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Text("Orb", style = MaterialTheme.typography.labelMedium)
-                }
-                OutlinedButton(
-                    onClick = { showControlsSheet = true },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Text("Settings", style = MaterialTheme.typography.labelMedium)
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun EmptyStateSection() {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                text = "Ask Maple anything",
-                fontSize = 24.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MapleTheme.onBackground
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Search the web, generate images, find videos, or launch the Live orb.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MapleTheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(18.dp))
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                StarterChip("Generate an image of a neon motorcycle at night") {
-                    submitUserPrompt(it)
-                }
-                StarterChip("Find YouTube videos about motorcycle maintenance") {
-                    submitUserPrompt(it)
-                }
-                StarterChip("Best scenic motorcycle routes in Bulacan") {
-                    submitUserPrompt(it)
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun MessageListSection(
-        listState: androidx.compose.foundation.lazy.LazyListState,
-        modifier: Modifier = Modifier
-    ) {
-        LazyColumn(
-            state = listState,
-            modifier = modifier,
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            items(messages, key = { it.id }) { item ->
-                ChatBubbleRow(
-                    item = item,
-                    onOpenLink = { card -> openWebOrVideo(card) }
-                )
-            }
-            if (isGenerating) {
-                item {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(start = 6.dp, top = 4.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MapleTheme.primary
-                        )
-                        Text(
-                            text = "Thinking...",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MapleTheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun ComposerSection() {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MapleTheme.surface)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = promptInput,
-                onValueChange = { promptInput = it },
-                placeholder = { Text("Message Maple or say generate image...") },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(24.dp),
-                maxLines = 4
-            )
-            FilledTonalButton(
-                onClick = {
-                    if (isListening) {
-                        isListening = false
-                        speechRecognizer.cancel()
-                    } else {
-                        isListening = true
-                        speakReplies = true
-                        startListening()
-                    }
-                },
-                shape = CircleShape,
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(46.dp)
-            ) {
-                Text(if (isListening) "..." else "Mic", style = MaterialTheme.typography.labelSmall)
-            }
-            Button(
-                onClick = {
-                    val text = promptInput.trim()
-                    if (text.isNotEmpty() && !isGenerating) {
-                        promptInput = ""
-                        speakReplies = false
-                        submitUserPrompt(text)
-                    }
-                },
-                shape = CircleShape,
-                contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(46.dp)
-            ) {
-                Text("Go", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-            }
-        }
-    }
-
-    @Composable
-    private fun DialogsSection() {
-        activeVideoUrl?.let { videoUrl ->
-            AlertDialog(
-                onDismissRequest = { activeVideoUrl = null },
-                title = { Text("Video Player") },
-                text = {
-                    AndroidView(
-                        factory = { ctx ->
-                            VideoView(ctx).apply {
-                                setVideoURI(Uri.parse(videoUrl))
-                                setOnPreparedListener { mp ->
-                                    mp.isLooping = false
-                                    start()
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(220.dp)
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = { activeVideoUrl = null }) { Text("Close") }
-                }
-            )
-        }
-        if (showControlsSheet) {
-            ControlsDialog(
-                currentWakeWord = currentWakeWord,
-                currentLocale = currentLocale,
-                voiceLockEnabled = voiceLockEnabled,
-                autoReplyEnabled = autoReplyEnabled,
-                enrolledPitchHz = enrolledPitchHz,
-                appCount = installedAppsList.size,
-                onEnrollVoice = {
-                    speechRecognizer.cancel()
-                    lifecycleScope.launch {
-                        val res = VoiceProfileManager.enrollOwnerVoice(this@MainActivity)
-                        voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
-                        enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
-                        appendAssistantMessage(res)
-                    }
-                },
-                onToggleVoiceLock = {
-                    val next = !voiceLockEnabled
-                    VoiceProfileManager.setVoiceLockEnabled(this@MainActivity, next)
-                    voiceLockEnabled = next
-                },
-                onToggleAutoReply = {
-                    val next = !autoReplyEnabled
-                    StyleMemoryStore.setAutoReplyEnabled(this@MainActivity, next)
-                    autoReplyEnabled = next
-                },
-                onCycleLocale = {
-                    val next = when (currentLocale) {
-                        "en-PH" -> "fil-PH"
-                        "fil-PH" -> "en-US"
-                        else -> "en-PH"
-                    }
-                    ConversationManager.setLocale(this@MainActivity, next)
-                    currentLocale = next
-                },
-                onOpenApi = { showControlsSheet = false; showApiDialog = true },
-                onOpenWake = { showControlsSheet = false; showWakeDialog = true },
-                onOpenMemory = { showControlsSheet = false; showMemoryDialog = true },
-                onOpenApps = {
-                    installedAppsList = AppIntents.listInstalledApps(this@MainActivity)
-                    showControlsSheet = false
-                    showAppsDialog = true
-                },
-                onOpenSafety = { showControlsSheet = false; showSafetyDialog = true },
-                onOpenAccessibility = {
-                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                },
-                onOpenNotifications = {
-                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                },
-                onOpenBattery = { requestIgnoreBatteryOptimizations() },
-                onClearChat = {
-                    messages.clear()
-                    LlmClient.clearHistory()
-                    showControlsSheet = false
-                },
-                onDismiss = { showControlsSheet = false }
-            )
-        }
-        if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
-        if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
-        if (showWakeDialog) {
-            WakeWordDialog(
-                currentWord = currentWakeWord,
-                onSave = {
-                    ConversationManager.setWakeWord(this@MainActivity, it)
-                    currentWakeWord = ConversationManager.getWakeWord(this@MainActivity)
-                    showWakeDialog = false
-                },
-                onDismiss = { showWakeDialog = false }
-            )
-        }
-        if (showAppsDialog) InstalledAppsDialog(installedAppsList) { showAppsDialog = false }
-        if (showMemoryDialog) MemoryAndRoutinesDialog { showMemoryDialog = false }
-    }
-
-    // Chat, voice & system actions
+    // Messaging & assistant actions
 
     private fun appendAssistantMessage(
         text: String,
         bitmap: Bitmap? = null,
         links: List<WebLinkCard> = emptyList()
     ) {
-        messages.add(
-            ChatMessageItem(
-                id = nextMsgId++,
-                isUser = false,
-                text = text,
-                imageBitmap = bitmap,
-                links = links
-            )
-        )
+        ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links)
         if (speakReplies && text.isNotBlank()) {
             tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "maple_chat_reply")
         }
@@ -508,7 +467,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun submitUserPrompt(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty() || isGenerating) return
-        messages.add(ChatMessageItem(id = nextMsgId++, isUser = true, text = text))
+        ChatUiBridge.addUser(text)
         val trained = ConversationManager.extractTrainedWakeWord(text)
         if (trained != null) {
             ConversationManager.setWakeWord(this, trained)
@@ -595,6 +554,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         speechRecognizer.startListening(intent)
     }
 }
+
+// Chat UI components
 
 @Composable
 private fun StarterChip(text: String, onClick: (String) -> Unit) {
@@ -684,6 +645,8 @@ private fun ChatBubbleRow(item: ChatMessageItem, onOpenLink: (WebLinkCard) -> Un
         }
     }
 }
+
+// Settings & configuration dialogs
 
 @Composable
 private fun ControlsDialog(
