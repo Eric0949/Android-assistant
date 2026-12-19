@@ -2,13 +2,17 @@ package com.example.myassistant
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.delay
+import java.io.ByteArrayOutputStream
 
 class AssistantAccessibilityService : AccessibilityService() {
 
@@ -21,6 +25,8 @@ class AssistantAccessibilityService : AccessibilityService() {
         fun getLearnedActionsSummary(): String =
             if (recentUserActions.isEmpty()) "None yet" else recentUserActions.joinToString(" -> ")
     }
+
+    // --- Service Lifecycle ---
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -52,11 +58,11 @@ class AssistantAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 val label = event.text?.joinToString(" ")?.trim()?.takeIf { it.isNotEmpty() }
                     ?: event.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                if (label != null) "Tapped \"$label\" in $pkg" else null
+                if (label != null) "Tapped $label in $pkg" else null
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 val typed = event.text?.joinToString(" ")?.trim()?.takeIf { it.isNotEmpty() }
-                if (typed != null) "Typed \"$typed\" in $pkg" else null
+                if (typed != null) "Typed $typed in $pkg" else null
             }
             else -> null
         }
@@ -67,23 +73,113 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun clickByText(targetText: String): Boolean {
+    // --- Clicks & Gestures ---
+
+    fun clickByText(targetText: String): Boolean = clickByTextOrDesc(targetText)
+
+    fun clickByTextOrDesc(vararg targets: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        val nodes = root.findAccessibilityNodeInfosByText(targetText)
+        val wanted = targets.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         val rect = Rect()
-        for (node in nodes) {
-            var current: AccessibilityNodeInfo? = node
-            while (current != null) {
-                if (current.isClickable) {
-                    current.getBoundsInScreen(rect)
-                    TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
-                    return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        var bestMatch: AccessibilityNodeInfo? = null
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || bestMatch != null) return
+            val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            val matched = wanted.any { w ->
+                txt == w || desc == w || txt.contains(w) || desc.contains(w)
+            }
+            if (matched) {
+                var clickable: AccessibilityNodeInfo? = node
+                while (clickable != null && !clickable.isClickable) {
+                    clickable = clickable.parent
                 }
-                current = current.parent
+                bestMatch = clickable ?: node
+                return
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
             }
         }
-        return false
+
+        walk(root)
+        val hit = bestMatch ?: return false
+        hit.getBoundsInScreen(rect)
+        TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
+        return if (hit.isClickable) {
+            hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } else {
+            tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
+        }
     }
+
+    fun tapSendButtonSmart(): Boolean {
+        if (clickByTextOrDesc("Send message", "Send SMS", "Send MMS", "Send", "SMS")) {
+            return true
+        }
+        val root = rootInActiveWindow ?: return false
+        val input = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findFirstEditableNode(root)
+        if (input != null) {
+            val rect = Rect()
+            input.getBoundsInScreen(rect)
+            val width = resources.displayMetrics.widthPixels.toFloat()
+            val sendX = (width - 68f).coerceAtLeast(rect.right + 24f)
+            val sendY = rect.exactCenterY()
+            tapAtCoordinates(sendX, sendY)
+            return true
+        }
+        return submitSearchAction()
+    }
+
+    fun tapAtCoordinates(x: Float, y: Float): Boolean {
+        TouchRippleOverlay.showTapRipple(this, x, y)
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun dragOnScreen(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 500
+    ): Boolean {
+        TouchRippleOverlay.showTapRipple(this, startX, startY)
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun swipeUp() {
+        val m = resources.displayMetrics
+        val x = m.widthPixels / 2f
+        dragOnScreen(x, m.heightPixels * 0.8f, x, m.heightPixels * 0.2f, 260)
+    }
+
+    fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+
+    suspend fun closeCurrentApp(forceSwipeRecents: Boolean = true): Boolean {
+        if (!forceSwipeRecents) return performGlobalAction(GLOBAL_ACTION_HOME)
+        if (!performGlobalAction(GLOBAL_ACTION_RECENTS)) return performGlobalAction(GLOBAL_ACTION_HOME)
+        delay(650)
+        val m = resources.displayMetrics
+        val cx = m.widthPixels / 2f
+        dragOnScreen(cx, m.heightPixels * 0.55f, cx, m.heightPixels * 0.12f, 240)
+        delay(500)
+        return performGlobalAction(GLOBAL_ACTION_HOME)
+    }
+
+    // --- Text Input & IME ---
 
     suspend fun typeTextFluidly(text: String): Boolean {
         cancelCurrentAction = false
@@ -104,12 +200,24 @@ class AssistantAccessibilityService : AccessibilityService() {
             if (cancelCurrentAction) return false
             currentTyped.append(ch)
             val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, currentTyped.toString())
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    currentTyped.toString()
+                )
             }
             if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
             delay(45L)
         }
         return true
+    }
+
+    fun submitSearchAction(): Boolean {
+        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        } else {
+            false
+        }
     }
 
     private fun findFirstEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -121,45 +229,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun submitSearchAction(): Boolean {
-        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-        } else false
-    }
-
-    fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
-
-    fun tapAtCoordinates(x: Float, y: Float): Boolean {
-        TouchRippleOverlay.showTapRipple(this, x, y)
-        val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 80)).build()
-        return dispatchGesture(gesture, null, null)
-    }
-
-    fun dragOnScreen(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 500): Boolean {
-        TouchRippleOverlay.showTapRipple(this, startX, startY)
-        val path = Path().apply { moveTo(startX, startY); lineTo(endX, endY) }
-        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, durationMs)).build()
-        return dispatchGesture(gesture, null, null)
-    }
-
-    fun swipeUp() {
-        val m = resources.displayMetrics
-        val x = m.widthPixels / 2f
-        dragOnScreen(x, m.heightPixels * 0.8f, x, m.heightPixels * 0.2f, 260)
-    }
-
-    suspend fun closeCurrentApp(forceSwipeRecents: Boolean = true): Boolean {
-        if (!forceSwipeRecents) return performGlobalAction(GLOBAL_ACTION_HOME)
-        if (!performGlobalAction(GLOBAL_ACTION_RECENTS)) return performGlobalAction(GLOBAL_ACTION_HOME)
-        delay(650)
-        val m = resources.displayMetrics
-        val cx = m.widthPixels / 2f
-        dragOnScreen(cx, m.heightPixels * 0.55f, cx, m.heightPixels * 0.12f, 240)
-        delay(500)
-        return performGlobalAction(GLOBAL_ACTION_HOME)
-    }
+    // --- Screen Reading & Capture ---
 
     fun readChatThread(maxLines: Int = 20): String {
         val root = rootInActiveWindow ?: return "Chat screen unavailable."
@@ -169,7 +239,6 @@ class AssistantAccessibilityService : AccessibilityService() {
         )
         val lines = mutableListOf<String>()
         val rect = Rect()
-
         fun walk(node: AccessibilityNodeInfo?) {
             if (node == null || lines.size >= maxLines) return
             val txt = node.text?.toString()?.trim().orEmpty()
@@ -189,7 +258,6 @@ class AssistantAccessibilityService : AccessibilityService() {
                 walk(node.getChild(i))
             }
         }
-
         walk(root)
         return if (lines.isEmpty()) "No visible chat messages found." else lines.joinToString("\n")
     }
@@ -200,7 +268,6 @@ class AssistantAccessibilityService : AccessibilityService() {
         val m = resources.displayMetrics
         val items = mutableListOf<String>()
         val rect = Rect()
-
         fun traverse(node: AccessibilityNodeInfo?) {
             if (node == null || items.size >= maxItems) return
             val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
@@ -212,11 +279,59 @@ class AssistantAccessibilityService : AccessibilityService() {
                 if (node.isEditable) tags.add("editable")
                 val name = label ?: "InputBox"
                 val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
-                items.add("\"$name\"@(${rect.centerX()},${rect.centerY()})$suffix")
+                items.add("$name@(${rect.centerX()},${rect.centerY()})$suffix")
             }
             for (i in 0 until node.childCount) traverse(node.getChild(i))
         }
         traverse(root)
         return "Screen: ${m.widthPixels}x${m.heightPixels} | ActiveApp: $pkg | RecentUserActions: [${getLearnedActionsSummary()}] | Elements: ${items.joinToString(", ")}"
+    }
+
+    fun captureScreenJpegBase64(onResult: (String?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onResult(null)
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        try {
+                            val hw = Bitmap.wrapHardwareBuffer(
+                                screenshot.hardwareBuffer,
+                                screenshot.colorSpace
+                            )
+                            screenshot.hardwareBuffer.close()
+                            if (hw == null) {
+                                onResult(null)
+                                return
+                            }
+                            val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
+                            hw.recycle()
+                            val targetW = 540
+                            val targetH = ((soft.height.toFloat() / soft.width.toFloat()) * targetW)
+                                .toInt().coerceAtLeast(1)
+                            val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
+                            soft.recycle()
+                            val out = ByteArrayOutputStream()
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
+                            scaled.recycle()
+                            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                            onResult(b64)
+                        } catch (ignored: Exception) {
+                            onResult(null)
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        onResult(null)
+                    }
+                }
+            )
+        } catch (ignored: Exception) {
+            onResult(null)
+        }
     }
 }
