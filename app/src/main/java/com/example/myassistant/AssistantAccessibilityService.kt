@@ -480,7 +480,7 @@ class AssistantAccessibilityService : AccessibilityService() {
                 ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
             if (label != null || node.isEditable) {
                 node.getBoundsInScreen(rect)
-                val tags = mutableListOf()
+                val lines = mutableListOf<String>()
                 if (node.isClickable) tags.add("clickable")
                 if (node.isEditable) tags.add("editable")
                 val name = label ?: "InputBox"
