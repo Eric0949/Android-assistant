@@ -24,34 +24,62 @@ class AssistantAccessibilityService : AccessibilityService() {
         @Volatile
         var cancelCurrentAction = false
         private val recentUserActions = mutableListOf<String>()
+        @Volatile
+        private var lastChatPushAt = 0L
+        @Volatile
+        private var lastChatDigest = ""
 
         fun getLearnedActionsSummary(): String =
             if (recentUserActions.isEmpty()) "None yet" else recentUserActions.joinToString(" -> ")
     }
 
-    // Lifecycle & event tracking
+    // Service lifecycle
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
     }
 
-    override fun onInterrupt() {}
-
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         GeminiLiveClient.onScreenRotated()
     }
+
+    override fun onInterrupt() {}
 
     override fun onDestroy() {
         instance = null
         super.onDestroy()
     }
 
+    // Event monitoring
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return
+
+        val lowerPkg = pkg.lowercase()
+        val isChatApp = lowerPkg.contains("orca") ||
+            lowerPkg.contains("viber") ||
+            lowerPkg.contains("messaging") ||
+            lowerPkg.contains("mms")
+        if (isChatApp && (
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                    event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                )
+        ) {
+            val now = System.currentTimeMillis()
+            if (now - lastChatPushAt >= 600L) {
+                lastChatPushAt = now
+                val latest = readChatThread(8)
+                if (latest.isNotBlank() && latest != "No visible chat messages found." && latest != lastChatDigest) {
+                    lastChatDigest = latest
+                    GeminiLiveClient.pushLiveChatUpdate(latest)
+                }
+            }
+        }
+
         if (WatchHistoryStore.detectCategory(pkg) != null) {
             val candidate = event.text?.joinToString(" ")?.trim()?.takeIf { it.isNotEmpty() }
                 ?: event.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
@@ -76,7 +104,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
     }
 
-    // Screen metrics & window roots
+    // Screen metrics & window queries
 
     fun getLiveScreenSize(): Pair<Int, Int> {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -98,8 +126,16 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     fun normalizeTapCoordinates(rawX: Float, rawY: Float): Pair<Float, Float> {
         val (w, h) = getLiveScreenSize()
-        val x = if (rawX in 0f..1f) rawX * w else rawX.coerceIn(0f, (w - 1).toFloat())
-        val y = if (rawY in 0f..1f) rawY * h else rawY.coerceIn(0f, (h - 1).toFloat())
+        val x = when {
+            rawX in 0f..1f -> rawX * w
+            rawX > 1f && rawX <= 1000f && w > 1000 -> (rawX / 1000f) * w
+            else -> rawX.coerceIn(0f, (w - 1).toFloat())
+        }
+        val y = when {
+            rawY in 0f..1f -> rawY * h
+            rawY > 1f && rawY <= 1000f && h > 1000 -> (rawY / 1000f) * h
+            else -> rawY.coerceIn(0f, (h - 1).toFloat())
+        }
         return x to y
     }
 
@@ -111,7 +147,7 @@ class AssistantAccessibilityService : AccessibilityService() {
                 for (win in winList) {
                     val r = win?.root ?: continue
                     val pkg = r.packageName?.toString().orEmpty()
-                    if (pkg != packageName) {
+                    if (pkg.isNotEmpty() && pkg != packageName) {
                         roots.add(r)
                     }
                 }
@@ -119,7 +155,8 @@ class AssistantAccessibilityService : AccessibilityService() {
         } catch (ignored: Exception) {
         }
         val active = rootInActiveWindow
-        if (active != null && roots.none { it == active }) {
+        val activePkg = active?.packageName?.toString().orEmpty()
+        if (active != null && activePkg.isNotEmpty() && activePkg != packageName && roots.none { it == active }) {
             roots.add(0, active)
         }
         return roots
@@ -132,7 +169,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         return null
     }
 
-    // Node clicks, focus & typing
+    // Node actions & text input
 
     fun clickByText(targetText: String): Boolean = clickByTextOrDesc(targetText)
 
@@ -249,7 +286,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         } else false
     }
 
-    // Gestures & global actions
+    // Gestures & system actions
 
     fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
@@ -278,9 +315,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
-    fun swipeUp() {
-        swipeDirection("up")
-    }
+    fun swipeUp() { swipeDirection("up") }
 
     fun swipeDirection(direction: String): Boolean {
         val (liveW, liveH) = getLiveScreenSize()
@@ -314,7 +349,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
-    // Screenshots, chat & Maps helpers
+    // Screenshot & screen inspection
 
     fun captureScreenJpegBase64(onResult: (String?) -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -333,10 +368,7 @@ class AssistantAccessibilityService : AccessibilityService() {
                             try {
                                 val hw = Bitmap.wrapHardwareBuffer(hwBuffer, space)
                                 hwBuffer.close()
-                                if (hw == null) {
-                                    onResult(null)
-                                    return@Thread
-                                }
+                                if (hw == null) { onResult(null); return@Thread }
                                 val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
                                 hw.recycle()
                                 val scale = 720f / maxOf(soft.width, soft.height).toFloat()
@@ -349,18 +381,12 @@ class AssistantAccessibilityService : AccessibilityService() {
                                 scaled.recycle()
                                 onResult(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
                             } catch (ignored: Exception) {
-                                try {
-                                    hwBuffer.close()
-                                } catch (closeIgnored: Exception) {
-                                }
+                                try { hwBuffer.close() } catch (closeIgnored: Exception) {}
                                 onResult(null)
                             }
                         }.start()
                     }
-
-                    override fun onFailure(errorCode: Int) {
-                        onResult(null)
-                    }
+                    override fun onFailure(errorCode: Int) { onResult(null) }
                 }
             )
         } catch (ignored: Exception) {
@@ -371,23 +397,35 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun readChatThread(maxLines: Int = 20): String {
         val roots = getAllWindowRoots()
         if (roots.isEmpty()) return "Chat screen unavailable."
-        val skip = setOf("message", "aa", "send", "like", "audio call", "video call", "back", "more", "camera", "gallery", "voice clip", "emoji", "sticker")
-        val (liveW, _) = getLiveScreenSize()
-        val lines = mutableListOf<String>()
+        val skip = setOf(
+            "message", "aa", "send", "like", "audio call", "video call",
+            "back", "more", "camera", "gallery", "voice clip", "emoji", "sticker",
+            "active now", "type a message"
+        )
+        val (liveW, liveH) = getLiveScreenSize()
+        val collected = mutableListOf<Pair<Int, String>>()
         val rect = Rect()
         fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null || lines.size >= maxLines) return
+            if (node == null) return
             val txt = node.text?.toString()?.trim().orEmpty()
-            if (txt.length >= 2 && txt.lowercase() !in skip) {
+            if (txt.isNotEmpty() && txt.lowercase() !in skip) {
                 node.getBoundsInScreen(rect)
-                val side = if (rect.centerX() > liveW / 2) "Me" else "Them"
-                val entry = "$side: $txt"
-                if (lines.lastOrNull() != entry) lines.add(entry)
+                if (rect.width() > 0 && rect.height() > 0 && rect.bottom > 0 && rect.top < liveH) {
+                    val side = if (rect.centerX() > liveW / 2) "Me" else "Them"
+                    val entry = "$side: $txt"
+                    if (collected.lastOrNull()?.second != entry) {
+                        collected.add(rect.bottom to entry)
+                    }
+                }
             }
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
         for (r in roots) walk(r)
-        return if (lines.isEmpty()) "No visible chat messages found." else lines.joinToString("\n")
+        val latest = collected
+            .sortedBy { it.first }
+            .map { it.second }
+            .takeLast(maxLines)
+        return if (latest.isEmpty()) "No visible chat messages found." else latest.joinToString("\n")
     }
 
     fun readActiveGoogleMapsRoutes(): String {
