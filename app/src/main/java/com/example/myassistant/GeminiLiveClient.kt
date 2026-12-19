@@ -32,20 +32,28 @@ class GeminiLiveClient(
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+        @Volatile
+        private var activeInstance: GeminiLiveClient? = null
+
+        fun onScreenRotated() {
+            activeInstance?.handleRotation()
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val writeLock = Any()
-
     private var socket: SSLSocket? = null
     private var output: OutputStream? = null
     private var screenJob: Job? = null
     @Volatile
     private var connected = false
     @Volatile
-    private var lastFrameHash = 0
-
-    // --- Connection Lifecycle ---
+    private var lastFrameSig = ""
+    @Volatile
+    private var lastFrameLen = 0
+    @Volatile
+    private var frameInFlight = false
+    private val writeLock = Any()
 
     fun isConnected(): Boolean = connected
 
@@ -81,11 +89,15 @@ class GeminiLiveClient(
                 }
 
                 connected = true
-                lastFrameHash = 0
+                activeInstance = this@GeminiLiveClient
+                lastFrameSig = ""
+                lastFrameLen = 0
+                frameInFlight = false
                 sendTextFrame(buildSetupJson().toString())
                 AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null) {
-                        lastFrameHash = b64.hashCode()
+                    if (b64 != null && connected) {
+                        lastFrameSig = computeQuickSignature(b64)
+                        lastFrameLen = b64.length
                         sendScreenJpegBase64(b64)
                     }
                 }
@@ -102,19 +114,57 @@ class GeminiLiveClient(
         }
     }
 
-    fun disconnect() {
-        connected = false
-        screenJob?.cancel()
-        screenJob = null
-        try {
-            socket?.close()
-        } catch (ignored: Exception) {
+    private fun handleRotation() {
+        if (!connected) return
+        lastFrameSig = ""
+        lastFrameLen = 0
+        val svc = AssistantAccessibilityService.instance ?: return
+        val (w, h) = svc.getLiveScreenSize()
+        val orient = svc.getOrientationLabel()
+        sendClientText("Screen rotated to $orient (${w}x${h}). Use coordinates within 0..$w by 0..$h.")
+        svc.captureScreenJpegBase64 { b64 ->
+            if (b64 != null && connected) {
+                lastFrameSig = computeQuickSignature(b64)
+                lastFrameLen = b64.length
+                sendScreenJpegBase64(b64)
+            }
         }
-        socket = null
-        output = null
     }
 
-    // --- Outgoing Media & Text ---
+    private fun computeQuickSignature(b64: String): String {
+        val sb = StringBuilder(32)
+        val step = (b64.length / 32).coerceAtLeast(1)
+        var i = 0
+        while (i < b64.length && sb.length < 32) {
+            sb.append(b64[i])
+            i += step
+        }
+        return sb.toString()
+    }
+
+    private fun startScreenWatchLoop() {
+        screenJob?.cancel()
+        screenJob = scope.launch {
+            while (connected) {
+                delay(2500L)
+                if (frameInFlight) continue
+                val svc = AssistantAccessibilityService.instance ?: continue
+                frameInFlight = true
+                svc.captureScreenJpegBase64 { b64 ->
+                    if (b64 != null && connected) {
+                        val sig = computeQuickSignature(b64)
+                        val lenDiff = Math.abs(b64.length - lastFrameLen)
+                        if (sig != lastFrameSig && lenDiff > 250) {
+                            lastFrameSig = sig
+                            lastFrameLen = b64.length
+                            sendScreenJpegBase64(b64)
+                        }
+                    }
+                    frameInFlight = false
+                }
+            }
+        }
+    }
 
     fun sendPcm16kChunk(pcmBytes: ByteArray) {
         if (!connected || pcmBytes.isEmpty()) return
@@ -167,25 +217,23 @@ class GeminiLiveClient(
         scope.launch { sendTextFrame(msg.toString()) }
     }
 
-    private fun startScreenWatchLoop() {
-        screenJob?.cancel()
-        screenJob = scope.launch {
-            while (connected) {
-                delay(1200L)
-                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null) {
-                        val h = b64.hashCode()
-                        if (h != lastFrameHash) {
-                            lastFrameHash = h
-                            sendScreenJpegBase64(b64)
-                        }
-                    }
-                }
-            }
+    fun disconnect() {
+        connected = false
+        if (activeInstance === this) {
+            activeInstance = null
         }
+        lastFrameSig = ""
+        lastFrameLen = 0
+        frameInFlight = false
+        screenJob?.cancel()
+        screenJob = null
+        try {
+            socket?.close()
+        } catch (ignored: Exception) {
+        }
+        socket = null
+        output = null
     }
-
-    // --- Setup & Tool Declarations ---
 
     private fun buildSetupJson(): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
@@ -263,8 +311,8 @@ class GeminiLiveClient(
             .put(fn("navigate_google_maps", "Start navigation in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
             .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, toggle, next, previous, volume_up, volume_down, mute")), listOf("action")))
             .put(fn("click_by_text", "Tap visible button, text, or icon description on screen", JSONObject().put("text", str("Visible text or icon label")), listOf("text")))
-            .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel")).put("y", str("Y pixel")), listOf("x", "y")))
-            .put(fn("long_press_xy", "Press and hold at exact screen coordinates", JSONObject().put("x", str("X pixel")).put("y", str("Y pixel")), listOf("x", "y")))
+            .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel or 0..1 ratio")).put("y", str("Y pixel or 0..1 ratio")), listOf("x", "y")))
+            .put(fn("long_press_xy", "Press and hold at exact screen coordinates", JSONObject().put("x", str("X pixel or 0..1 ratio")).put("y", str("Y pixel or 0..1 ratio")), listOf("x", "y")))
             .put(fn("swipe_screen", "Swipe up, down, left, or right in any app", JSONObject().put("direction", str("up, down, left, or right")), listOf("direction")))
             .put(fn("system_action", "Run Android global action", JSONObject().put("action", str("home, back, recents, notifications, or quick_settings")), listOf("action")))
             .put(fn("drag_map_pin", "Pan the map to reposition the pin", JSONObject().put("dx", str("Horizontal pixels")).put("dy", str("Vertical pixels")), listOf("dx", "dy")))
@@ -276,8 +324,6 @@ class GeminiLiveClient(
             .put(fn("remember_fact", "Save user preference, contact, or habit", JSONObject().put("fact", str("Fact")), listOf("fact")))
             .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
     }
-
-    // --- Incoming Server Handling ---
 
     private fun handleServerMessage(raw: String) {
         val json = try {
@@ -330,16 +376,15 @@ class GeminiLiveClient(
                 )
                 sendTextFrame(reply.toString())
                 AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null) {
-                        lastFrameHash = b64.hashCode()
+                    if (b64 != null && connected) {
+                        lastFrameSig = computeQuickSignature(b64)
+                        lastFrameLen = b64.length
                         sendScreenJpegBase64(b64)
                     }
                 }
             }
         }
     }
-
-    // --- Raw WebSocket Framing ---
 
     private fun readHttpHeaders(inp: InputStream): String {
         val buf = ByteArrayOutputStream()
