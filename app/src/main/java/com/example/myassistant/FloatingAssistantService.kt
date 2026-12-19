@@ -24,6 +24,7 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
+import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -72,122 +73,9 @@ class FloatingAssistantService : Service() {
         var isRunning = false
     }
 
-    private class OrbView(context: Context) : View(context) {
-        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val nebulaPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-        private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            color = Color.argb(215, 255, 224, 245)
-        }
-        private val oval = RectF()
-        private val shaderMatrix = Matrix()
-
-        private var unavailable = false
-        private var statusColor = Color.parseColor("#38BDF8")
-
-        fun setOrbState(ringHex: String?, isUnavailable: Boolean) {
-            unavailable = isUnavailable
-            if (ringHex != null) {
-                statusColor = Color.parseColor(ringHex)
-            }
-            alpha = if (isUnavailable) 0.5f else 1.0f
-            elevation = if (isUnavailable) 0f else 14f
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
-            val outerR = (minOf(width, height) / 2f) - 4f
-            if (outerR <= 4f) return
-
-            if (unavailable) {
-                corePaint.shader = null
-                corePaint.color = Color.parseColor("#1E293B")
-                canvas.drawCircle(cx, cy, outerR, corePaint)
-                ringPaint.shader = null
-                ringPaint.strokeWidth = 2.5f
-                ringPaint.color = Color.parseColor("#334155")
-                canvas.drawCircle(cx, cy, outerR - 1.5f, ringPaint)
-                return
-            }
-
-            val innerR = outerR - 5f
-            corePaint.shader = RadialGradient(
-                cx,
-                cy + innerR * 0.14f,
-                innerR,
-                intArrayOf(
-                    Color.parseColor("#07020E"),
-                    Color.parseColor("#1D0530"),
-                    Color.parseColor("#6B1178")
-                ),
-                floatArrayOf(0f, 0.62f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, innerR, corePaint)
-
-            nebulaPaint.shader = RadialGradient(
-                cx + innerR * 0.28f,
-                cy - innerR * 0.34f,
-                innerR * 0.85f,
-                intArrayOf(
-                    Color.argb(190, 232, 28, 128),
-                    Color.argb(120, 147, 51, 234),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, innerR, nebulaPaint)
-
-            val sweep = SweepGradient(
-                cx,
-                cy,
-                intArrayOf(
-                    Color.parseColor("#C026D3"),
-                    Color.parseColor("#FBCFE8"),
-                    Color.parseColor("#F59E0B"),
-                    Color.parseColor("#9333EA"),
-                    Color.parseColor("#E11D48"),
-                    Color.parseColor("#EC4899"),
-                    Color.parseColor("#C026D3")
-                ),
-                null
-            )
-            shaderMatrix.setRotate(-35f, cx, cy)
-            sweep.setLocalMatrix(shaderMatrix)
-            rimPaint.shader = sweep
-            rimPaint.strokeWidth = 5f
-            canvas.drawCircle(cx, cy, innerR - 2.5f, rimPaint)
-
-            highlightPaint.strokeWidth = 2.4f
-            oval.set(
-                cx - innerR * 0.82f,
-                cy - innerR * 0.82f,
-                cx + innerR * 0.82f,
-                cy + innerR * 0.82f
-            )
-            canvas.drawArc(oval, 195f, 68f, false, highlightPaint)
-            canvas.drawArc(oval, 34f, 44f, false, highlightPaint)
-
-            ringPaint.shader = null
-            ringPaint.strokeWidth = 3.5f
-            ringPaint.color = statusColor
-            canvas.drawCircle(cx, cy, outerR - 1.5f, ringPaint)
-        }
-    }
-
     private lateinit var windowManager: WindowManager
     private lateinit var bubbleView: OrbView
+    private var hudOverlayView: UltronOverlayHudView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -224,7 +112,6 @@ class FloatingAssistantService : Service() {
             }
         } catch (ignored: Exception) {
         }
-
         createNotificationChannel()
         val notif = buildNotification("Say " + ConversationManager.getWakeWord(this) + " to start Live voice")
         try {
@@ -237,7 +124,6 @@ class FloatingAssistantService : Service() {
             stopSelf()
             return
         }
-
         setupBubbleOverlay()
         recreateSpeechRecognizer()
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
@@ -255,9 +141,9 @@ class FloatingAssistantService : Service() {
                 val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().ifEmpty { "Messenger" }
                 if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
                     val prompt = if (StyleMemoryStore.isAutoReplyEnabled(this)) {
-                        "New $appName message from $sender: $msg. First call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content, and briefly tell me what you sent."
+                        "New $appName message from sender: msg. First call open_and_read_chat with app_name appName and sender sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content, and briefly tell me what you sent."
                     } else {
-                        "Announce this new $appName message from $sender: $msg, and ask if I want to reply."
+                        "Announce this new $appName message from sender: msg, and ask if I want to reply."
                     }
                     if (liveSessionActive) {
                         liveClient?.sendClientText(prompt)
@@ -287,6 +173,7 @@ class FloatingAssistantService : Service() {
     override fun onDestroy() {
         isRunning = false
         stopOrbMotion()
+        setUltronHudVisible(false)
         stopLiveSession()
         releaseDuckFocus()
         serviceScope.cancel()
@@ -294,6 +181,11 @@ class FloatingAssistantService : Service() {
             speechRecognizer?.destroy()
         } catch (ignored: Exception) {
         }
+        try {
+            hudOverlayView?.let { windowManager.removeView(it) }
+        } catch (ignored: Exception) {
+        }
+        hudOverlayView = null
         try {
             if (::bubbleView.isInitialized) windowManager.removeView(bubbleView)
         } catch (ignored: Exception) {
@@ -307,104 +199,7 @@ class FloatingAssistantService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    // Notification & auth helpers
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Assistant Voice", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-    }
-
-    private fun buildNotification(status: String): Notification {
-        val stopPending = PendingIntent.getService(
-            this,
-            0,
-            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return b.setContentTitle("MyAndroidAssistant")
-            .setContentText(status)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
-            .build()
-    }
-
-    private fun wakeScreenIfOff() {
-        try {
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            if (!pm.isInteractive) {
-                @Suppress("DEPRECATION")
-                pm.newWakeLock(
-                    PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
-                    "MyAssistant::ScreenWake"
-                ).acquire(5000L)
-            }
-        } catch (ignored: Exception) {
-        }
-    }
-
-    private fun resolveGeminiApiKey(): String {
-        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
-        val primaryUrl = prefs.getString("base_url", "").orEmpty()
-        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
-        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
-            return primaryKey
-        }
-        val poolMatch = ApiPoolManager.getAllEndpoints(this)
-            .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
-        return poolMatch?.apiKey ?: primaryKey
-    }
-
-    // Audio focus & ducking
-
-    private fun isMediaPlaying(): Boolean {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        return am.isMusicActive
-    }
-
-    private fun requestDuckFocus() {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .build()
-            focusRequest = req
-            am.requestAudioFocus(req)
-        } else {
-            @Suppress("DEPRECATION")
-            am.requestAudioFocus(
-                null,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-            )
-        }
-    }
-
-    private fun releaseDuckFocus() {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            focusRequest?.let { am.abandonAudioFocusRequest(it) }
-            focusRequest = null
-        } else {
-            @Suppress("DEPRECATION")
-            am.abandonAudioFocus(null)
-        }
-    }
-
-    // Overlay & orb animation
+    // Overlay & HUD management
 
     private fun setupBubbleOverlay() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -465,6 +260,45 @@ class FloatingAssistantService : Service() {
             windowManager.addView(bubbleView, params)
         } catch (ignored: Exception) {
             stopSelf()
+        }
+    }
+
+    private fun setUltronHudVisible(show: Boolean) {
+        ChatUiBridge.setResponding(show)
+        mainHandler.post {
+            if (show) {
+                if (hudOverlayView == null) {
+                    val hPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 68f, resources.displayMetrics).toInt()
+                    val wPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 270f, resources.displayMetrics).toInt()
+                    val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WindowManager.LayoutParams.TYPE_PHONE
+                    }
+                    val params = WindowManager.LayoutParams(
+                        wPx,
+                        hPx,
+                        type,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                        PixelFormat.TRANSLUCENT
+                    ).apply {
+                        gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                        y = 140
+                    }
+                    val view = UltronOverlayHudView(this)
+                    try {
+                        windowManager.addView(view, params)
+                        hudOverlayView = view
+                    } catch (ignored: Exception) {
+                    }
+                } else {
+                    hudOverlayView?.visibility = View.VISIBLE
+                    hudOverlayView?.invalidate()
+                }
+            } else {
+                hudOverlayView?.visibility = View.GONE
+            }
         }
     }
 
@@ -623,7 +457,7 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // Live session & audio streams
+    // Live session & audio streaming
 
     private fun startLiveSession(initialPrompt: String) {
         if (liveSessionActive) return
@@ -653,6 +487,7 @@ class FloatingAssistantService : Service() {
                 liveClient?.setAudioPriority(true)
                 lastAudioChunkAt = System.currentTimeMillis()
                 updateBubble("#34D399", unavailable = false, responding = true)
+                setUltronHudVisible(true)
                 try {
                     audioTrack?.write(pcm, 0, pcm.size)
                 } catch (ignored: Exception) {
@@ -664,6 +499,7 @@ class FloatingAssistantService : Service() {
                     if (System.currentTimeMillis() - lastAudioChunkAt >= 200L) {
                         modelSpeaking = false
                         liveClient?.setAudioPriority(false)
+                        setUltronHudVisible(false)
                         if (liveSessionActive) {
                             updateBubble("#FB7185", unavailable = false, responding = false)
                         }
@@ -697,6 +533,7 @@ class FloatingAssistantService : Service() {
         if (!liveSessionActive && liveClient == null) return
         liveSessionActive = false
         modelSpeaking = false
+        setUltronHudVisible(false)
         micJob?.cancel()
         micJob = null
         liveClient?.disconnect()
@@ -709,42 +546,6 @@ class FloatingAssistantService : Service() {
             updateBubble("#38BDF8", unavailable = false, responding = false)
         }
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
-    }
-
-    private fun initAudioTrack() {
-        releaseAudioTrack()
-        val minBuf = AudioTrack.getMinBufferSize(
-            SPK_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SPK_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-            .apply { play() }
-    }
-
-    private fun releaseAudioTrack() {
-        try {
-            audioTrack?.stop()
-            audioTrack?.release()
-        } catch (ignored: Exception) {
-        }
-        audioTrack = null
     }
 
     @SuppressLint("MissingPermission")
@@ -791,6 +592,305 @@ class FloatingAssistantService : Service() {
                     recorder.release()
                 } catch (ignored: Exception) {
                 }
+            }
+        }
+    }
+
+    private fun initAudioTrack() {
+        releaseAudioTrack()
+        val minBuf = AudioTrack.getMinBufferSize(
+            SPK_RATE,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(SPK_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf * 2)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+            .apply { play() }
+    }
+
+    private fun releaseAudioTrack() {
+        try {
+            audioTrack?.stop()
+            audioTrack?.release()
+        } catch (ignored: Exception) {
+        }
+        audioTrack = null
+    }
+
+    // Audio focus, power & config helpers
+
+    private fun resolveGeminiApiKey(): String {
+        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val primaryUrl = prefs.getString("base_url", "").orEmpty()
+        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
+        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
+            return primaryKey
+        }
+        val poolMatch = ApiPoolManager.getAllEndpoints(this)
+            .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
+        return poolMatch?.apiKey ?: primaryKey
+    }
+
+    private fun isMediaPlaying(): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return am.isMusicActive
+    }
+
+    private fun requestDuckFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .build()
+            focusRequest = req
+            am.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                null,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            )
+        }
+    }
+
+    private fun releaseDuckFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { am.abandonAudioFocusRequest(it) }
+            focusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(null)
+        }
+    }
+
+    private fun wakeScreenIfOff() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (!pm.isInteractive) {
+                @Suppress("DEPRECATION")
+                pm.newWakeLock(
+                    PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                    "MyAssistant::ScreenWake"
+                ).acquire(5000L)
+            }
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Assistant Voice", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+    }
+
+    private fun buildNotification(status: String): Notification {
+        val stopPending = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return b.setContentTitle("MyAndroidAssistant")
+            .setContentText(status)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
+            .build()
+    }
+
+    // Custom overlay views
+
+    private class OrbView(context: Context) : View(context) {
+        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val nebulaPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(215, 255, 224, 245)
+        }
+        private val oval = RectF()
+        private val shaderMatrix = Matrix()
+
+        private var unavailable = false
+        private var statusColor = Color.parseColor("#38BDF8")
+
+        fun setOrbState(ringHex: String?, isUnavailable: Boolean) {
+            unavailable = isUnavailable
+            if (ringHex != null) {
+                statusColor = Color.parseColor(ringHex)
+            }
+            alpha = if (isUnavailable) 0.5f else 1.0f
+            elevation = if (isUnavailable) 0f else 14f
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val outerR = (minOf(width, height) / 2f) - 4f
+            if (outerR <= 4f) return
+
+            if (unavailable) {
+                corePaint.shader = null
+                corePaint.color = Color.parseColor("#1E293B")
+                canvas.drawCircle(cx, cy, outerR, corePaint)
+                ringPaint.shader = null
+                ringPaint.strokeWidth = 2.5f
+                ringPaint.color = Color.parseColor("#334155")
+                canvas.drawCircle(cx, cy, outerR - 1.5f, ringPaint)
+                return
+            }
+
+            val innerR = outerR - 5f
+            corePaint.shader = RadialGradient(
+                cx,
+                cy + innerR * 0.14f,
+                innerR,
+                intArrayOf(
+                    Color.parseColor("#07020E"),
+                    Color.parseColor("#1D0530"),
+                    Color.parseColor("#6B1178")
+                ),
+                floatArrayOf(0f, 0.62f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, innerR, corePaint)
+
+            nebulaPaint.shader = RadialGradient(
+                cx + innerR * 0.28f,
+                cy - innerR * 0.34f,
+                innerR * 0.85f,
+                intArrayOf(
+                    Color.argb(190, 232, 28, 128),
+                    Color.argb(120, 147, 51, 234),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, innerR, nebulaPaint)
+
+            val sweep = SweepGradient(
+                cx,
+                cy,
+                intArrayOf(
+                    Color.parseColor("#C026D3"),
+                    Color.parseColor("#FBCFE8"),
+                    Color.parseColor("#F59E0B"),
+                    Color.parseColor("#9333EA"),
+                    Color.parseColor("#E11D48"),
+                    Color.parseColor("#EC4899"),
+                    Color.parseColor("#C026D3")
+                ),
+                null
+            )
+            shaderMatrix.setRotate(-35f, cx, cy)
+            sweep.setLocalMatrix(shaderMatrix)
+            rimPaint.shader = sweep
+            rimPaint.strokeWidth = 5f
+            canvas.drawCircle(cx, cy, innerR - 2.5f, rimPaint)
+
+            highlightPaint.strokeWidth = 2.4f
+            oval.set(
+                cx - innerR * 0.82f,
+                cy - innerR * 0.82f,
+                cx + innerR * 0.82f,
+                cy + innerR * 0.82f
+            )
+            canvas.drawArc(oval, 195f, 68f, false, highlightPaint)
+            canvas.drawArc(oval, 34f, 44f, false, highlightPaint)
+
+            ringPaint.shader = null
+            ringPaint.strokeWidth = 3.5f
+            ringPaint.color = statusColor
+            canvas.drawCircle(cx, cy, outerR - 1.5f, ringPaint)
+        }
+    }
+
+    private class UltronOverlayHudView(context: Context) : View(context) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(232, 18, 5, 8)
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            color = Color.parseColor("#EF4444")
+        }
+        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 5f
+        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F59E0B")
+            textSize = 30f
+            typeface = Typeface.MONOSPACE
+            isFakeBoldText = true
+        }
+        private val cardRect = RectF()
+        private val arcRect = RectF()
+        private var angle = 0f
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            cardRect.set(4f, 4f, width - 4f, height - 4f)
+            canvas.drawRoundRect(cardRect, 34f, 34f, bgPaint)
+            canvas.drawRoundRect(cardRect, 34f, 34f, borderPaint)
+
+            val cx = height / 2f
+            val cy = height / 2f
+            val outerR = height * 0.34f
+            arcRect.set(cx - outerR, cy - outerR, cx + outerR, cy + outerR)
+            arcPaint.color = Color.parseColor("#EF4444")
+            for (s in listOf(0f, 120f, 240f)) {
+                canvas.drawArc(arcRect, angle + s, 72f, false, arcPaint)
+            }
+            val innerR = height * 0.21f
+            arcRect.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
+            arcPaint.color = Color.parseColor("#F59E0B")
+            canvas.drawArc(arcRect, -angle * 1.4f, 120f, false, arcPaint)
+            canvas.drawArc(arcRect, -angle * 1.4f + 180f, 120f, false, arcPaint)
+
+            canvas.drawText("MAPLE // RESPONDING", height + 12f, cy + 10f, labelPaint)
+            if (visibility == View.VISIBLE) {
+                angle = (angle + 6f) % 360f
+                postInvalidateOnAnimation()
             }
         }
     }
