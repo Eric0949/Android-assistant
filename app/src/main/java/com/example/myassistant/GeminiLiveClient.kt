@@ -134,11 +134,18 @@ class GeminiLiveClient(
 
     private fun buildSetupJson(): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
-        val sys = "You are Maple, a concise Android voice assistant. " +
+        val apps = try {
+            AppIntents.listInstalledAppNames(context)
+        } catch (_: Exception) {
+            ""
+        }
+        val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(30) ?: "Accessibility inactive."
+        val sys = "You are Maple, a concise Android voice assistant with full screen control over other apps. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
-            "Use resume_last_activity for past Netflix, YouTube, or article requests, " +
-            "change_maps_destination_on_screen to reroute Maps by tapping the UI mid-trip, " +
-            "and other tools to open or close apps, search, control media, tap, type, or save facts. $mem"
+            "Always execute actions using tools instead of only describing them: call read_screen before tapping or typing " +
+            "inside another app, use open_app or search_in_app to launch apps, change_maps_destination_on_screen to reroute Maps, " +
+            "and resume_last_activity for past Netflix, YouTube, or article items. " +
+            "$mem Installed apps: $apps. Current screen: $screen"
         val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         return JSONObject().put(
             "setup",
@@ -174,19 +181,24 @@ class GeminiLiveClient(
         fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
 
         return JSONArray()
-            .put(fn("resume_last_activity", "Resume the last Netflix movie, YouTube video, or browser article from yesterday or today", JSONObject().put("category", str("netflix, youtube, article, or any")).put("day", str("yesterday, today, or any")), listOf("category", "day")))
-            .put(fn("change_maps_destination_on_screen", "Tap Google Maps UI mid-trip to type and start a new destination", JSONObject().put("destination", str("New destination or place")), listOf("destination")))
-            .put(fn("navigate_google_maps", "Navigate in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
-            .put(fn("open_app", "Open installed app", JSONObject().put("package_name", str("App name")), listOf("package_name")))
-            .put(fn("search_in_app", "Search inside an app", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
+            .put(fn("read_screen", "Read current foreground app UI labels, input fields, and coordinates", JSONObject().put("max_items", str("30")), listOf("max_items")))
+            .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
+            .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
             .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
-            .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, next, previous, volume_up, volume_down, mute")), listOf("action")))
-            .put(fn("click_by_text", "Tap visible text on screen", JSONObject().put("text", str("Visible text")), listOf("text")))
+            .put(fn("resume_last_activity", "Resume the last Netflix movie, YouTube video, or browser article", JSONObject().put("category", str("netflix, youtube, article, or any")).put("day", str("yesterday, today, or any")), listOf("category", "day")))
+            .put(fn("change_maps_destination_on_screen", "Tap Google Maps UI mid-trip to type and start a new destination", JSONObject().put("destination", str("New destination")), listOf("destination")))
+            .put(fn("navigate_google_maps", "Start navigation in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
+            .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, toggle, next, previous, volume_up, volume_down, mute")), listOf("action")))
+            .put(fn("click_by_text", "Tap visible button or label on screen", JSONObject().put("text", str("Visible text")), listOf("text")))
             .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel")).put("y", str("Y pixel")), listOf("x", "y")))
             .put(fn("drag_map_pin", "Pan the map to reposition the pin", JSONObject().put("dx", str("Horizontal pixels")).put("dy", str("Vertical pixels")), listOf("dx", "dy")))
-            .put(fn("read_screen", "Read current screen labels and coordinates", JSONObject().put("max_items", str("25")), listOf("max_items")))
-            .put(fn("type_text", "Type into focused field", JSONObject().put("text", str("Text")), listOf("text")))
-            .put(fn("remember_fact", "Save user preference or contact", JSONObject().put("fact", str("Fact")), listOf("fact")))
+            .put(fn("type_text", "Type text into the focused input field", JSONObject().put("text", str("Text")), listOf("text")))
+            .put(fn("submit_search", "Press keyboard Enter or Search key", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("go_back", "Press Android Back button", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("swipe_up", "Swipe up to scroll or advance video", JSONObject().put("direction", str("up")), listOf("direction")))
+            .put(fn("wait_and_read_screen", "Wait 1-5 seconds then read the screen", JSONObject().put("seconds", str("2")), listOf("seconds")))
+            .put(fn("remember_fact", "Save user preference, contact, or habit", JSONObject().put("fact", str("Fact")), listOf("fact")))
+            .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
     }
 
     private fun handleServerMessage(raw: String) {
