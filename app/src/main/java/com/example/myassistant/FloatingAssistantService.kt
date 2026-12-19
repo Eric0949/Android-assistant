@@ -96,8 +96,6 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var lastAudioChunkAt = 0L
 
-    // Service lifecycle
-
     override fun onCreate() {
         super.onCreate()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -198,8 +196,6 @@ class FloatingAssistantService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    // Overlay & HUD management
 
     private fun setupBubbleOverlay() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -352,8 +348,6 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // Wake word recognition
-
     private fun recreateSpeechRecognizer() {
         try {
             speechRecognizer?.destroy()
@@ -456,8 +450,6 @@ class FloatingAssistantService : Service() {
             startLiveSession(remainder)
         }
     }
-
-    // Live session & audio streaming
 
     private fun startLiveSession(initialPrompt: String) {
         if (liveSessionActive) return
@@ -632,8 +624,6 @@ class FloatingAssistantService : Service() {
         audioTrack = null
     }
 
-    // Audio focus, power & config helpers
-
     private fun resolveGeminiApiKey(): String {
         val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
         val primaryUrl = prefs.getString("base_url", "").orEmpty()
@@ -726,8 +716,6 @@ class FloatingAssistantService : Service() {
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
             .build()
     }
-
-    // Custom overlay views
 
     private class OrbView(context: Context) : View(context) {
         private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
