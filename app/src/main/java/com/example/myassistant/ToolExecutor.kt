@@ -312,11 +312,11 @@ object ToolExecutor {
     }
 
     private suspend fun openApp(context: Context, args: JSONObject): String {
-        val pkg = args.optString("package_name")
-        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
+        val targetApp = args.optString("package_name")
+        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, targetApp) }
         delay(1600)
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
-        return if (ok) "Opened $pkg. $screen" else "App $pkg not found."
+        return if (ok) "Opened $targetApp. $screen" else "App $targetApp not found."
     }
 
     private suspend fun searchInApp(context: Context, args: JSONObject): String {
@@ -332,7 +332,7 @@ object ToolExecutor {
         val appName = args.optString("app_name", "").trim()
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
         if (appName.isNotEmpty()) {
-            withContext(Dispatchers.Main) { AppIntents.openApp(context, packageOrName = pkg) }
+            withContext(Dispatchers.Main) { AppIntents.openApp(context = svc, appNameOrPackage = appName) }
             delay(900)
         }
         val closed = svc.closeCurrentApp(true)
