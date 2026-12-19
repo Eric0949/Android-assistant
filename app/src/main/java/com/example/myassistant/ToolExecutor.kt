@@ -9,9 +9,91 @@ import org.json.JSONObject
 object ToolExecutor {
 
     suspend fun executeTool(context: Context, name: String, argsJson: String): String {
-        val args = try { JSONObject(argsJson) } catch (_: Exception) { JSONObject() }
+        val args = try {
+            JSONObject(argsJson)
+        } catch (_: Exception) {
+            JSONObject()
+        }
 
         return when (name) {
+            "resume_last_activity", "play_last_netflix" -> {
+                val category = if (name == "play_last_netflix") {
+                    "netflix"
+                } else {
+                    args.optString("category", "any").lowercase().trim()
+                }
+                val day = args.optString("day", "yesterday")
+                val found = WatchHistoryStore.findLastItem(context, category, day)
+                    ?: return "No saved $category activity found yet."
+
+                val (title, pkg) = found
+                val svc = AssistantAccessibilityService.instance
+                when {
+                    pkg.contains("netflix", ignoreCase = true) -> {
+                        withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "Netflix", title) }
+                        delay(1700)
+                        withContext(Dispatchers.Main) { svc?.clickByText(title) }
+                        delay(1200)
+                        withContext(Dispatchers.Main) { svc?.clickByText("Resume") || svc?.clickByText("Play") }
+                    }
+                    pkg.contains("youtube", ignoreCase = true) -> {
+                        withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "YouTube", title) }
+                        delay(1700)
+                        withContext(Dispatchers.Main) { svc?.clickByText(title) }
+                    }
+                    else -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
+                        delay(1200)
+                        val clickedDirectly = withContext(Dispatchers.Main) { svc?.clickByText(title) ?: false }
+                        if (!clickedDirectly) {
+                            withContext(Dispatchers.Main) {
+                                svc?.clickByText("Search or type web address") ||
+                                    svc?.clickByText("Search")
+                            }
+                            delay(600)
+                            if (svc?.typeTextFluidly(title) == true) {
+                                withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                            }
+                        }
+                    }
+                }
+                delay(1000)
+                "Reopened \"$title\" ($category). ${svc?.dumpScreenSnapshot(25).orEmpty()}"
+            }
+
+            "change_maps_destination_on_screen" -> {
+                val newDest = args.optString("destination").trim()
+                val svc = AssistantAccessibilityService.instance
+                    ?: return "Accessibility service inactive."
+                withContext(Dispatchers.Main) {
+                    svc.clickByText("Search along route") ||
+                        svc.clickByText("Add stop") ||
+                        svc.clickByText("Exit navigation") ||
+                        svc.clickByText("Exit") ||
+                        svc.clickByText("Close")
+                }
+                delay(850)
+                withContext(Dispatchers.Main) {
+                    svc.clickByText("Search here") ||
+                        svc.clickByText("Choose destination") ||
+                        svc.clickByText("Search")
+                }
+                delay(650)
+                if (svc.typeTextFluidly(newDest)) {
+                    withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                }
+                delay(1500)
+                withContext(Dispatchers.Main) {
+                    svc.clickByText(newDest) ||
+                        svc.clickByText("Directions") ||
+                        svc.clickByText("Add stop")
+                }
+                delay(1200)
+                withContext(Dispatchers.Main) { svc.clickByText("Start") }
+                delay(900)
+                "Updated Google Maps destination on screen to \"$newDest\". ${svc.dumpScreenSnapshot(25)}"
+            }
+
             "navigate_google_maps" -> {
                 val dest = args.optString("destination")
                 val ok = AppIntents.navigateGoogleMaps(context, dest)
@@ -19,6 +101,7 @@ object ToolExecutor {
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Launched Google Maps navigation to $dest. $screen" else "Failed to open Google Maps."
             }
+
             "open_app" -> {
                 val pkg = args.optString("package_name")
                 val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
@@ -26,6 +109,7 @@ object ToolExecutor {
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Opened $pkg. $screen" else "App \"$pkg\" not found."
             }
+
             "search_in_app" -> {
                 val app = args.optString("app")
                 val query = args.optString("query")
@@ -34,6 +118,7 @@ object ToolExecutor {
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Searched \"$query\" in $app. $screen" else "Could not find app \"$app\"."
             }
+
             "close_app" -> {
                 val appName = args.optString("app_name", "").trim()
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
@@ -44,13 +129,12 @@ object ToolExecutor {
                 val closed = svc.closeCurrentApp(true)
                 if (closed) "Closed ${appName.ifEmpty { "current app" }}." else "Returned Home."
             }
-            "media_control" -> MediaControllerHelper.controlMedia(context, args.optString("action", "toggle"))
-            "set_alarm" -> {
-                val h = args.optInt("hour", 7)
-                val m = args.optInt("minute", 0)
-                val ok = withContext(Dispatchers.Main) { AppIntents.setAlarm(context, h, m, args.optString("label", "Alarm")) }
-                if (ok) "Alarm set for $h:${m.toString().padStart(2, '0')}." else "Could not set alarm."
+
+            "read_screen" -> {
+                val max = args.optString("max_items").toIntOrNull() ?: 25
+                AssistantAccessibilityService.instance?.dumpScreenSnapshot(max) ?: "Accessibility inactive."
             }
+
             "click_by_text" -> {
                 val target = args.optString("text")
                 if (SafetyGuard.isSensitiveAction(context, target) && !SafetyGuard.requestUserConfirmation(context, target)) {
@@ -61,24 +145,28 @@ object ToolExecutor {
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (clicked) "Clicked \"$target\". $screen" else "Could not find \"$target\". $screen"
             }
+
             "tap_xy" -> {
-                val x = args.optDouble("x", 0.0).toFloat()
-                val y = args.optDouble("y", 0.0).toFloat()
+                val x = (args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat())
+                val y = (args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat())
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) ?: false }
                 delay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
             }
+
             "drag_map_pin" -> {
-                val dx = args.optDouble("dx", 0.0).toFloat()
-                val dy = args.optDouble("dy", 0.0).toFloat()
+                val dx = (args.optString("dx").toFloatOrNull() ?: args.optDouble("dx", 0.0).toFloat())
+                val dy = (args.optString("dy").toFloatOrNull() ?: args.optDouble("dy", 0.0).toFloat())
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
                 val m = svc.resources.displayMetrics
-                val cx = m.widthPixels / 2f; val cy = m.heightPixels / 2f
+                val cx = m.widthPixels / 2f
+                val cy = m.heightPixels / 2f
                 withContext(Dispatchers.Main) { svc.dragOnScreen(cx, cy, cx - dx, cy - dy, 550) }
                 delay(1000)
                 "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot(25)}"
             }
+
             "type_text" -> {
                 val text = args.optString("text")
                 val typed = AssistantAccessibilityService.instance?.typeTextFluidly(text) ?: false
@@ -86,45 +174,64 @@ object ToolExecutor {
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (typed) "Typed \"$text\". $screen" else "No input field found. $screen"
             }
+
             "submit_search" -> {
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.submitSearchAction() ?: false }
                 delay(1400)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Submitted search. $screen" else "Press search button manually. $screen"
             }
+
             "go_back" -> {
                 withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.navigateBack() }
                 delay(900)
                 "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
             }
+
             "swipe_up" -> {
                 withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeUp() }
                 delay(1000)
                 "Swiped up. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
             }
+
             "wait_and_read_screen" -> {
-                val s = args.optInt("seconds", 2).coerceIn(1, 5)
+                val s = (args.optString("seconds").toIntOrNull() ?: args.optInt("seconds", 2)).coerceIn(1, 5)
                 delay(s * 1000L)
                 "Waited $s seconds. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
             }
+
+            "media_control" -> MediaControllerHelper.controlMedia(context, args.optString("action", "toggle"))
+
+            "set_alarm" -> {
+                val h = args.optInt("hour", 7)
+                val m = args.optInt("minute", 0)
+                val ok = withContext(Dispatchers.Main) { AppIntents.setAlarm(context, h, m, args.optString("label", "Alarm")) }
+                if (ok) "Alarm set for $h:${m.toString().padStart(2, '0')}." else "Could not set alarm."
+            }
+
             "set_wake_word" -> {
                 val w = args.optString("wake_word")
                 if (w.isNotBlank()) {
                     ConversationManager.setWakeWord(context, w)
                     "Wake word updated to \"${ConversationManager.getWakeWord(context)}\"."
-                } else "No wake word provided."
+                } else {
+                    "No wake word provided."
+                }
             }
+
             "remember_fact" -> {
                 val fact = args.optString("fact")
                 MemoryStore.addFact(context, fact)
                 "Learned: \"$fact\"."
             }
+
             "save_custom_routine" -> {
                 val trig = args.optString("trigger_phrase")
                 val steps = args.optString("steps")
                 MemoryStore.saveRoutine(context, trig, steps)
                 "Saved routine \"$trig\" -> $steps."
             }
+
             else -> "Unknown tool: $name"
         }
     }
