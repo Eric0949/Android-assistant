@@ -34,11 +34,13 @@ class GeminiLiveClient(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeLock = Any()
+
     private var socket: SSLSocket? = null
     private var output: OutputStream? = null
-
     @Volatile
     private var connected = false
+
+    // --- Connection Lifecycle ---
 
     fun isConnected(): Boolean = connected
 
@@ -87,6 +89,18 @@ class GeminiLiveClient(
         }
     }
 
+    fun disconnect() {
+        connected = false
+        try {
+            socket?.close()
+        } catch (ignored: Exception) {
+        }
+        socket = null
+        output = null
+    }
+
+    // --- Outgoing Messages ---
+
     fun sendPcm16kChunk(pcmBytes: ByteArray) {
         if (!connected || pcmBytes.isEmpty()) return
         val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
@@ -122,29 +136,20 @@ class GeminiLiveClient(
         scope.launch { sendTextFrame(msg.toString()) }
     }
 
-    fun disconnect() {
-        connected = false
-        try {
-            socket?.close()
-        } catch (_: Exception) {
-        }
-        socket = null
-        output = null
-    }
+    // --- Setup & Tool Declarations ---
 
     private fun buildSetupJson(): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
         val apps = try {
             AppIntents.listInstalledAppNames(context)
-        } catch (_: Exception) {
+        } catch (ignored: Exception) {
             ""
         }
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(30) ?: "Accessibility inactive."
         val sys = "You are Maple, a concise Android voice assistant with full screen control over other apps. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
-            "Always execute actions using tools instead of only describing them: call read_screen before tapping or typing " +
-            "inside another app, use open_app or search_in_app to launch apps, change_maps_destination_on_screen to reroute Maps, " +
-            "and resume_last_activity for past Netflix, YouTube, or article items. " +
+            "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread, " +
+            "then call send_chat_reply with an answer grounded strictly in the chat content. " +
             "$mem Installed apps: $apps. Current screen: $screen"
         val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         return JSONObject().put(
@@ -177,10 +182,26 @@ class GeminiLiveClient(
                     .put("properties", props)
                     .put("required", JSONArray(req))
             )
-
         fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
-
         return JSONArray()
+            .put(
+                fn(
+                    "open_and_read_chat",
+                    "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages",
+                    JSONObject()
+                        .put("app_name", str("Messenger, Viber, or Messages"))
+                        .put("sender", str("Contact name or phone number")),
+                    listOf("app_name", "sender")
+                )
+            )
+            .put(
+                fn(
+                    "send_chat_reply",
+                    "Type and send a reply inside the open chat based strictly on what was discussed",
+                    JSONObject().put("reply_text", str("Relevant reply based on the chat content")),
+                    listOf("reply_text")
+                )
+            )
             .put(fn("read_screen", "Read current foreground app UI labels, input fields, and coordinates", JSONObject().put("max_items", str("30")), listOf("max_items")))
             .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
             .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
@@ -201,20 +222,20 @@ class GeminiLiveClient(
             .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
     }
 
+    // --- Incoming Server Handling ---
+
     private fun handleServerMessage(raw: String) {
         val json = try {
             JSONObject(raw)
-        } catch (_: Exception) {
+        } catch (ignored: Exception) {
             return
         }
-
         val serverContent = json.optJSONObject("serverContent")
         if (serverContent != null) {
             serverContent.optJSONObject("inputTranscription")
                 ?.optString("text")
                 ?.takeIf { it.isNotBlank() }
                 ?.let(onTranscript)
-
             serverContent.optJSONObject("modelTurn")
                 ?.optJSONArray("parts")
                 ?.let { parts ->
@@ -228,12 +249,10 @@ class GeminiLiveClient(
                         }
                     }
                 }
-
             if (serverContent.optBoolean("turnComplete", false)) {
                 onTurnComplete()
             }
         }
-
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
             scope.launch {
                 val responses = JSONArray()
@@ -258,6 +277,8 @@ class GeminiLiveClient(
             }
         }
     }
+
+    // --- Raw WebSocket Framing ---
 
     private fun readHttpHeaders(inp: InputStream): String {
         val buf = ByteArrayOutputStream()
@@ -331,7 +352,7 @@ class GeminiLiveClient(
             try {
                 out.write(frame.toByteArray())
                 out.flush()
-            } catch (_: Exception) {
+            } catch (ignored: Exception) {
                 disconnect()
             }
         }
