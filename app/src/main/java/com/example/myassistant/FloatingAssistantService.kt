@@ -13,19 +13,20 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.RectF
+import android.graphics.RadialGradient
 import android.graphics.Shader
-import android.graphics.Typeface
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -37,6 +38,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
@@ -63,6 +65,7 @@ class FloatingAssistantService : Service() {
         private const val NOTIF_ID = 1001
         private const val MIC_RATE = 16000
         private const val SPK_RATE = 24000
+        private const val DOUBLE_PRESS_WINDOW_MS = 420L
         var isRunning = false
     }
 
@@ -70,9 +73,11 @@ class FloatingAssistantService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var hudOverlayView: UltronTopHudView? = null
+    private var hudLayoutParams: WindowManager.LayoutParams? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var focusRequest: AudioFocusRequest? = null
+    private var mediaSession: MediaSession? = null
 
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
@@ -87,6 +92,9 @@ class FloatingAssistantService : Service() {
     private var modelSpeaking = false
     @Volatile
     private var lastAudioChunkAt = 0L
+    @Volatile
+    private var pendingSinglePressAt = 0L
+    private var pendingSinglePressRunnable: Runnable? = null
 
     // Service lifecycle
 
@@ -98,7 +106,6 @@ class FloatingAssistantService : Service() {
         }
         isRunning = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-
         try {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyAssistant::Wake").apply {
@@ -106,9 +113,8 @@ class FloatingAssistantService : Service() {
             }
         } catch (ignored: Exception) {
         }
-
         createNotificationChannel()
-        val notif = buildNotification("Say " + ConversationManager.getWakeWord(this) + " to activate Ultron HUD")
+        val notif = buildNotification("Say " + ConversationManager.getWakeWord(this) + " or double-press headset button")
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -119,8 +125,8 @@ class FloatingAssistantService : Service() {
             stopSelf()
             return
         }
-
         setupTopHudOverlay()
+        setupHeadsetMediaSession()
         recreateSpeechRecognizer()
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
     }
@@ -130,6 +136,9 @@ class FloatingAssistantService : Service() {
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            Intent.ACTION_MEDIA_BUTTON -> {
+                handleHeadsetKeyIntent(intent)
             }
             ACTION_START_LIVE -> {
                 if (liveSessionActive) {
@@ -161,9 +170,19 @@ class FloatingAssistantService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSinglePressRunnable = null
+        pendingSinglePressAt = 0L
         setHudMode(HudMode.HIDDEN)
         stopLiveSession()
+        routeBluetoothMic(false)
         releaseDuckFocus()
+        try {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        } catch (ignored: Exception) {
+        }
+        mediaSession = null
         serviceScope.cancel()
         try {
             speechRecognizer?.destroy()
@@ -186,7 +205,7 @@ class FloatingAssistantService : Service() {
     // Overlay HUD management
 
     private fun setupTopHudOverlay() {
-        val heightPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 84f, resources.displayMetrics).toInt()
+        val sizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 168f, resources.displayMetrics).toInt()
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -194,16 +213,16 @@ class FloatingAssistantService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            heightPx,
+            sizePx,
+            sizePx,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.FILL_HORIZONTAL
-            y = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 28f, resources.displayMetrics).toInt()
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 18f, resources.displayMetrics).toInt()
         }
         val view = UltronTopHudView(this).apply {
             visibility = View.GONE
@@ -211,6 +230,7 @@ class FloatingAssistantService : Service() {
         try {
             windowManager.addView(view, params)
             hudOverlayView = view
+            hudLayoutParams = params
         } catch (ignored: Exception) {
         }
     }
@@ -218,7 +238,152 @@ class FloatingAssistantService : Service() {
     private fun setHudMode(mode: HudMode, detail: String = "") {
         ChatUiBridge.setResponding(mode != HudMode.HIDDEN)
         mainHandler.post {
-            hudOverlayView?.setState(mode, detail)
+            val view = hudOverlayView ?: return@post
+            val params = hudLayoutParams
+            if (mode != HudMode.HIDDEN && params != null) {
+                val compact = isOtherAppOpen()
+                val targetDp = if (compact) 88f else 168f
+                val targetPx = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP,
+                    targetDp,
+                    resources.displayMetrics
+                ).toInt()
+                if (params.width != targetPx || params.height != targetPx) {
+                    params.width = targetPx
+                    params.height = targetPx
+                    params.y = TypedValue.applyDimension(
+                        TypedValue.COMPLEX_UNIT_DIP,
+                        if (compact) 10f else 18f,
+                        resources.displayMetrics
+                    ).toInt()
+                    try {
+                        windowManager.updateViewLayout(view, params)
+                    } catch (ignored: Exception) {
+                    }
+                }
+            }
+            view.setState(mode, detail)
+        }
+    }
+
+    private fun getHomeLauncherPackage(): String {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        return resolved?.activityInfo?.packageName.orEmpty()
+    }
+
+    private fun isOtherAppOpen(): Boolean {
+        val activePkg = AssistantAccessibilityService.instance
+            ?.rootInActiveWindow
+            ?.packageName
+            ?.toString()
+            .orEmpty()
+        if (activePkg.isEmpty() || activePkg == packageName || activePkg == getHomeLauncherPackage()) {
+            return false
+        }
+        return true
+    }
+
+    // Headset & media button handling
+
+    private fun setupHeadsetMediaSession() {
+        try {
+            val session = MediaSession(this, "MapleHeadsetTrigger")
+            val state = PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or
+                        PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE
+                )
+                .setState(PlaybackState.STATE_PAUSED, 0L, 1.0f)
+                .build()
+            session.setPlaybackState(state)
+            val mediaBtnPending = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, FloatingAssistantService::class.java).apply {
+                    action = Intent.ACTION_MEDIA_BUTTON
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            session.setMediaButtonReceiver(mediaBtnPending)
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    return handleHeadsetKeyIntent(mediaButtonIntent)
+                }
+                override fun onPlay() {
+                    registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                }
+                override fun onPause() {
+                    registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                }
+            })
+            session.isActive = true
+            mediaSession = session
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun handleHeadsetKeyIntent(intent: Intent): Boolean {
+        val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
+        if (keyEvent == null || keyEvent.action != KeyEvent.ACTION_DOWN || keyEvent.repeatCount > 0) {
+            return false
+        }
+        return when (keyEvent.keyCode) {
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_VOICE_ASSIST -> {
+                registerHeadsetPress(keyEvent.keyCode)
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun registerHeadsetPress(keyCode: Int) {
+        val now = System.currentTimeMillis()
+        if (pendingSinglePressAt > 0L && (now - pendingSinglePressAt) <= DOUBLE_PRESS_WINDOW_MS) {
+            pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingSinglePressRunnable = null
+            pendingSinglePressAt = 0L
+            mainHandler.post {
+                if (liveSessionActive) {
+                    stopLiveSession()
+                } else {
+                    startLiveSession("")
+                }
+            }
+            return
+        }
+        pendingSinglePressAt = now
+        val forwardSingle = Runnable {
+            pendingSinglePressAt = 0L
+            pendingSinglePressRunnable = null
+            forwardSinglePressToMediaApp(keyCode)
+        }
+        pendingSinglePressRunnable = forwardSingle
+        mainHandler.postDelayed(forwardSingle, DOUBLE_PRESS_WINDOW_MS)
+    }
+
+    private fun forwardSinglePressToMediaApp(keyCode: Int) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val forwardCode = if (keyCode == KeyEvent.KEYCODE_HEADSETHOOK || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            } else {
+                keyCode
+            }
+            val now = System.currentTimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, forwardCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, forwardCode, 0))
+        } catch (ignored: Exception) {
         }
     }
 
@@ -373,6 +538,7 @@ class FloatingAssistantService : Service() {
         speechRecognizer = null
         setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
         requestDuckFocus()
+        routeBluetoothMic(true)
         initAudioTrack()
         val client = GeminiLiveClient(
             context = this,
@@ -439,6 +605,7 @@ class FloatingAssistantService : Service() {
         liveClient?.disconnect()
         liveClient = null
         releaseAudioTrack()
+        routeBluetoothMic(false)
         releaseDuckFocus()
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
     }
@@ -527,7 +694,42 @@ class FloatingAssistantService : Service() {
         audioTrack = null
     }
 
-    // Audio focus, power & config helpers
+    // Audio routing, focus, power & config helpers
+
+    private fun routeBluetoothMic(enable: Boolean) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (enable) {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val btDevice = am.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    }
+                    if (btDevice != null) {
+                        am.setCommunicationDevice(btDevice)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    if (am.isBluetoothScoAvailableOffCall) {
+                        am.startBluetoothSco()
+                        am.isBluetoothScoOn = true
+                    }
+                }
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isBluetoothScoOn = false
+                    @Suppress("DEPRECATION")
+                    am.stopBluetoothSco()
+                }
+                am.mode = AudioManager.MODE_NORMAL
+            }
+        } catch (ignored: Exception) {
+        }
+    }
 
     private fun resolveGeminiApiKey(): String {
         val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
@@ -632,40 +834,59 @@ class FloatingAssistantService : Service() {
     // Custom overlay view
 
     private class UltronTopHudView(context: Context) : View(context) {
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 3f
-        }
-        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private data class Vec3(val x: Float, val y: Float, val z: Float)
+        private data class Projected(val sx: Float, val sy: Float, val depth: Float)
+
+        private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
-            strokeWidth = 5f
         }
-        private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            strokeWidth = 2f
+        private val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
         }
-        private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 32f
-            typeface = Typeface.MONOSPACE
-            isFakeBoldText = true
-        }
-        private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FCA5A5")
-            textSize = 23f
-            typeface = Typeface.MONOSPACE
-        }
-        private val cardRect = RectF()
-        private val arcRect = RectF()
-        private var angle = 0f
+        private val coreGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        private val nodes: List<Vec3>
+        private val edges: List<Pair<Int, Int>>
+        private val projected = ArrayList<Projected>(36)
+
+        private var yaw = 0f
+        private var pitch = 0.35f
+        private var pulsePhase = 0f
         private var mode = HudMode.HIDDEN
-        private var subtitle = "NEURAL LINK ACTIVE"
+
+        init {
+            val count = 34
+            val goldenAngle = Math.PI * (3.0 - Math.sqrt(5.0))
+            val pts = ArrayList<Vec3>(count)
+            for (i in 0 until count) {
+                val y = 1f - (i.toFloat() / (count - 1).toFloat()) * 2f
+                val ringR = Math.sqrt((1.0 - y * y).coerceAtLeast(0.0)).toFloat()
+                val theta = goldenAngle * i
+                val x = (Math.cos(theta) * ringR).toFloat()
+                val z = (Math.sin(theta) * ringR).toFloat()
+                pts.add(Vec3(x, y, z))
+            }
+            nodes = pts
+
+            val links = ArrayList<Pair<Int, Int>>()
+            val maxDistSq = 0.56f
+            for (i in 0 until count) {
+                for (j in i + 1 until count) {
+                    val dx = pts[i].x - pts[j].x
+                    val dy = pts[i].y - pts[j].y
+                    val dz = pts[i].z - pts[j].z
+                    if (dx * dx + dy * dy + dz * dz <= maxDistSq) {
+                        links.add(i to j)
+                    }
+                }
+            }
+            edges = links
+        }
 
         fun setState(newMode: HudMode, detail: String = "") {
             mode = newMode
-            if (detail.isNotBlank()) {
-                subtitle = detail.take(34)
-            }
             visibility = if (newMode == HudMode.HIDDEN) View.GONE else View.VISIBLE
             invalidate()
         }
@@ -675,61 +896,95 @@ class FloatingAssistantService : Service() {
             if (mode == HudMode.HIDDEN) return
 
             val responding = mode == HudMode.RESPONDING
-            val primaryColor = if (responding) Color.parseColor("#F59E0B") else Color.parseColor("#EF4444")
-            val secondaryColor = if (responding) Color.parseColor("#EF4444") else Color.parseColor("#F59E0B")
+            val cx = width / 2f
+            val cy = height / 2f
+            val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * (if (responding) 0.09f else 0.04f)
+            val baseRadius = (minOf(width, height) * 0.39f) * breathe
 
-            cardRect.set(24f, 14f, width - 24f, height - 10f)
-            bgPaint.shader = LinearGradient(
-                cardRect.left,
-                0f,
-                cardRect.right,
-                0f,
+            val coreR = if (responding) 245 else 239
+            val coreG = if (responding) 158 else 68
+            val coreB = if (responding) 11 else 68
+
+            val accentR = if (responding) 239 else 245
+            val accentG = if (responding) 68 else 158
+            val accentB = if (responding) 68 else 11
+
+            auraPaint.shader = RadialGradient(
+                cx,
+                cy,
+                baseRadius * 1.28f,
                 intArrayOf(
-                    Color.argb(235, 16, 4, 7),
-                    Color.argb(242, 34, 8, 14),
-                    Color.argb(235, 16, 4, 7)
+                    Color.argb(if (responding) 110 else 72, coreR, coreG, coreB),
+                    Color.argb(28, accentR, accentG, accentB),
+                    Color.TRANSPARENT
                 ),
-                null,
+                floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP
             )
-            canvas.drawRoundRect(cardRect, 28f, 28f, bgPaint)
+            canvas.drawCircle(cx, cy, baseRadius * 1.28f, auraPaint)
 
-            borderPaint.color = primaryColor
-            canvas.drawRoundRect(cardRect, 28f, 28f, borderPaint)
+            val cosY = Math.cos(yaw.toDouble()).toFloat()
+            val sinY = Math.sin(yaw.toDouble()).toFloat()
+            val cosX = Math.cos(pitch.toDouble()).toFloat()
+            val sinX = Math.sin(pitch.toDouble()).toFloat()
+            val cameraDist = 2.85f
 
-            val cx = cardRect.left + (cardRect.height() * 0.56f)
-            val cy = cardRect.centerY()
-            val outerR = cardRect.height() * 0.36f
+            projected.clear()
+            for (n in nodes) {
+                val x1 = n.x * cosY + n.z * sinY
+                val z1 = -n.x * sinY + n.z * cosY
+                val y2 = n.y * cosX - z1 * sinX
+                val z2 = n.y * sinX + z1 * cosX
 
-            arcRect.set(cx - outerR, cy - outerR, cx + outerR, cy + outerR)
-            arcPaint.color = primaryColor
-            for (s in listOf(0f, 120f, 240f)) {
-                canvas.drawArc(arcRect, angle + s, 72f, false, arcPaint)
+                val persp = cameraDist / (cameraDist - z2)
+                val sx = cx + x1 * baseRadius * persp
+                val sy = cy + y2 * baseRadius * persp
+                val depth = ((z2 + 1f) * 0.5f).coerceIn(0f, 1f)
+                projected.add(Projected(sx, sy, depth))
             }
 
-            val innerR = cardRect.height() * 0.22f
-            arcRect.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
-            arcPaint.color = secondaryColor
-            canvas.drawArc(arcRect, -angle * 1.45f, 118f, false, arcPaint)
-            canvas.drawArc(arcRect, -angle * 1.45f + 180f, 118f, false, arcPaint)
-
-            val textX = cx + outerR + 24f
-            titlePaint.color = primaryColor
-            val headline = if (responding) "MAPLE // RESPONDING" else "MAPLE // LISTENING"
-            canvas.drawText(headline, textX, cy - 4f, titlePaint)
-            canvas.drawText(subtitle, textX, cy + 26f, subPaint)
-
-            val barLeft = cardRect.right - 130f
-            val barCount = 8
-            for (i in 0 until barCount) {
-                val phase = Math.sin(Math.toRadians((angle * 2.5f + i * 42f).toDouble())).toFloat()
-                val amp = ((phase + 1f) * 0.5f) * (cardRect.height() * 0.32f) + 6f
-                val bx = barLeft + i * 13f
-                tickPaint.color = if (i % 2 == 0) primaryColor else secondaryColor
-                canvas.drawLine(bx, cy - amp, bx, cy + amp, tickPaint)
+            for ((a, b) in edges) {
+                val pa = projected[a]
+                val pb = projected[b]
+                val avgDepth = (pa.depth + pb.depth) * 0.5f
+                val alpha = (35 + avgDepth * 195).toInt().coerceIn(25, 235)
+                edgePaint.strokeWidth = 1.1f + avgDepth * 2.1f
+                edgePaint.color = if (avgDepth > 0.62f) {
+                    Color.argb(alpha, coreR, coreG, coreB)
+                } else {
+                    Color.argb(alpha, accentR, accentG, accentB)
+                }
+                canvas.drawLine(pa.sx, pa.sy, pb.sx, pb.sy, edgePaint)
             }
 
-            angle = (angle + if (responding) 7.5f else 4.5f) % 360f
+            for (p in projected) {
+                val r = 2.1f + p.depth * 3.8f
+                val alpha = (65 + p.depth * 190).toInt().coerceIn(60, 255)
+                nodePaint.color = if (p.depth > 0.72f) {
+                    Color.argb(alpha, 255, 236, 200)
+                } else {
+                    Color.argb(alpha, coreR, coreG, coreB)
+                }
+                canvas.drawCircle(p.sx, p.sy, r, nodePaint)
+            }
+
+            coreGlowPaint.shader = RadialGradient(
+                cx,
+                cy,
+                baseRadius * 0.34f,
+                intArrayOf(
+                    Color.argb(if (responding) 210 else 150, 255, 224, 178),
+                    Color.argb(if (responding) 130 else 80, coreR, coreG, coreB),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, baseRadius * 0.34f, coreGlowPaint)
+
+            yaw += if (responding) 0.048f else 0.022f
+            pitch = 0.32f + Math.sin((yaw * 0.6f).toDouble()).toFloat() * 0.18f
+            pulsePhase += if (responding) 0.18f else 0.07f
             postInvalidateOnAnimation()
         }
     }
