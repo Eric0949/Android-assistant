@@ -3,6 +3,7 @@ package com.example.myassistant
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -487,7 +488,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private fun appendAssistantMessage(
         text: String,
-        bitmap: android.graphics.Bitmap? = null,
+        bitmap: Bitmap? = null,
         links: List<WebLinkCard> = emptyList()
     ) {
         messages.add(
