@@ -9,11 +9,7 @@ import org.json.JSONObject
 object ToolExecutor {
 
     suspend fun executeTool(context: Context, name: String, argsJson: String): String {
-        val args = try {
-            JSONObject(argsJson)
-        } catch (_: Exception) {
-            JSONObject()
-        }
+        val args = try { JSONObject(argsJson) } catch (_: Exception) { JSONObject() }
 
         return when (name) {
             "resume_last_activity", "play_last_netflix" -> {
@@ -32,23 +28,25 @@ object ToolExecutor {
                     pkg.contains("netflix", ignoreCase = true) -> {
                         withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "Netflix", title) }
                         delay(1700)
-                        withContext(Dispatchers.Main) { svc?.clickByText(title) }
+                        withContext(Dispatchers.Main) { svc?.clickByText(title) == true }
                         delay(1200)
-                        withContext(Dispatchers.Main) { svc?.clickByText("Resume") || svc?.clickByText("Play") }
+                        withContext(Dispatchers.Main) {
+                            (svc?.clickByText("Resume") == true) || (svc?.clickByText("Play") == true)
+                        }
                     }
                     pkg.contains("youtube", ignoreCase = true) -> {
                         withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "YouTube", title) }
                         delay(1700)
-                        withContext(Dispatchers.Main) { svc?.clickByText(title) }
+                        withContext(Dispatchers.Main) { svc?.clickByText(title) == true }
                     }
                     else -> {
                         withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
                         delay(1200)
-                        val clickedDirectly = withContext(Dispatchers.Main) { svc?.clickByText(title) ?: false }
+                        val clickedDirectly = withContext(Dispatchers.Main) { svc?.clickByText(title) == true }
                         if (!clickedDirectly) {
                             withContext(Dispatchers.Main) {
-                                svc?.clickByText("Search or type web address") ||
-                                    svc?.clickByText("Search")
+                                (svc?.clickByText("Search or type web address") == true) ||
+                                    (svc?.clickByText("Search") == true)
                             }
                             delay(600)
                             if (svc?.typeTextFluidly(title) == true) {
@@ -140,7 +138,7 @@ object ToolExecutor {
                 if (SafetyGuard.isSensitiveAction(context, target) && !SafetyGuard.requestUserConfirmation(context, target)) {
                     return "Cancelled by user safety prompt for \"$target\"."
                 }
-                val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByText(target) ?: false }
+                val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByText(target) == true }
                 delay(1100)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (clicked) "Clicked \"$target\". $screen" else "Could not find \"$target\". $screen"
@@ -149,7 +147,7 @@ object ToolExecutor {
             "tap_xy" -> {
                 val x = (args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat())
                 val y = (args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat())
-                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) ?: false }
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true }
                 delay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
@@ -169,14 +167,14 @@ object ToolExecutor {
 
             "type_text" -> {
                 val text = args.optString("text")
-                val typed = AssistantAccessibilityService.instance?.typeTextFluidly(text) ?: false
+                val typed = AssistantAccessibilityService.instance?.typeTextFluidly(text) == true
                 delay(600)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (typed) "Typed \"$text\". $screen" else "No input field found. $screen"
             }
 
             "submit_search" -> {
-                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.submitSearchAction() ?: false }
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.submitSearchAction() == true }
                 delay(1400)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Submitted search. $screen" else "Press search button manually. $screen"
@@ -214,9 +212,7 @@ object ToolExecutor {
                 if (w.isNotBlank()) {
                     ConversationManager.setWakeWord(context, w)
                     "Wake word updated to \"${ConversationManager.getWakeWord(context)}\"."
-                } else {
-                    "No wake word provided."
-                }
+                } else "No wake word provided."
             }
 
             "remember_fact" -> {
