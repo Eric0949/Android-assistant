@@ -132,10 +132,7 @@ class GeminiLiveClient(
         pauseFramesForAudio = false
         screenJob?.cancel()
         screenJob = null
-        try {
-            socket?.close()
-        } catch (ignored: Exception) {
-        }
+        try { socket?.close() } catch (ignored: Exception) {}
         socket = null
         output = null
     }
@@ -249,15 +246,12 @@ class GeminiLiveClient(
 
     private fun buildSetupJson(): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
-        val apps = try {
-            AppIntents.listInstalledAppNames(context)
-        } catch (ignored: Exception) {
-            ""
-        }
+        val apps = try { AppIntents.listInstalledAppNames(context) } catch (ignored: Exception) { "" }
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
+            "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
             "For live internet facts, current PHP prices, reviews, or product comparisons, call web_search_and_compare. " +
             "Use tap_xy, long_press_xy, click_by_text, swipe_screen, system_action, drag_map_pin, and type_text to interact directly on screen. " +
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
@@ -290,6 +284,7 @@ class GeminiLiveClient(
             )
         fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
         return JSONArray()
+            .put(fn("generate_image", "Generate an image with Gemini and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed image description")), listOf("prompt")))
             .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
             .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
             .put(fn("send_chat_reply", "Type and tap Send inside the open chat based strictly on what was discussed", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("send_now", str("true to tap Send immediately, false to draft only")), listOf("reply_text")))
@@ -322,23 +317,28 @@ class GeminiLiveClient(
     // Inbound messages & WebSocket framing
 
     private fun handleServerMessage(raw: String) {
-        val json = try {
-            JSONObject(raw)
-        } catch (ignored: Exception) {
-            return
-        }
+        val json = try { JSONObject(raw) } catch (ignored: Exception) { return }
         val serverContent = json.optJSONObject("serverContent")
         if (serverContent != null) {
             serverContent.optJSONObject("inputTranscription")
                 ?.optString("text")
                 ?.takeIf { it.isNotBlank() }
-                ?.let(onTranscript)
+                ?.let { transcript ->
+                    ChatUiBridge.addUser(transcript)
+                    onTranscript(transcript)
+                }
             serverContent.optJSONObject("modelTurn")
                 ?.optJSONArray("parts")
                 ?.let { parts ->
                     for (i in 0 until parts.length()) {
                         val part = parts.getJSONObject(i)
-                        part.optString("text").takeIf { it.isNotEmpty() }?.let(onTranscript)
+                        part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
+                            ChatUiBridge.addAssistant(
+                                replyText,
+                                links = RichMediaHelper.extractLinksFromReply("", replyText)
+                            )
+                            onTranscript(replyText)
+                        }
                         val inline = part.optJSONObject("inlineData")
                         if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
                             pauseFramesForAudio = true
