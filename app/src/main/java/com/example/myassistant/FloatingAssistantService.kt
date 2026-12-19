@@ -1,6 +1,9 @@
 package com.example.myassistant
 
 import android.Manifest
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,9 +14,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -31,8 +41,10 @@ import android.speech.SpeechRecognizer
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
-import android.widget.TextView
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,10 +70,126 @@ class FloatingAssistantService : Service() {
         var isRunning = false
     }
 
+    private class OrbView(context: Context) : View(context) {
+        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val nebulaPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(215, 255, 224, 245)
+        }
+        private val oval = RectF()
+        private val shaderMatrix = Matrix()
+
+        private var unavailable = false
+        private var statusColor = Color.parseColor("#38BDF8")
+
+        fun setOrbState(ringHex: String?, isUnavailable: Boolean) {
+            unavailable = isUnavailable
+            if (ringHex != null) {
+                statusColor = Color.parseColor(ringHex)
+            }
+            alpha = if (isUnavailable) 0.5f else 1.0f
+            elevation = if (isUnavailable) 0f else 14f
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val outerR = (minOf(width, height) / 2f) - 4f
+            if (outerR <= 4f) return
+
+            if (unavailable) {
+                corePaint.shader = null
+                corePaint.color = Color.parseColor("#1E293B")
+                canvas.drawCircle(cx, cy, outerR, corePaint)
+                ringPaint.shader = null
+                ringPaint.strokeWidth = 2.5f
+                ringPaint.color = Color.parseColor("#334155")
+                canvas.drawCircle(cx, cy, outerR - 1.5f, ringPaint)
+                return
+            }
+
+            val innerR = outerR - 5f
+            corePaint.shader = RadialGradient(
+                cx,
+                cy + innerR * 0.14f,
+                innerR,
+                intArrayOf(
+                    Color.parseColor("#07020E"),
+                    Color.parseColor("#1D0530"),
+                    Color.parseColor("#6B1178")
+                ),
+                floatArrayOf(0f, 0.62f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, innerR, corePaint)
+
+            nebulaPaint.shader = RadialGradient(
+                cx + innerR * 0.28f,
+                cy - innerR * 0.34f,
+                innerR * 0.85f,
+                intArrayOf(
+                    Color.argb(190, 232, 28, 128),
+                    Color.argb(120, 147, 51, 234),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, innerR, nebulaPaint)
+
+            val sweep = SweepGradient(
+                cx,
+                cy,
+                intArrayOf(
+                    Color.parseColor("#C026D3"),
+                    Color.parseColor("#FBCFE8"),
+                    Color.parseColor("#F59E0B"),
+                    Color.parseColor("#9333EA"),
+                    Color.parseColor("#E11D48"),
+                    Color.parseColor("#EC4899"),
+                    Color.parseColor("#C026D3")
+                ),
+                null
+            )
+            shaderMatrix.setRotate(-35f, cx, cy)
+            sweep.setLocalMatrix(shaderMatrix)
+            rimPaint.shader = sweep
+            rimPaint.strokeWidth = 5f
+            canvas.drawCircle(cx, cy, innerR - 2.5f, rimPaint)
+
+            highlightPaint.strokeWidth = 2.4f
+            oval.set(
+                cx - innerR * 0.82f,
+                cy - innerR * 0.82f,
+                cx + innerR * 0.82f,
+                cy + innerR * 0.82f
+            )
+            canvas.drawArc(oval, 195f, 68f, false, highlightPaint)
+            canvas.drawArc(oval, 34f, 44f, false, highlightPaint)
+
+            ringPaint.shader = null
+            ringPaint.strokeWidth = 3.5f
+            ringPaint.color = statusColor
+            canvas.drawCircle(cx, cy, outerR - 1.5f, ringPaint)
+        }
+    }
+
     private lateinit var windowManager: WindowManager
-    private lateinit var bubbleView: TextView
+    private lateinit var bubbleView: OrbView
+    private var bubbleParams: WindowManager.LayoutParams? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var speakingAnimator: AnimatorSet? = null
 
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
@@ -77,7 +205,7 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var lastAudioChunkAt = 0L
 
-    // --- Service Lifecycle ---
+    // Service lifecycle
 
     override fun onCreate() {
         super.onCreate()
@@ -139,8 +267,23 @@ class FloatingAssistantService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val params = bubbleParams ?: return
+        if (!::bubbleView.isInitialized) return
+        val (w, h) = AssistantAccessibilityService.instance?.getLiveScreenSize()
+            ?: (resources.displayMetrics.widthPixels to resources.displayMetrics.heightPixels)
+        params.x = params.x.coerceIn(0, (w - bubbleView.width).coerceAtLeast(0))
+        params.y = params.y.coerceIn(0, (h - bubbleView.height).coerceAtLeast(0))
+        try {
+            windowManager.updateViewLayout(bubbleView, params)
+        } catch (ignored: Exception) {
+        }
+    }
+
     override fun onDestroy() {
         isRunning = false
+        stopOrbMotion()
         stopLiveSession()
         serviceScope.cancel()
         try {
@@ -160,7 +303,7 @@ class FloatingAssistantService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    // --- Notification & Power ---
+    // Notification & auth helpers
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -204,21 +347,25 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // --- Overlay Bubble ---
+    private fun resolveGeminiApiKey(): String {
+        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val primaryUrl = prefs.getString("base_url", "").orEmpty()
+        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
+        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
+            return primaryKey
+        }
+        val poolMatch = ApiPoolManager.getAllEndpoints(this)
+            .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
+        return poolMatch?.apiKey ?: primaryKey
+    }
+
+    // Overlay & orb animation
 
     private fun setupBubbleOverlay() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val sizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 58f, resources.displayMetrics).toInt()
-        bubbleView = TextView(this).apply {
-            text = "AI"
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1E88E5"))
-                setStroke(4, Color.WHITE)
-            }
+        val sizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 62f, resources.displayMetrics).toInt()
+        bubbleView = OrbView(this).apply {
+            setOrbState("#38BDF8", isUnavailable = false)
         }
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -233,6 +380,7 @@ class FloatingAssistantService : Service() {
             x = 40
             y = 260
         }
+        bubbleParams = params
         var ix = 0
         var iy = 0
         var tx = 0f
@@ -275,16 +423,57 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun updateBubble(label: String, hex: String) {
+    private fun startOrbMotion() {
+        if (!::bubbleView.isInitialized) return
+        if (speakingAnimator?.isRunning == true) return
+        val scaleX = ObjectAnimator.ofFloat(bubbleView, View.SCALE_X, 1.0f, 1.13f).apply {
+            duration = 420L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+        }
+        val scaleY = ObjectAnimator.ofFloat(bubbleView, View.SCALE_Y, 1.0f, 1.13f).apply {
+            duration = 420L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+        }
+        val bobY = ObjectAnimator.ofFloat(bubbleView, View.TRANSLATION_Y, 0f, -10f, 0f, 6f, 0f).apply {
+            duration = 920L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = AccelerateDecelerateInterpolator()
+        }
+        speakingAnimator = AnimatorSet().apply {
+            playTogether(scaleX, scaleY, bobY)
+            start()
+        }
+    }
+
+    private fun stopOrbMotion() {
+        speakingAnimator?.cancel()
+        speakingAnimator = null
+        if (::bubbleView.isInitialized) {
+            bubbleView.scaleX = 1.0f
+            bubbleView.scaleY = 1.0f
+            bubbleView.translationY = 0f
+        }
+    }
+
+    private fun updateBubble(hex: String?, unavailable: Boolean = false, responding: Boolean = false) {
         mainHandler.post {
-            if (::bubbleView.isInitialized) {
-                bubbleView.text = label
-                (bubbleView.background as? GradientDrawable)?.setColor(Color.parseColor(hex))
+            if (!::bubbleView.isInitialized) return@post
+            if (unavailable) {
+                stopOrbMotion()
+                bubbleView.setOrbState(null, isUnavailable = true)
+            } else {
+                bubbleView.setOrbState(hex, isUnavailable = false)
+                bubbleView.elevation = if (responding) 18f else 14f
+                if (responding) startOrbMotion() else stopOrbMotion()
             }
         }
     }
 
-    // --- Wake Word Recognition ---
+    // Wake word recognition
 
     private fun recreateSpeechRecognizer() {
         try {
@@ -300,8 +489,8 @@ class FloatingAssistantService : Service() {
 
     private fun listenForWakeWord() {
         if (!isRunning || liveSessionActive) return
-        if (!LlmClient.isOnline(this)) {
-            updateBubble("OFF", "#757575")
+        if (!LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) {
+            updateBubble(null, unavailable = true, responding = false)
             mainHandler.postDelayed({ listenForWakeWord() }, 3000L)
             return
         }
@@ -316,9 +505,8 @@ class FloatingAssistantService : Service() {
                 }
                 speechRecognizer?.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(p: Bundle?) {
-                        if (!liveSessionActive) updateBubble("AI", "#1E88E5")
+                        if (!liveSessionActive) updateBubble("#38BDF8")
                     }
-
                     override fun onPartialResults(partial: Bundle?) {
                         val txt = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()?.trim().orEmpty()
@@ -330,13 +518,11 @@ class FloatingAssistantService : Service() {
                             }
                         }
                     }
-
                     override fun onResults(r: Bundle?) {
                         val spoken = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()?.trim().orEmpty()
                         handleWakeResult(spoken)
                     }
-
                     override fun onError(e: Int) {
                         if (liveSessionActive) return
                         if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || e == SpeechRecognizer.ERROR_CLIENT) {
@@ -344,7 +530,6 @@ class FloatingAssistantService : Service() {
                         }
                         mainHandler.postDelayed({ listenForWakeWord() }, 200L)
                     }
-
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(v: Float) {}
                     override fun onBufferReceived(b: ByteArray?) {}
@@ -379,7 +564,7 @@ class FloatingAssistantService : Service() {
         serviceScope.launch {
             val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(this@FloatingAssistantService)
             if (!isOwner) {
-                updateBubble("AI", "#1E88E5")
+                updateBubble("#38BDF8")
                 listenForWakeWord()
                 return@launch
             }
@@ -388,30 +573,13 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // --- Live Session & Audio ---
-
-    private fun resolveGeminiApiKey(): String {
-        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
-        val primaryUrl = prefs.getString("base_url", "").orEmpty()
-        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
-        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
-            return primaryKey
-        }
-        val poolMatch = ApiPoolManager.getAllEndpoints(this)
-            .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
-        return poolMatch?.apiKey ?: primaryKey
-    }
+    // Live session & audio streams
 
     private fun startLiveSession(initialPrompt: String) {
         if (liveSessionActive) return
-        if (!LlmClient.isOnline(this)) {
-            updateBubble("OFF", "#757575")
-            listenForWakeWord()
-            return
-        }
         val apiKey = resolveGeminiApiKey()
-        if (apiKey.isBlank()) {
-            updateBubble("KEY", "#E53935")
+        if (!LlmClient.isOnline(this) || apiKey.isBlank()) {
+            updateBubble(null, unavailable = true, responding = false)
             mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
             return
         }
@@ -423,7 +591,7 @@ class FloatingAssistantService : Service() {
         } catch (ignored: Exception) {
         }
         speechRecognizer = null
-        updateBubble("LIVE", "#E53935")
+        updateBubble("#FB7185")
         initAudioTrack()
         val client = GeminiLiveClient(
             context = this,
@@ -431,8 +599,9 @@ class FloatingAssistantService : Service() {
             modelId = GeminiLiveClient.DEFAULT_LIVE_MODEL,
             onAudioPcm24k = { pcm ->
                 modelSpeaking = true
+                liveClient?.setAudioPriority(true)
                 lastAudioChunkAt = System.currentTimeMillis()
-                updateBubble("SPK", "#43A047")
+                updateBubble("#34D399", unavailable = false, responding = true)
                 try {
                     audioTrack?.write(pcm, 0, pcm.size)
                 } catch (ignored: Exception) {
@@ -443,7 +612,10 @@ class FloatingAssistantService : Service() {
                     delay(250L)
                     if (System.currentTimeMillis() - lastAudioChunkAt >= 200L) {
                         modelSpeaking = false
-                        if (liveSessionActive) updateBubble("LIVE", "#E53935")
+                        liveClient?.setAudioPriority(false)
+                        if (liveSessionActive) {
+                            updateBubble("#FB7185", unavailable = false, responding = false)
+                        }
                     }
                 }
             },
@@ -454,7 +626,14 @@ class FloatingAssistantService : Service() {
             },
             onStatus = { status ->
                 if (status != "connected") {
-                    mainHandler.post { stopLiveSession() }
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@FloatingAssistantService,
+                            "Live: $status",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        stopLiveSession(markUnavailable = status.startsWith("error") || status.contains("failed"))
+                    }
                 }
             }
         )
@@ -463,7 +642,7 @@ class FloatingAssistantService : Service() {
         startMicStreamLoop(client)
     }
 
-    private fun stopLiveSession() {
+    private fun stopLiveSession(markUnavailable: Boolean = false) {
         if (!liveSessionActive && liveClient == null) return
         liveSessionActive = false
         modelSpeaking = false
@@ -472,7 +651,11 @@ class FloatingAssistantService : Service() {
         liveClient?.disconnect()
         liveClient = null
         releaseAudioTrack()
-        updateBubble("AI", "#1E88E5")
+        if (markUnavailable || !LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) {
+            updateBubble(null, unavailable = true, responding = false)
+        } else {
+            updateBubble("#38BDF8", unavailable = false, responding = false)
+        }
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
     }
 
@@ -538,7 +721,7 @@ class FloatingAssistantService : Service() {
                 recorder.startRecording()
                 while (isActive && liveSessionActive) {
                     if (!LlmClient.isOnline(this@FloatingAssistantService)) {
-                        mainHandler.post { stopLiveSession() }
+                        mainHandler.post { stopLiveSession(markUnavailable = true) }
                         break
                     }
                     val read = recorder.read(buf, 0, buf.size)
