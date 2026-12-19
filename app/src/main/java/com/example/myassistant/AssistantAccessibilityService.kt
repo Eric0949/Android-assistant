@@ -29,7 +29,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             if (recentUserActions.isEmpty()) "None yet" else recentUserActions.joinToString(" -> ")
     }
 
-    // Lifecycle
+    // Lifecycle & event tracking
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -47,8 +47,6 @@ class AssistantAccessibilityService : AccessibilityService() {
         instance = null
         super.onDestroy()
     }
-
-    // Event recording
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
@@ -78,7 +76,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
     }
 
-    // Screen metrics & capture
+    // Screen metrics & window roots
 
     fun getLiveScreenSize(): Pair<Int, Int> {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -105,75 +103,27 @@ class AssistantAccessibilityService : AccessibilityService() {
         return x to y
     }
 
-    fun captureScreenJpegBase64(onResult: (String?) -> Unit) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            onResult(null)
-            return
-        }
+    private fun getAllWindowRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
         try {
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        val hwBuffer = screenshot.hardwareBuffer
-                        val space = screenshot.colorSpace
-                        Thread {
-                            try {
-                                val hw = Bitmap.wrapHardwareBuffer(hwBuffer, space)
-                                hwBuffer.close()
-                                if (hw == null) { onResult(null); return@Thread }
-                                val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
-                                hw.recycle()
-                                val scale = 360f / maxOf(soft.width, soft.height).toFloat()
-                                val targetW = (soft.width * scale).toInt().coerceAtLeast(1)
-                                val targetH = (soft.height * scale).toInt().coerceAtLeast(1)
-                                val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
-                                soft.recycle()
-                                val out = ByteArrayOutputStream()
-                                scaled.compress(Bitmap.CompressFormat.JPEG, 40, out)
-                                scaled.recycle()
-                                onResult(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
-                            } catch (ignored: Exception) {
-                                try { hwBuffer.close() } catch (closeIgnored: Exception) {}
-                                onResult(null)
-                            }
-                        }.start()
+            val winList = windows
+            if (!winList.isNullOrEmpty()) {
+                for (win in winList) {
+                    val r = win?.root ?: continue
+                    val pkg = r.packageName?.toString().orEmpty()
+                    if (pkg != packageName) {
+                        roots.add(r)
                     }
-                    override fun onFailure(errorCode: Int) { onResult(null) }
                 }
-            )
-        } catch (ignored: Exception) {
-            onResult(null)
-        }
-    }
-
-    fun dumpScreenSnapshot(maxItems: Int = 55): String {
-        val root = rootInActiveWindow ?: return "Screen unavailable (Accessibility Service disconnected)."
-        val pkg = root.packageName?.toString() ?: "unknown"
-        val (liveW, liveH) = getLiveScreenSize()
-        val items = mutableListOf<String>()
-        val rect = Rect()
-        fun traverse(node: AccessibilityNodeInfo?) {
-            if (node == null || items.size >= maxItems) return
-            val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            if (label != null || node.isEditable) {
-                node.getBoundsInScreen(rect)
-                val tags = mutableListOf<String>()
-                if (node.isClickable) tags.add("clickable")
-                if (node.isEditable) tags.add("editable")
-                val name = label ?: "InputBox"
-                val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
-                items.add("$name@(${rect.centerX()},${rect.centerY()})$suffix")
             }
-            for (i in 0 until node.childCount) traverse(node.getChild(i))
+        } catch (ignored: Exception) {
         }
-        traverse(root)
-        return "Screen: ${liveW}x${liveH} (${getOrientationLabel()}) | ActiveApp: $pkg | RecentUserActions: [${getLearnedActionsSummary()}] | Elements: ${items.joinToString(", ")}"
+        val active = rootInActiveWindow
+        if (active != null && roots.none { it == active }) {
+            roots.add(0, active)
+        }
+        return roots
     }
-
-    // Node helpers & text actions
 
     private fun findFirstEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
         if (node == null) return null
@@ -182,26 +132,39 @@ class AssistantAccessibilityService : AccessibilityService() {
         return null
     }
 
+    // Node clicks, focus & typing
+
     fun clickByText(targetText: String): Boolean = clickByTextOrDesc(targetText)
 
     fun clickByTextOrDesc(vararg targets: String): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val roots = getAllWindowRoots()
+        if (roots.isEmpty()) return false
         val wanted = targets.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         val rect = Rect()
         var bestMatch: AccessibilityNodeInfo? = null
+        var exactHit = false
+
         fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null || bestMatch != null) return
+            if (node == null || exactHit) return
             val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
             val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-            if (wanted.any { w -> txt == w || desc == w || txt.contains(w) || desc.contains(w) }) {
+            val isExact = wanted.any { w -> txt == w || desc == w }
+            val isPartial = !isExact && wanted.any { w -> txt.contains(w) || desc.contains(w) }
+            if (isExact || (isPartial && bestMatch == null)) {
                 var clickable: AccessibilityNodeInfo? = node
                 while (clickable != null && !clickable.isClickable) clickable = clickable.parent
                 bestMatch = clickable ?: node
-                return
+                if (isExact) {
+                    exactHit = true
+                    return
+                }
             }
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
-        walk(root)
+
+        for (r in roots) {
+            if (!exactHit) walk(r)
+        }
         val hit = bestMatch ?: return false
         hit.getBoundsInScreen(rect)
         TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
@@ -210,7 +173,8 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun focusChatInputBox(): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val roots = getAllWindowRoots()
+        if (roots.isEmpty()) return false
         val (_, liveH) = getLiveScreenSize()
         val minBottomY = liveH * 0.45f
         val rect = Rect()
@@ -227,8 +191,8 @@ class AssistantAccessibilityService : AccessibilityService() {
             }
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
-        walk(root)
-        val target = best ?: findFirstEditableNode(root) ?: return false
+        for (r in roots) walk(r)
+        val target = best ?: roots.firstNotNullOfOrNull { findFirstEditableNode(it) } ?: return false
         target.getBoundsInScreen(rect)
         TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
         target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -237,8 +201,10 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     fun tapSendButtonSmart(): Boolean {
         if (clickByTextOrDesc("Send message", "Send SMS", "Send MMS", "Send", "SMS")) return true
-        val root = rootInActiveWindow ?: return false
-        val input = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(root)
+        val roots = getAllWindowRoots()
+        val input = roots.firstNotNullOfOrNull {
+            it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(it)
+        }
         if (input != null) {
             val rect = Rect()
             input.getBoundsInScreen(rect)
@@ -251,8 +217,10 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     suspend fun typeTextFluidly(text: String): Boolean {
         cancelCurrentAction = false
-        val root = rootInActiveWindow ?: return false
-        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(root) ?: return false
+        val roots = getAllWindowRoots()
+        val target = roots.firstNotNullOfOrNull {
+            it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(it)
+        } ?: return false
         val rect = Rect()
         target.getBoundsInScreen(rect)
         TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
@@ -273,7 +241,9 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun submitSearchAction(): Boolean {
-        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val focused = getAllWindowRoots().firstNotNullOfOrNull {
+            it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        } ?: return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         } else false
@@ -308,7 +278,9 @@ class AssistantAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
-    fun swipeUp() { swipeDirection("up") }
+    fun swipeUp() {
+        swipeDirection("up")
+    }
 
     fun swipeDirection(direction: String): Boolean {
         val (liveW, liveH) = getLiveScreenSize()
@@ -342,10 +314,63 @@ class AssistantAccessibilityService : AccessibilityService() {
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
-    // Chat & Google Maps helpers
+    // Screenshots, chat & Maps helpers
+
+    fun captureScreenJpegBase64(onResult: (String?) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onResult(null)
+            return
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBuffer = screenshot.hardwareBuffer
+                        val space = screenshot.colorSpace
+                        Thread {
+                            try {
+                                val hw = Bitmap.wrapHardwareBuffer(hwBuffer, space)
+                                hwBuffer.close()
+                                if (hw == null) {
+                                    onResult(null)
+                                    return@Thread
+                                }
+                                val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                hw.recycle()
+                                val scale = 720f / maxOf(soft.width, soft.height).toFloat()
+                                val targetW = (soft.width * scale).toInt().coerceAtLeast(1)
+                                val targetH = (soft.height * scale).toInt().coerceAtLeast(1)
+                                val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
+                                soft.recycle()
+                                val out = ByteArrayOutputStream()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 50, out)
+                                scaled.recycle()
+                                onResult(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                            } catch (ignored: Exception) {
+                                try {
+                                    hwBuffer.close()
+                                } catch (closeIgnored: Exception) {
+                                }
+                                onResult(null)
+                            }
+                        }.start()
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        onResult(null)
+                    }
+                }
+            )
+        } catch (ignored: Exception) {
+            onResult(null)
+        }
+    }
 
     fun readChatThread(maxLines: Int = 20): String {
-        val root = rootInActiveWindow ?: return "Chat screen unavailable."
+        val roots = getAllWindowRoots()
+        if (roots.isEmpty()) return "Chat screen unavailable."
         val skip = setOf("message", "aa", "send", "like", "audio call", "video call", "back", "more", "camera", "gallery", "voice clip", "emoji", "sticker")
         val (liveW, _) = getLiveScreenSize()
         val lines = mutableListOf<String>()
@@ -361,7 +386,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             }
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
-        walk(root)
+        for (r in roots) walk(r)
         return if (lines.isEmpty()) "No visible chat messages found." else lines.joinToString("\n")
     }
 
@@ -374,7 +399,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         val routeHints = mutableListOf<String>()
         val routeKeywords = listOf("min", "hr", "km", "via ", "faster", "slower", "similar eta", "avoid", "toll", "traffic", "route", "steps", "re-center")
         fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null || routeHints.size >= 35) return
+            if (node == null || routeHints.size >= 40) return
             val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
             if (label != null && routeKeywords.any { label.lowercase().contains(it) }) {
@@ -384,7 +409,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             }
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
-        walk(root)
+        for (r in getAllWindowRoots()) walk(r)
         return "Maps ${liveW}x${liveH} (${getOrientationLabel()}) | Route items: ${routeHints.joinToString(" | ")}"
     }
 
@@ -409,5 +434,45 @@ class AssistantAccessibilityService : AccessibilityService() {
             delay(450)
         }
         return pickedMode
+    }
+
+    fun dumpScreenSnapshot(maxItems: Int = 60): String {
+        val roots = getAllWindowRoots()
+        if (roots.isEmpty()) return "Screen unavailable (Accessibility Service disconnected)."
+        val pkg = rootInActiveWindow?.packageName?.toString() ?: "unknown"
+        val (liveW, liveH) = getLiveScreenSize()
+        val halfY = liveH / 2
+        val upperItems = mutableListOf<String>()
+        val lowerItems = mutableListOf<String>()
+        val rect = Rect()
+        fun traverse(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (label != null || node.isEditable) {
+                node.getBoundsInScreen(rect)
+                if (rect.width() > 0 && rect.height() > 0 && rect.bottom > 0 && rect.top <= liveH) {
+                    val tags = mutableListOf<String>()
+                    if (node.isClickable) tags.add("clickable")
+                    if (node.isEditable) tags.add("editable")
+                    val name = label ?: "InputBox"
+                    val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
+                    val entry = "$name@(${rect.centerX()},${rect.centerY()})$suffix"
+                    val bucket = if (rect.centerY() >= halfY) lowerItems else upperItems
+                    if (!bucket.contains(entry)) {
+                        bucket.add(entry)
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) traverse(node.getChild(i))
+        }
+        for (r in roots) traverse(r)
+        val halfQuota = (maxItems / 2).coerceAtLeast(15)
+        val topSlice = upperItems.take(halfQuota)
+        val bottomSlice = lowerItems.takeLast(maxItems - topSlice.size)
+        return "Screen: ${liveW}x${liveH} (${getOrientationLabel()}) | ActiveApp: $pkg | " +
+            "RecentUserActions: [${getLearnedActionsSummary()}] | " +
+            "TopElements: ${topSlice.joinToString(", ")} | " +
+            "BottomElements: ${bottomSlice.joinToString(", ")}"
     }
 }
