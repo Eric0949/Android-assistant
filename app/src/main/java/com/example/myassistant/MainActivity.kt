@@ -76,13 +76,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -96,10 +93,10 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 private val UltronCrimson = Color(0xFFEF4444)
 private val UltronAmber = Color(0xFFF59E0B)
-private val UltronDeepRed = Color(0xFF7F1D1D)
 
 private val MapleTheme = darkColorScheme(
     primary = UltronCrimson,
@@ -138,7 +135,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var autoReplyEnabled by mutableStateOf(false)
     private var enrolledPitchHz by mutableFloatStateOf(0f)
 
-    // Lifecycle & speech setup
+    // Activity lifecycle & TTS callbacks
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -152,6 +149,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}.launch(perms.toTypedArray())
 
@@ -209,11 +209,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 FilledTonalButton(
-                                    onClick = { toggleFloatingBubble() },
+                                    onClick = { toggleFloatingHudService() },
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                     shape = RoundedCornerShape(50)
                                 ) {
-                                    Text("Orb", style = MaterialTheme.typography.labelMedium)
+                                    Text("HUD", style = MaterialTheme.typography.labelMedium)
                                 }
                                 OutlinedButton(
                                     onClick = { showControlsSheet = true },
@@ -282,13 +282,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         }
 
                         AnimatedVisibility(visible = isGenerating || ChatUiBridge.isResponding) {
-                            UltronHudPanel(
-                                isGenerating = isGenerating,
-                                isListening = false,
-                                wakeWord = currentWakeWord,
-                                locale = currentLocale,
-                                messageCount = messages.size
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                UltronSphereHologram(
+                                    responding = ChatUiBridge.isResponding || isGenerating
+                                )
+                            }
                         }
 
                         Row(
@@ -428,7 +431,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showControlsSheet = false }
                         )
                     }
-
                     if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
                     if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
                     if (showWakeDialog) {
@@ -473,7 +475,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    // Messaging & assistant actions
+    // Messaging, voice & service actions
 
     private fun appendAssistantMessage(
         text: String,
@@ -536,15 +538,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun toggleFloatingBubble() {
+    private fun toggleFloatingHudService() {
         if (!Settings.canDrawOverlays(this)) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            appendAssistantMessage("Enable Display over other apps, then tap Orb again.")
+            appendAssistantMessage("Enable Display over other apps, then tap HUD again.")
             return
         }
         val i = Intent(this, FloatingAssistantService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
-        appendAssistantMessage("Floating Live orb started. Say $currentWakeWord or tap it over any app.")
+        appendAssistantMessage("Ultron HUD armed. Say $currentWakeWord or double-press your Bluetooth headset button.")
     }
 
     private fun requestIgnoreBatteryOptimizations() {
@@ -581,188 +583,120 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 }
 
-// HUD & chat UI components
+// Hologram & chat composables
 
 @Composable
-private fun UltronHudPanel(
-    isGenerating: Boolean,
-    isListening: Boolean,
-    wakeWord: String,
-    locale: String,
-    messageCount: Int
-) {
-    val active = isGenerating || isListening || ChatUiBridge.isResponding
-    val transition = rememberInfiniteTransition(label = "ultron_hud")
-    val outerAngle by transition.animateFloat(
+private fun UltronSphereHologram(responding: Boolean) {
+    val geometry = remember {
+        val count = 34
+        val goldenAngle = PI * (3.0 - sqrt(5.0))
+        val pts = List(count) { i ->
+            val y = 1f - (i.toFloat() / (count - 1).toFloat()) * 2f
+            val ringR = sqrt((1.0 - y * y).coerceAtLeast(0.0)).toFloat()
+            val theta = goldenAngle * i
+            Triple((cos(theta) * ringR).toFloat(), y, (sin(theta) * ringR).toFloat())
+        }
+        val links = mutableListOf<Pair<Int, Int>>()
+        for (i in 0 until count) {
+            for (j in i + 1 until count) {
+                val dx = pts[i].first - pts[j].first
+                val dy = pts[i].second - pts[j].second
+                val dz = pts[i].third - pts[j].third
+                if (dx * dx + dy * dy + dz * dz <= 0.56f) {
+                    links.add(i to j)
+                }
+            }
+        }
+        pts to links
+    }
+    val transition = rememberInfiniteTransition(label = "ultron_sphere")
+    val yaw by transition.animateFloat(
         initialValue = 0f,
-        targetValue = 360f,
+        targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (active) 2200 else 5200, easing = LinearEasing),
+            animation = tween(durationMillis = if (responding) 2600 else 5600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "outer_angle"
+        label = "sphere_yaw"
     )
-    val innerAngle by transition.animateFloat(
-        initialValue = 360f,
-        targetValue = 0f,
+    val pulse by transition.animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.07f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (active) 1600 else 3600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "inner_angle"
-    )
-    val corePulse by transition.animateFloat(
-        initialValue = 0.72f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (active) 480 else 1350, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = if (responding) 520 else 1350, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "core_pulse"
+        label = "sphere_pulse"
     )
-    val stateLabel = when {
-        isGenerating -> "SYNTHESIZING"
-        ChatUiBridge.isResponding -> "RESPONDING"
-        else -> "ACTIVE"
-    }
-    val stateColor = if (active) UltronAmber else UltronCrimson
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(
-                Brush.horizontalGradient(
-                    colors = listOf(Color(0xFF140508), Color(0xFF21080E), Color(0xFF140508))
-                )
-            )
-            .border(1.dp, stateColor.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
-                text = "SYS // ONLINE",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                color = UltronAmber
-            )
-            Text(
-                text = stateLabel,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = stateColor
-            )
-            Text(
-                text = "KEY: ${wakeWord.uppercase()}",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                color = MapleTheme.onSurfaceVariant
-            )
-        }
-        Canvas(modifier = Modifier.size(84.dp)) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val maxR = size.minDimension / 2f - 3f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        UltronAmber.copy(alpha = 0.42f * corePulse),
-                        UltronCrimson.copy(alpha = 0.28f * corePulse),
-                        Color.Transparent
-                    ),
-                    center = center,
-                    radius = maxR
+    val coreColor = if (responding) UltronAmber else UltronCrimson
+    val accentColor = if (responding) UltronCrimson else UltronAmber
+    Canvas(modifier = Modifier.size(168.dp)) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val radius = (size.minDimension * 0.39f) * pulse
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    coreColor.copy(alpha = if (responding) 0.44f else 0.28f),
+                    accentColor.copy(alpha = 0.11f),
+                    Color.Transparent
                 ),
-                radius = maxR,
-                center = center
-            )
-            for (deg in 0 until 360 step 15) {
-                val rad = deg * (PI / 180.0)
-                val innerTick = if (deg % 45 == 0) maxR * 0.80f else maxR * 0.88f
-                val start = Offset(
-                    x = center.x + (innerTick * cos(rad)).toFloat(),
-                    y = center.y + (innerTick * sin(rad)).toFloat()
-                )
-                val end = Offset(
-                    x = center.x + (maxR * 0.96f * cos(rad)).toFloat(),
-                    y = center.y + (maxR * 0.96f * sin(rad)).toFloat()
-                )
-                drawLine(
-                    color = if (deg % 45 == 0) UltronAmber.copy(alpha = 0.85f) else UltronCrimson.copy(alpha = 0.45f),
-                    start = start,
-                    end = end,
-                    strokeWidth = if (deg % 45 == 0) 2.2f else 1.2f
-                )
-            }
-            rotate(degrees = outerAngle, pivot = center) {
-                val r = maxR * 0.72f
-                val arcRect = Size(r * 2f, r * 2f)
-                val topLeft = Offset(center.x - r, center.y - r)
-                for (startDeg in listOf(0f, 120f, 240f)) {
-                    drawArc(
-                        color = UltronCrimson,
-                        startAngle = startDeg,
-                        sweepAngle = 74f,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcRect,
-                        style = Stroke(width = 4.2f, cap = StrokeCap.Round)
-                    )
-                }
-            }
-            rotate(degrees = innerAngle, pivot = center) {
-                val r = maxR * 0.50f
-                val arcRect = Size(r * 2f, r * 2f)
-                val topLeft = Offset(center.x - r, center.y - r)
-                for (startDeg in listOf(20f, 200f)) {
-                    drawArc(
-                        color = UltronAmber,
-                        startAngle = startDeg,
-                        sweepAngle = 110f,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcRect,
-                        style = Stroke(width = 3.2f, cap = StrokeCap.Round)
-                    )
-                }
-            }
-            drawCircle(
-                color = UltronDeepRed,
-                radius = maxR * 0.28f * corePulse,
-                center = center
-            )
-            drawCircle(
-                color = UltronAmber,
-                radius = maxR * 0.16f * corePulse,
-                center = center
+                center = center,
+                radius = radius * 1.28f
+            ),
+            radius = radius * 1.28f,
+            center = center
+        )
+        val pitch = 0.32f + sin(yaw * 0.6f) * 0.18f
+        val cosY = cos(yaw)
+        val sinY = sin(yaw)
+        val cosX = cos(pitch)
+        val sinX = sin(pitch)
+        val camDist = 2.85f
+        val projected = geometry.first.map { (nx, ny, nz) ->
+            val x1 = nx * cosY + nz * sinY
+            val z1 = -nx * sinY + nz * cosY
+            val y2 = ny * cosX - z1 * sinX
+            val z2 = ny * sinX + z1 * cosX
+            val persp = camDist / (camDist - z2)
+            Triple(center.x + x1 * radius * persp, center.y + y2 * radius * persp, ((z2 + 1f) * 0.5f).coerceIn(0f, 1f))
+        }
+        for ((a, b) in geometry.second) {
+            val pa = projected[a]
+            val pb = projected[b]
+            val avgDepth = (pa.third + pb.third) * 0.5f
+            val alpha = (0.14f + avgDepth * 0.76f).coerceIn(0.10f, 0.92f)
+            drawLine(
+                color = (if (avgDepth > 0.62f) coreColor else accentColor).copy(alpha = alpha),
+                start = Offset(pa.first, pa.second),
+                end = Offset(pb.first, pb.second),
+                strokeWidth = 1.1f + avgDepth * 2.1f,
+                cap = StrokeCap.Round
             )
         }
-        Column(
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(3.dp)
-        ) {
-            Text(
-                text = "NET // $locale",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                color = UltronAmber
-            )
-            Text(
-                text = "LOG: ${messageCount.toString().padStart(2, '0')}",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = MapleTheme.onSurface
-            )
-            Text(
-                text = "PWR: 100%",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                color = MapleTheme.onSurfaceVariant
+        for ((sx, sy, depth) in projected) {
+            drawCircle(
+                color = if (depth > 0.72f) {
+                    Color(0xFFFFECC8).copy(alpha = (0.25f + depth * 0.75f).coerceIn(0.24f, 1f))
+                } else {
+                    coreColor.copy(alpha = (0.25f + depth * 0.75f).coerceIn(0.24f, 1f))
+                },
+                radius = 2.1f + depth * 3.8f,
+                center = Offset(sx, sy)
             )
         }
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFFFE0B2).copy(alpha = if (responding) 0.82f else 0.58f),
+                    coreColor.copy(alpha = if (responding) 0.50f else 0.30f),
+                    Color.Transparent
+                ),
+                center = center,
+                radius = radius * 0.34f
+            ),
+            radius = radius * 0.34f,
+            center = center
+        )
     }
 }
 
