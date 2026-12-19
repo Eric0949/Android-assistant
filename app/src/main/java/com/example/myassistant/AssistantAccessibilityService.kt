@@ -22,14 +22,30 @@ class AssistantAccessibilityService : AccessibilityService() {
             if (recentUserActions.isEmpty()) "None yet" else recentUserActions.joinToString(" -> ")
     }
 
-    override fun onServiceConnected() { super.onServiceConnected(); instance = this }
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
     override fun onInterrupt() {}
-    override fun onDestroy() { instance = null; super.onDestroy() }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return
+
+        if (WatchHistoryStore.detectCategory(pkg) != null) {
+            val candidate = event.text?.joinToString(" ")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: event.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (candidate != null) {
+                WatchHistoryStore.recordCandidate(this, pkg, candidate)
+            }
+        }
 
         val entry = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "Opened screen in $pkg"
