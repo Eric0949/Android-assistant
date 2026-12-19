@@ -4,7 +4,9 @@ import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -37,8 +39,11 @@ class GeminiLiveClient(
 
     private var socket: SSLSocket? = null
     private var output: OutputStream? = null
+    private var screenJob: Job? = null
     @Volatile
     private var connected = false
+    @Volatile
+    private var lastFrameHash = 0
 
     // --- Connection Lifecycle ---
 
@@ -76,7 +81,15 @@ class GeminiLiveClient(
                 }
 
                 connected = true
+                lastFrameHash = 0
                 sendTextFrame(buildSetupJson().toString())
+                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
+                    if (b64 != null) {
+                        lastFrameHash = b64.hashCode()
+                        sendScreenJpegBase64(b64)
+                    }
+                }
+                startScreenWatchLoop()
                 if (initialPrompt.isNotBlank()) {
                     sendClientText(initialPrompt)
                 }
@@ -91,6 +104,8 @@ class GeminiLiveClient(
 
     fun disconnect() {
         connected = false
+        screenJob?.cancel()
+        screenJob = null
         try {
             socket?.close()
         } catch (ignored: Exception) {
@@ -99,7 +114,7 @@ class GeminiLiveClient(
         output = null
     }
 
-    // --- Outgoing Messages ---
+    // --- Outgoing Media & Text ---
 
     fun sendPcm16kChunk(pcmBytes: ByteArray) {
         if (!connected || pcmBytes.isEmpty()) return
@@ -112,6 +127,22 @@ class GeminiLiveClient(
                     JSONObject()
                         .put("mimeType", "audio/pcm;rate=16000")
                         .put("data", b64)
+                )
+            )
+        )
+        scope.launch { sendTextFrame(msg.toString()) }
+    }
+
+    fun sendScreenJpegBase64(jpegBase64: String) {
+        if (!connected || jpegBase64.isBlank()) return
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "mediaChunks",
+                JSONArray().put(
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", jpegBase64)
                 )
             )
         )
@@ -136,6 +167,24 @@ class GeminiLiveClient(
         scope.launch { sendTextFrame(msg.toString()) }
     }
 
+    private fun startScreenWatchLoop() {
+        screenJob?.cancel()
+        screenJob = scope.launch {
+            while (connected) {
+                delay(1200L)
+                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
+                    if (b64 != null) {
+                        val h = b64.hashCode()
+                        if (h != lastFrameHash) {
+                            lastFrameHash = h
+                            sendScreenJpegBase64(b64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // --- Setup & Tool Declarations ---
 
     private fun buildSetupJson(): JSONObject {
@@ -146,10 +195,11 @@ class GeminiLiveClient(
             ""
         }
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(30) ?: "Accessibility inactive."
-        val sys = "You are Maple, a concise Android voice assistant with full screen control over other apps. " +
+        val sys = "You are Maple, a concise Android voice assistant receiving live screen images and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+            "Use tap_xy, long_press_xy, click_by_text, swipe_screen, system_action, drag_map_pin, and type_text to interact directly on screen. " +
             "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread, " +
-            "then call send_chat_reply with an answer grounded strictly in the chat content. " +
+            "then call send_chat_reply with send_now set to true and an answer grounded strictly in the chat content. " +
             "$mem Installed apps: $apps. Current screen: $screen"
         val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         return JSONObject().put(
@@ -197,12 +247,14 @@ class GeminiLiveClient(
             .put(
                 fn(
                     "send_chat_reply",
-                    "Type and send a reply inside the open chat based strictly on what was discussed",
-                    JSONObject().put("reply_text", str("Relevant reply based on the chat content")),
+                    "Type and tap Send inside the open chat based strictly on what was discussed",
+                    JSONObject()
+                        .put("reply_text", str("Relevant reply based on the chat content"))
+                        .put("send_now", str("true to tap Send immediately, false to draft only")),
                     listOf("reply_text")
                 )
             )
-            .put(fn("read_screen", "Read current foreground app UI labels, input fields, and coordinates", JSONObject().put("max_items", str("30")), listOf("max_items")))
+            .put(fn("read_screen", "Capture a live screenshot and read foreground app UI labels and coordinates", JSONObject().put("max_items", str("30")), listOf("max_items")))
             .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
             .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
             .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
@@ -210,8 +262,11 @@ class GeminiLiveClient(
             .put(fn("change_maps_destination_on_screen", "Tap Google Maps UI mid-trip to type and start a new destination", JSONObject().put("destination", str("New destination")), listOf("destination")))
             .put(fn("navigate_google_maps", "Start navigation in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
             .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, toggle, next, previous, volume_up, volume_down, mute")), listOf("action")))
-            .put(fn("click_by_text", "Tap visible button or label on screen", JSONObject().put("text", str("Visible text")), listOf("text")))
+            .put(fn("click_by_text", "Tap visible button, text, or icon description on screen", JSONObject().put("text", str("Visible text or icon label")), listOf("text")))
             .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel")).put("y", str("Y pixel")), listOf("x", "y")))
+            .put(fn("long_press_xy", "Press and hold at exact screen coordinates", JSONObject().put("x", str("X pixel")).put("y", str("Y pixel")), listOf("x", "y")))
+            .put(fn("swipe_screen", "Swipe up, down, left, or right in any app", JSONObject().put("direction", str("up, down, left, or right")), listOf("direction")))
+            .put(fn("system_action", "Run Android global action", JSONObject().put("action", str("home, back, recents, notifications, or quick_settings")), listOf("action")))
             .put(fn("drag_map_pin", "Pan the map to reposition the pin", JSONObject().put("dx", str("Horizontal pixels")).put("dy", str("Vertical pixels")), listOf("dx", "dy")))
             .put(fn("type_text", "Type text into the focused input field", JSONObject().put("text", str("Text")), listOf("text")))
             .put(fn("submit_search", "Press keyboard Enter or Search key", JSONObject().put("confirm", str("true")), listOf("confirm")))
@@ -274,6 +329,12 @@ class GeminiLiveClient(
                     JSONObject().put("functionResponses", responses)
                 )
                 sendTextFrame(reply.toString())
+                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
+                    if (b64 != null) {
+                        lastFrameHash = b64.hashCode()
+                        sendScreenJpegBase64(b64)
+                    }
+                }
             }
         }
     }
