@@ -332,7 +332,7 @@ object ToolExecutor {
         val appName = args.optString("app_name", "").trim()
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
         if (appName.isNotEmpty()) {
-            withContext(Dispatchers.Main) { AppIntents.openApp(context = svc, appNameOrPackage = appName) }
+            withContext(Dispatchers.Main) { AppIntents.openApp(context, packageOrName = pkg) }
             delay(900)
         }
         val closed = svc.closeCurrentApp(true)
