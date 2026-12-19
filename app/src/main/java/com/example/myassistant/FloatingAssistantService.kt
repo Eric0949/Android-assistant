@@ -58,6 +58,7 @@ class FloatingAssistantService : Service() {
     companion object {
         const val ACTION_STOP = "com.example.myassistant.STOP_FLOATING"
         const val ACTION_START_LIVE = "com.example.myassistant.START_LIVE"
+        const val ACTION_TOGGLE_SLEEP = "com.example.myassistant.TOGGLE_SLEEP"
         const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
         const val EXTRA_SENDER = "sender"
         const val EXTRA_MESSAGE = "message"
@@ -89,6 +90,8 @@ class FloatingAssistantService : Service() {
 
     @Volatile
     private var liveSessionActive = false
+    @Volatile
+    private var isSleeping = false
     @Volatile
     private var modelSpeaking = false
     @Volatile
@@ -141,14 +144,18 @@ class FloatingAssistantService : Service() {
             Intent.ACTION_MEDIA_BUTTON -> {
                 handleHeadsetKeyIntent(intent)
             }
+            ACTION_TOGGLE_SLEEP -> {
+                if (isSleeping) exitSleepMode(startLiveNow = false) else enterSleepMode()
+            }
             ACTION_START_LIVE -> {
                 if (liveSessionActive) {
                     stopLiveSession()
                 } else {
-                    startLiveSession("")
+                    exitSleepMode(startLiveNow = true)
                 }
             }
             ACTION_INCOMING_MESSAGE -> {
+                if (isSleeping) return START_NOT_STICKY
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty().trim()
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty().trim()
                 val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().trim().ifEmpty { "Messenger" }
@@ -202,6 +209,64 @@ class FloatingAssistantService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    // Sleep & standby state
+
+    private fun isSleepCommand(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        val phrases = listOf(
+            "go to sleep", "sleep mode", "maple sleep", "enter sleep",
+            "take a nap", "standby mode", "tulog ka muna", "matulog ka"
+        )
+        return lower == "sleep" || lower == "tulog" || phrases.any { lower.contains(it) }
+    }
+
+    private fun isWakeFromSleepCommand(candidates: List<String>, wake: String): Boolean {
+        val wakePhrases = listOf("wake up", "gising", "resume maple", "exit sleep")
+        return candidates.any { raw ->
+            val lower = raw.trim().lowercase()
+            wakePhrases.any { lower.contains(it) } &&
+                (lower.contains(wake.lowercase()) || lower.contains("maple") || lower.contains("mapel"))
+        }
+    }
+
+    private fun enterSleepMode() {
+        isSleeping = true
+        if (liveSessionActive) {
+            stopLiveSession()
+        }
+        setHudMode(HudMode.HIDDEN)
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (ignored: Exception) {
+        }
+        speechRecognizer = null
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, buildNotification("Sleeping — double-press headset or tap Wake"))
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun exitSleepMode(startLiveNow: Boolean = false) {
+        if (!isSleeping && !startLiveNow) return
+        isSleeping = false
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(
+                NOTIF_ID,
+                buildNotification("Say " + ConversationManager.getWakeWord(this) + " or double-press headset button")
+            )
+        } catch (ignored: Exception) {
+        }
+        if (startLiveNow) {
+            startLiveSession("")
+        } else {
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+        }
+    }
 
     // Overlay HUD management
 
@@ -359,7 +424,9 @@ class FloatingAssistantService : Service() {
             pendingSinglePressRunnable = null
             pendingSinglePressAt = 0L
             mainHandler.post {
-                if (liveSessionActive) {
+                if (isSleeping) {
+                    exitSleepMode(startLiveNow = true)
+                } else if (liveSessionActive) {
                     stopLiveSession()
                 } else {
                     startLiveSession("")
@@ -427,7 +494,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun listenForWakeWord() {
-        if (!isRunning || liveSessionActive) return
+        if (!isRunning || liveSessionActive || isSleeping) return
         setHudMode(HudMode.HIDDEN)
         if (!LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) {
             mainHandler.postDelayed({ listenForWakeWord() }, 3000L)
@@ -438,7 +505,7 @@ class FloatingAssistantService : Service() {
             return
         }
         mainHandler.post {
-            if (liveSessionActive || isMediaPlaying()) return@post
+            if (liveSessionActive || isSleeping || isMediaPlaying()) return@post
             try {
                 if (speechRecognizer == null) recreateSpeechRecognizer()
                 val locale = ConversationManager.getLocale(this@FloatingAssistantService)
@@ -459,7 +526,7 @@ class FloatingAssistantService : Service() {
                         val list = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                         val wake = ConversationManager.getWakeWord(this@FloatingAssistantService)
                         val hit = matchesWakeWordAccurate(list, wake)
-                        if (!liveSessionActive && hit != null) {
+                        if (!liveSessionActive && !isSleeping && hit != null) {
                             setHudMode(HudMode.LISTENING, "WAKE DETECTED")
                             try {
                                 speechRecognizer?.stopListening()
@@ -472,7 +539,7 @@ class FloatingAssistantService : Service() {
                         handleWakeCandidates(list)
                     }
                     override fun onError(e: Int) {
-                        if (liveSessionActive) return
+                        if (liveSessionActive || isSleeping) return
                         setHudMode(HudMode.HIDDEN)
                         if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || e == SpeechRecognizer.ERROR_CLIENT) {
                             recreateSpeechRecognizer()
@@ -506,6 +573,16 @@ class FloatingAssistantService : Service() {
             return
         }
         val wake = ConversationManager.getWakeWord(this)
+        if (isSleeping) {
+            if (isWakeFromSleepCommand(candidates, wake)) {
+                exitSleepMode(startLiveNow = true)
+            }
+            return
+        }
+        if (isSleepCommand(first)) {
+            enterSleepMode()
+            return
+        }
         val matched = matchesWakeWordAccurate(candidates, wake)
         if (matched == null) {
             listenForWakeWord()
@@ -527,6 +604,7 @@ class FloatingAssistantService : Service() {
 
     private fun startLiveSession(initialPrompt: String) {
         if (liveSessionActive) return
+        isSleeping = false
         val apiKey = resolveGeminiApiKey()
         if (!LlmClient.isOnline(this) || apiKey.isBlank()) {
             setHudMode(HudMode.HIDDEN)
@@ -574,7 +652,9 @@ class FloatingAssistantService : Service() {
                 }
             },
             onTranscript = { text ->
-                if (ConversationManager.isStopPhrase(text)) {
+                if (isSleepCommand(text)) {
+                    mainHandler.post { enterSleepMode() }
+                } else if (ConversationManager.isStopPhrase(text)) {
                     mainHandler.post { stopLiveSession() }
                 } else if (liveSessionActive) {
                     setHudMode(
@@ -612,7 +692,9 @@ class FloatingAssistantService : Service() {
         releaseAudioTrack()
         routeBluetoothMic(false)
         releaseDuckFocus()
-        mainHandler.postDelayed({ listenForWakeWord() }, 300L)
+        if (!isSleeping) {
+            mainHandler.postDelayed({ listenForWakeWord() }, 300L)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -822,6 +904,12 @@ class FloatingAssistantService : Service() {
             Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_START_LIVE },
             PendingIntent.FLAG_IMMUTABLE
         )
+        val sleepPending = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_TOGGLE_SLEEP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
         val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -832,6 +920,7 @@ class FloatingAssistantService : Service() {
             .setContentText(status)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .addAction(android.R.drawable.ic_btn_speak_now, "Listen", listenPending)
+            .addAction(android.R.drawable.ic_lock_idle_alarm, if (isSleeping) "Wake" else "Sleep", sleepPending)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
             .build()
     }
