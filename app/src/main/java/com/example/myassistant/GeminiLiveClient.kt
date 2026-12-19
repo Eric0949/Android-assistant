@@ -1,0 +1,320 @@
+package com.example.myassistant
+
+import android.content.Context
+import android.util.Base64
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.SecureRandom
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+class GeminiLiveClient(
+    private val context: Context,
+    private val apiKey: String,
+    private val modelId: String = DEFAULT_LIVE_MODEL,
+    private val onAudioPcm24k: (ByteArray) -> Unit,
+    private val onTurnComplete: () -> Unit,
+    private val onTranscript: (String) -> Unit,
+    private val onStatus: (String) -> Unit
+) {
+    companion object {
+        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        private val API_HOST = "generativelanguage" + ".googleapis.com"
+        private const val WS_PATH =
+            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val writeLock = Any()
+    private var socket: SSLSocket? = null
+    private var output: OutputStream? = null
+
+    @Volatile
+    private var connected = false
+
+    fun isConnected(): Boolean = connected
+
+    fun connect(initialPrompt: String = "") {
+        if (connected || apiKey.isBlank()) return
+        scope.launch {
+            try {
+                val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
+                ssl.soTimeout = 0
+                socket = ssl
+                val out = ssl.outputStream
+                val inp = BufferedInputStream(ssl.inputStream)
+                output = out
+
+                val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+                val handshake = buildString {
+                    append("GET $WS_PATH?key=$apiKey HTTP/1.1\r\n")
+                    append("Host: $API_HOST\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Sec-WebSocket-Key: $wsKey\r\n")
+                    append("Sec-WebSocket-Version: 13\r\n\r\n")
+                }
+                out.write(handshake.toByteArray(Charsets.UTF_8))
+                out.flush()
+
+                val header = readHttpHeaders(inp)
+                if (!header.contains("101")) {
+                    onStatus("Live handshake failed")
+                    disconnect()
+                    return@launch
+                }
+
+                connected = true
+                sendTextFrame(buildSetupJson().toString())
+                if (initialPrompt.isNotBlank()) {
+                    sendClientText(initialPrompt)
+                }
+                onStatus("connected")
+                readLoop(inp)
+            } catch (e: Exception) {
+                onStatus("error: ${e.message ?: "disconnected"}")
+                disconnect()
+            }
+        }
+    }
+
+    fun sendPcm16kChunk(pcmBytes: ByteArray) {
+        if (!connected || pcmBytes.isEmpty()) return
+        val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "mediaChunks",
+                JSONArray().put(
+                    JSONObject()
+                        .put("mimeType", "audio/pcm;rate=16000")
+                        .put("data", b64)
+                )
+            )
+        )
+        scope.launch { sendTextFrame(msg.toString()) }
+    }
+
+    fun sendClientText(text: String) {
+        if (!connected || text.isBlank()) return
+        val msg = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", text)))
+                    )
+                )
+                .put("turnComplete", true)
+        )
+        scope.launch { sendTextFrame(msg.toString()) }
+    }
+
+    fun disconnect() {
+        connected = false
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        socket = null
+        output = null
+    }
+
+    private fun buildSetupJson(): JSONObject {
+        val mem = MemoryStore.buildPromptMemoryBlock(context)
+        val sys = "You are Maple, a concise Android voice assistant. " +
+            "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+            "Use tools to navigate, open or close apps, search apps, control media, tap or type, and save facts. $mem"
+        val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
+        return JSONObject().put(
+            "setup",
+            JSONObject()
+                .put("model", normalizedModel)
+                .put(
+                    "generationConfig",
+                    JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
+                )
+                .put(
+                    "systemInstruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys)))
+                )
+                .put(
+                    "tools",
+                    JSONArray().put(JSONObject().put("functionDeclarations", buildDeclarations()))
+                )
+        )
+    }
+
+    private fun buildDeclarations(): JSONArray {
+        fun fn(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject()
+            .put("name", name)
+            .put("description", desc)
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", props)
+                    .put("required", JSONArray(req))
+            )
+
+        fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
+
+        return JSONArray()
+            .put(fn("navigate_google_maps", "Navigate in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
+            .put(fn("open_app", "Open installed app", JSONObject().put("package_name", str("App name")), listOf("package_name")))
+            .put(fn("search_in_app", "Search inside an app", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
+            .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
+            .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, next, previous, volume_up, volume_down, mute")), listOf("action")))
+            .put(fn("click_by_text", "Tap visible text on screen", JSONObject().put("text", str("Visible text")), listOf("text")))
+            .put(fn("type_text", "Type into focused field", JSONObject().put("text", str("Text")), listOf("text")))
+            .put(fn("remember_fact", "Save user preference or contact", JSONObject().put("fact", str("Fact")), listOf("fact")))
+    }
+
+    private fun handleServerMessage(raw: String) {
+        val json = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return
+        }
+
+        val serverContent = json.optJSONObject("serverContent")
+        if (serverContent != null) {
+            serverContent.optJSONObject("inputTranscription")
+                ?.optString("text")
+                ?.takeIf { it.isNotBlank() }
+                ?.let(onTranscript)
+
+            serverContent.optJSONObject("modelTurn")
+                ?.optJSONArray("parts")
+                ?.let { parts ->
+                    for (i in 0 until parts.length()) {
+                        val part = parts.getJSONObject(i)
+                        part.optString("text").takeIf { it.isNotEmpty() }?.let(onTranscript)
+                        val inline = part.optJSONObject("inlineData")
+                        if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
+                            val pcm = Base64.decode(inline.optString("data"), Base64.DEFAULT)
+                            onAudioPcm24k(pcm)
+                        }
+                    }
+                }
+
+            if (serverContent.optBoolean("turnComplete", false)) {
+                onTurnComplete()
+            }
+        }
+
+        json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
+            scope.launch {
+                val responses = JSONArray()
+                for (i in 0 until calls.length()) {
+                    val c = calls.getJSONObject(i)
+                    val id = c.optString("id")
+                    val name = c.getString("name")
+                    val args = c.optJSONObject("args")?.toString() ?: "{}"
+                    val result = ToolExecutor.executeTool(context, name, args)
+                    responses.put(
+                        JSONObject()
+                            .put("id", id)
+                            .put("name", name)
+                            .put("response", JSONObject().put("result", result))
+                    )
+                }
+                val reply = JSONObject().put(
+                    "toolResponse",
+                    JSONObject().put("functionResponses", responses)
+                )
+                sendTextFrame(reply.toString())
+            }
+        }
+    }
+
+    private fun readHttpHeaders(inp: InputStream): String {
+        val buf = ByteArrayOutputStream()
+        var state = 0
+        while (true) {
+            val b = inp.read()
+            if (b == -1) break
+            buf.write(b)
+            state = when {
+                b == '\r'.code && (state == 0 || state == 2) -> state + 1
+                b == '\n'.code && (state == 1 || state == 3) -> state + 1
+                else -> 0
+            }
+            if (state == 4) break
+        }
+        return buf.toString("UTF-8")
+    }
+
+    private fun readLoop(inp: InputStream) {
+        while (connected) {
+            val b0 = inp.read()
+            val b1 = inp.read()
+            if (b0 == -1 || b1 == -1) break
+            val opcode = b0 and 0x0F
+            var len = (b1 and 0x7F).toLong()
+            if (len == 126L) {
+                len = (((inp.read() and 0xFF) shl 8) or (inp.read() and 0xFF)).toLong()
+            } else if (len == 127L) {
+                len = 0L
+                repeat(8) { len = (len shl 8) or (inp.read() and 0xFF).toLong() }
+            }
+            val payload = ByteArray(len.toInt())
+            var off = 0
+            while (off < payload.size) {
+                val r = inp.read(payload, off, payload.size - off)
+                if (r <= 0) break
+                off += r
+            }
+            if (opcode == 0x8) break
+            if (opcode == 0x1 || opcode == 0x2) {
+                handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
+            }
+        }
+        val wasConnected = connected
+        disconnect()
+        if (wasConnected) onStatus("closed")
+    }
+
+    private fun sendTextFrame(text: String) {
+        val out = output ?: return
+        val data = text.toByteArray(Charsets.UTF_8)
+        val mask = ByteArray(4).also { SecureRandom().nextBytes(it) }
+        val frame = ByteArrayOutputStream()
+        frame.write(0x81)
+        when {
+            data.size <= 125 -> frame.write(0x80 or data.size)
+            data.size <= 65535 -> {
+                frame.write(0x80 or 126)
+                frame.write((data.size shr 8) and 0xFF)
+                frame.write(data.size and 0xFF)
+            }
+            else -> {
+                frame.write(0x80 or 127)
+                val l = data.size.toLong()
+                for (shift in 56 downTo 0 step 8) frame.write(((l shr shift) and 0xFF).toInt())
+            }
+        }
+        frame.write(mask)
+        for (i in data.indices) frame.write(data[i].toInt() xor mask[i % 4].toInt())
+        synchronized(writeLock) {
+            try {
+                out.write(frame.toByteArray())
+                out.flush()
+            } catch (_: Exception) {
+                disconnect()
+            }
+        }
+    }
+}
