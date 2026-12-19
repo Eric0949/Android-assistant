@@ -27,7 +27,7 @@ object ToolExecutor {
                 delay(1400)
                 if (sender.isNotBlank()) {
                     withContext(Dispatchers.Main) {
-                        svc.clickByText(sender)
+                        svc.clickByTextOrDesc(sender)
                     }
                     delay(1100)
                 }
@@ -37,30 +37,31 @@ object ToolExecutor {
 
             "send_chat_reply" -> {
                 val replyText = args.optString("reply_text").trim()
+                val forceSend = args.optString("send_now", "true").equals("true", ignoreCase = true)
                 val svc = AssistantAccessibilityService.instance
                     ?: return "Accessibility service inactive."
                 withContext(Dispatchers.Main) {
-                    svc.clickByText("Message") ||
-                        svc.clickByText("Aa") ||
-                        svc.clickByText("Type a message") ||
-                        svc.clickByText("Text message") ||
-                        svc.clickByText("RCS message") ||
-                        svc.clickByText("Chat message")
+                    svc.clickByTextOrDesc(
+                        "Message", "Aa", "Type a message",
+                        "Text message", "RCS message", "Chat message"
+                    )
                 }
                 delay(350)
                 val typed = svc.typeTextFluidly(replyText)
-                delay(400)
-                val sent = if (typed && StyleMemoryStore.isAutoReplyEnabled(context)) {
+                delay(450)
+                val shouldSend = typed && (forceSend || StyleMemoryStore.isAutoReplyEnabled(context))
+                val sent = if (shouldSend) {
                     withContext(Dispatchers.Main) {
-                        svc.clickByText("Send") || svc.clickByText("SMS")
+                        svc.tapSendButtonSmart()
                     }
                 } else {
                     false
                 }
+                delay(500)
                 if (sent) {
-                    "Sent contextual reply: $replyText"
+                    "Sent reply: $replyText"
                 } else {
-                    "Drafted contextual reply: $replyText"
+                    "Drafted reply: $replyText"
                 }
             }
 
@@ -80,25 +81,24 @@ object ToolExecutor {
                     pkg.contains("netflix", ignoreCase = true) -> {
                         withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "Netflix", title) }
                         delay(1700)
-                        withContext(Dispatchers.Main) { svc?.clickByText(title) == true }
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
                         delay(1200)
-                        withContext(Dispatchers.Main) {
-                            (svc?.clickByText("Resume") == true) || (svc?.clickByText("Play") == true)
-                        }
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Resume", "Play") == true }
                     }
                     pkg.contains("youtube", ignoreCase = true) -> {
                         withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "YouTube", title) }
                         delay(1700)
-                        withContext(Dispatchers.Main) { svc?.clickByText(title) == true }
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
                     }
                     else -> {
                         withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
                         delay(1200)
-                        val clickedDirectly = withContext(Dispatchers.Main) { svc?.clickByText(title) == true }
+                        val clickedDirectly = withContext(Dispatchers.Main) {
+                            svc?.clickByTextOrDesc(title) == true
+                        }
                         if (!clickedDirectly) {
                             withContext(Dispatchers.Main) {
-                                (svc?.clickByText("Search or type web address") == true) ||
-                                    (svc?.clickByText("Search") == true)
+                                svc?.clickByTextOrDesc("Search or type web address", "Search") == true
                             }
                             delay(600)
                             if (svc?.typeTextFluidly(title) == true) {
@@ -116,17 +116,13 @@ object ToolExecutor {
                 val svc = AssistantAccessibilityService.instance
                     ?: return "Accessibility service inactive."
                 withContext(Dispatchers.Main) {
-                    svc.clickByText("Search along route") ||
-                        svc.clickByText("Add stop") ||
-                        svc.clickByText("Exit navigation") ||
-                        svc.clickByText("Exit") ||
-                        svc.clickByText("Close")
+                    svc.clickByTextOrDesc(
+                        "Search along route", "Add stop", "Exit navigation", "Exit", "Close"
+                    )
                 }
                 delay(850)
                 withContext(Dispatchers.Main) {
-                    svc.clickByText("Search here") ||
-                        svc.clickByText("Choose destination") ||
-                        svc.clickByText("Search")
+                    svc.clickByTextOrDesc("Search here", "Choose destination", "Search")
                 }
                 delay(650)
                 if (svc.typeTextFluidly(newDest)) {
@@ -134,12 +130,10 @@ object ToolExecutor {
                 }
                 delay(1500)
                 withContext(Dispatchers.Main) {
-                    svc.clickByText(newDest) ||
-                        svc.clickByText("Directions") ||
-                        svc.clickByText("Add stop")
+                    svc.clickByTextOrDesc(newDest, "Directions", "Add stop")
                 }
                 delay(1200)
-                withContext(Dispatchers.Main) { svc.clickByText("Start") }
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start") }
                 delay(900)
                 "Updated Google Maps destination on screen to $newDest. ${svc.dumpScreenSnapshot(25)}"
             }
@@ -210,7 +204,7 @@ object ToolExecutor {
                     return "Cancelled by user safety prompt for $target."
                 }
                 val clicked = withContext(Dispatchers.Main) {
-                    AssistantAccessibilityService.instance?.clickByText(target) == true
+                    AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true
                 }
                 delay(1100)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
@@ -226,6 +220,17 @@ object ToolExecutor {
                 delay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""
                 if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
+            }
+
+            "long_press_xy" -> {
+                val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
+                val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.longPressAt(x, y) == true
+                }
+                delay(850)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25).orEmpty()
+                if (ok) "Long-pressed ($x, $y). $screen" else "Long-press failed."
             }
 
             "drag_map_pin" -> {
@@ -257,16 +262,36 @@ object ToolExecutor {
                 if (ok) "Submitted search. $screen" else "Press search button manually. $screen"
             }
 
-            "go_back" -> {
-                withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.navigateBack() }
-                delay(900)
-                "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
+            "swipe_screen" -> {
+                val dir = args.optString("direction", "up")
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.swipeDirection(dir) == true
+                }
+                delay(750)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25).orEmpty()
+                if (ok) "Swiped $dir. $screen" else "Swipe failed."
             }
 
             "swipe_up" -> {
                 withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeUp() }
                 delay(1000)
                 "Swiped up. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
+            }
+
+            "system_action" -> {
+                val act = args.optString("action")
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.performSystemAction(act) == true
+                }
+                delay(750)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(25).orEmpty()
+                if (ok) "Ran $act. $screen" else "Could not run $act."
+            }
+
+            "go_back" -> {
+                withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.navigateBack() }
+                delay(900)
+                "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(25) ?: ""}"
             }
 
             "set_wake_word" -> {
