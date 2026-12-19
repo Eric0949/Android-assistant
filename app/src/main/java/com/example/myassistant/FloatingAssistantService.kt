@@ -25,7 +25,9 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
@@ -190,6 +192,7 @@ class FloatingAssistantService : Service() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var speakingAnimator: AnimatorSet? = null
+    private var focusRequest: AudioFocusRequest? = null
 
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
@@ -285,6 +288,7 @@ class FloatingAssistantService : Service() {
         isRunning = false
         stopOrbMotion()
         stopLiveSession()
+        releaseDuckFocus()
         serviceScope.cancel()
         try {
             speechRecognizer?.destroy()
@@ -357,6 +361,47 @@ class FloatingAssistantService : Service() {
         val poolMatch = ApiPoolManager.getAllEndpoints(this)
             .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
         return poolMatch?.apiKey ?: primaryKey
+    }
+
+    // Audio focus & ducking
+
+    private fun isMediaPlaying(): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return am.isMusicActive
+    }
+
+    private fun requestDuckFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .build()
+            focusRequest = req
+            am.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                null,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            )
+        }
+    }
+
+    private fun releaseDuckFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { am.abandonAudioFocusRequest(it) }
+            focusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(null)
+        }
     }
 
     // Overlay & orb animation
@@ -494,8 +539,13 @@ class FloatingAssistantService : Service() {
             mainHandler.postDelayed({ listenForWakeWord() }, 3000L)
             return
         }
+        if (isMediaPlaying()) {
+            updateBubble("#38BDF8", unavailable = false, responding = false)
+            mainHandler.postDelayed({ listenForWakeWord() }, 1500L)
+            return
+        }
         mainHandler.post {
-            if (liveSessionActive) return@post
+            if (liveSessionActive || isMediaPlaying()) return@post
             try {
                 if (speechRecognizer == null) recreateSpeechRecognizer()
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -592,6 +642,7 @@ class FloatingAssistantService : Service() {
         }
         speechRecognizer = null
         updateBubble("#FB7185")
+        requestDuckFocus()
         initAudioTrack()
         val client = GeminiLiveClient(
             context = this,
@@ -651,6 +702,7 @@ class FloatingAssistantService : Service() {
         liveClient?.disconnect()
         liveClient = null
         releaseAudioTrack()
+        releaseDuckFocus()
         if (markUnavailable || !LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) {
             updateBubble(null, unavailable = true, responding = false)
         } else {
@@ -707,7 +759,7 @@ class FloatingAssistantService : Service() {
             ).coerceAtLeast(3200)
             val recorder = try {
                 AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     MIC_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
