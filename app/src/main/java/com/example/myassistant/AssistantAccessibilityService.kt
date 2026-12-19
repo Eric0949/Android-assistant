@@ -161,6 +161,39 @@ class AssistantAccessibilityService : AccessibilityService() {
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
+    fun readChatThread(maxLines: Int = 20): String {
+        val root = rootInActiveWindow ?: return "Chat screen unavailable."
+        val skip = setOf(
+            "message", "aa", "send", "like", "audio call", "video call",
+            "back", "more", "camera", "gallery", "voice clip", "emoji", "sticker"
+        )
+        val lines = mutableListOf<String>()
+        val rect = Rect()
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || lines.size >= maxLines) return
+            val txt = node.text?.toString()?.trim().orEmpty()
+            if (txt.length >= 2 && txt.lowercase() !in skip) {
+                node.getBoundsInScreen(rect)
+                val side = if (rect.centerX() > resources.displayMetrics.widthPixels / 2) {
+                    "Me"
+                } else {
+                    "Them"
+                }
+                val entry = "$side: $txt"
+                if (lines.lastOrNull() != entry) {
+                    lines.add(entry)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+
+        walk(root)
+        return if (lines.isEmpty()) "No visible chat messages found." else lines.joinToString("\n")
+    }
+
     fun dumpScreenSnapshot(maxItems: Int = 55): String {
         val root = rootInActiveWindow ?: return "Screen unavailable (Accessibility Service disconnected)."
         val pkg = root.packageName?.toString() ?: "unknown"
