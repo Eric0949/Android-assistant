@@ -118,7 +118,7 @@ class FloatingAssistantService : Service() {
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty()
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty()
                 if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
-                    val prompt = "Announce this new Messenger message from $sender: "$msg", and ask if I want to reply."
+                    val prompt = "Announce this new Messenger message from $sender: \"$msg\", and ask if I want to reply."
                     if (liveSessionActive) {
                         liveClient?.sendClientText(prompt)
                     } else {
@@ -134,8 +134,8 @@ class FloatingAssistantService : Service() {
         isRunning = false
         stopLiveSession()
         serviceScope.cancel()
-        try { speechRecognizer?.destroy() } catch (: Exception) {}
-        try { if (::bubbleView.isInitialized) windowManager.removeView(bubbleView) } catch (: Exception) {}
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        try { if (::bubbleView.isInitialized) windowManager.removeView(bubbleView) } catch (_: Exception) {}
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         super.onDestroy()
     }
@@ -473,7 +473,7 @@ class FloatingAssistantService : Service() {
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuf * 2
                 )
-            } catch (: Exception) {
+            } catch (_: Exception) {
                 return@launch
             }
             val buf = ByteArray(3200)
@@ -489,10 +489,10 @@ class FloatingAssistantService : Service() {
                         client.sendPcm16kChunk(buf.copyOf(read))
                     }
                 }
-            } catch (: Exception) {
+            } catch (_: Exception) {
             } finally {
-                try { recorder.stop() } catch (: Exception) {}
-                try { recorder.release() } catch (: Exception) {}
+                try { recorder.stop() } catch (_: Exception) {}
+                try { recorder.release() } catch (_: Exception) {}
             }
         }
     }
