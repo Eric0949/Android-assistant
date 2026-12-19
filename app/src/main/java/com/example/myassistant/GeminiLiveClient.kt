@@ -53,9 +53,17 @@ class GeminiLiveClient(
     private var lastFrameLen = 0
     @Volatile
     private var frameInFlight = false
+    @Volatile
+    private var pauseFramesForAudio = false
     private val writeLock = Any()
 
+    // Connection & audio priority
+
     fun isConnected(): Boolean = connected
+
+    fun setAudioPriority(speaking: Boolean) {
+        pauseFramesForAudio = speaking
+    }
 
     fun connect(initialPrompt: String = "") {
         if (connected || apiKey.isBlank()) return
@@ -93,6 +101,7 @@ class GeminiLiveClient(
                 lastFrameSig = ""
                 lastFrameLen = 0
                 frameInFlight = false
+                pauseFramesForAudio = false
                 sendTextFrame(buildSetupJson().toString())
                 AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
                     if (b64 != null && connected) {
@@ -114,57 +123,21 @@ class GeminiLiveClient(
         }
     }
 
-    private fun handleRotation() {
-        if (!connected) return
+    fun disconnect() {
+        connected = false
+        if (activeInstance === this) activeInstance = null
         lastFrameSig = ""
         lastFrameLen = 0
-        val svc = AssistantAccessibilityService.instance ?: return
-        val (w, h) = svc.getLiveScreenSize()
-        val orient = svc.getOrientationLabel()
-        sendClientText("Screen rotated to $orient (${w}x${h}). Use coordinates within 0..$w by 0..$h.")
-        svc.captureScreenJpegBase64 { b64 ->
-            if (b64 != null && connected) {
-                lastFrameSig = computeQuickSignature(b64)
-                lastFrameLen = b64.length
-                sendScreenJpegBase64(b64)
-            }
-        }
-    }
-
-    private fun computeQuickSignature(b64: String): String {
-        val sb = StringBuilder(32)
-        val step = (b64.length / 32).coerceAtLeast(1)
-        var i = 0
-        while (i < b64.length && sb.length < 32) {
-            sb.append(b64[i])
-            i += step
-        }
-        return sb.toString()
-    }
-
-    private fun startScreenWatchLoop() {
+        frameInFlight = false
+        pauseFramesForAudio = false
         screenJob?.cancel()
-        screenJob = scope.launch {
-            while (connected) {
-                delay(2500L)
-                if (frameInFlight) continue
-                val svc = AssistantAccessibilityService.instance ?: continue
-                frameInFlight = true
-                svc.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        val sig = computeQuickSignature(b64)
-                        val lenDiff = Math.abs(b64.length - lastFrameLen)
-                        if (sig != lastFrameSig && lenDiff > 250) {
-                            lastFrameSig = sig
-                            lastFrameLen = b64.length
-                            sendScreenJpegBase64(b64)
-                        }
-                    }
-                    frameInFlight = false
-                }
-            }
-        }
+        screenJob = null
+        try { socket?.close() } catch (ignored: Exception) {}
+        socket = null
+        output = null
     }
+
+    // Outbound messages
 
     fun sendPcm16kChunk(pcmBytes: ByteArray) {
         if (!connected || pcmBytes.isEmpty()) return
@@ -217,31 +190,65 @@ class GeminiLiveClient(
         scope.launch { sendTextFrame(msg.toString()) }
     }
 
-    fun disconnect() {
-        connected = false
-        if (activeInstance === this) {
-            activeInstance = null
-        }
+    // Screen watch & rotation
+
+    private fun handleRotation() {
+        if (!connected) return
         lastFrameSig = ""
         lastFrameLen = 0
-        frameInFlight = false
-        screenJob?.cancel()
-        screenJob = null
-        try {
-            socket?.close()
-        } catch (ignored: Exception) {
+        val svc = AssistantAccessibilityService.instance ?: return
+        val (w, h) = svc.getLiveScreenSize()
+        val orient = svc.getOrientationLabel()
+        sendClientText("Screen rotated to $orient (${w}x${h}). Use coordinates within 0..$w by 0..$h.")
+        svc.captureScreenJpegBase64 { b64 ->
+            if (b64 != null && connected) {
+                lastFrameSig = computeQuickSignature(b64)
+                lastFrameLen = b64.length
+                sendScreenJpegBase64(b64)
+            }
         }
-        socket = null
-        output = null
     }
+
+    private fun computeQuickSignature(b64: String): String {
+        val sb = StringBuilder(32)
+        val step = (b64.length / 32).coerceAtLeast(1)
+        var i = 0
+        while (i < b64.length && sb.length < 32) {
+            sb.append(b64[i])
+            i += step
+        }
+        return sb.toString()
+    }
+
+    private fun startScreenWatchLoop() {
+        screenJob?.cancel()
+        screenJob = scope.launch {
+            while (connected) {
+                delay(1050L)
+                if (frameInFlight || pauseFramesForAudio) continue
+                val svc = AssistantAccessibilityService.instance ?: continue
+                frameInFlight = true
+                svc.captureScreenJpegBase64 { b64 ->
+                    if (b64 != null && connected) {
+                        val sig = computeQuickSignature(b64)
+                        val lenDiff = Math.abs(b64.length - lastFrameLen)
+                        if (sig != lastFrameSig && lenDiff > 160) {
+                            lastFrameSig = sig
+                            lastFrameLen = b64.length
+                            sendScreenJpegBase64(b64)
+                        }
+                    }
+                    frameInFlight = false
+                }
+            }
+        }
+    }
+
+    // Setup & tool declarations
 
     private fun buildSetupJson(): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
-        val apps = try {
-            AppIntents.listInstalledAppNames(context)
-        } catch (ignored: Exception) {
-            ""
-        }
+        val apps = try { AppIntents.listInstalledAppNames(context) } catch (ignored: Exception) { "" }
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(30) ?: "Accessibility inactive."
         val sys = "You are Maple, a concise Android voice assistant receiving live screen images and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
@@ -257,18 +264,9 @@ class GeminiLiveClient(
             "setup",
             JSONObject()
                 .put("model", normalizedModel)
-                .put(
-                    "generationConfig",
-                    JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
-                )
-                .put(
-                    "systemInstruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys)))
-                )
-                .put(
-                    "tools",
-                    JSONArray().put(JSONObject().put("functionDeclarations", buildDeclarations()))
-                )
+                .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
+                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+                .put("tools", JSONObject().put("functionDeclarations", buildDeclarations()))
         )
     }
 
@@ -285,26 +283,8 @@ class GeminiLiveClient(
             )
         fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
         return JSONArray()
-            .put(
-                fn(
-                    "open_and_read_chat",
-                    "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages",
-                    JSONObject()
-                        .put("app_name", str("Messenger, Viber, or Messages"))
-                        .put("sender", str("Contact name or phone number")),
-                    listOf("app_name", "sender")
-                )
-            )
-            .put(
-                fn(
-                    "send_chat_reply",
-                    "Type and tap Send inside the open chat based strictly on what was discussed",
-                    JSONObject()
-                        .put("reply_text", str("Relevant reply based on the chat content"))
-                        .put("send_now", str("true to tap Send immediately, false to draft only")),
-                    listOf("reply_text")
-                )
-            )
+            .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
+            .put(fn("send_chat_reply", "Type and tap Send inside the open chat based strictly on what was discussed", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("send_now", str("true to tap Send immediately, false to draft only")), listOf("reply_text")))
             .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
             .put(fn("pick_maps_route_in_place", "Tap an alternate route label or road name directly inside the open Google Maps screen", JSONObject().put("route_hint", str("Road name, ETA text, or faster")), listOf("route_hint")))
             .put(fn("switch_to_motorcycle_route", "Switch the open Google Maps screen to Two-wheeler motorcycle mode and enable Avoid tolls without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
@@ -331,12 +311,10 @@ class GeminiLiveClient(
             .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
     }
 
+    // Incoming WebSocket & framing
+
     private fun handleServerMessage(raw: String) {
-        val json = try {
-            JSONObject(raw)
-        } catch (ignored: Exception) {
-            return
-        }
+        val json = try { JSONObject(raw) } catch (ignored: Exception) { return }
         val serverContent = json.optJSONObject("serverContent")
         if (serverContent != null) {
             serverContent.optJSONObject("inputTranscription")
@@ -351,12 +329,13 @@ class GeminiLiveClient(
                         part.optString("text").takeIf { it.isNotEmpty() }?.let(onTranscript)
                         val inline = part.optJSONObject("inlineData")
                         if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
-                            val pcm = Base64.decode(inline.optString("data"), Base64.DEFAULT)
-                            onAudioPcm24k(pcm)
+                            pauseFramesForAudio = true
+                            onAudioPcm24k(Base64.decode(inline.optString("data"), Base64.DEFAULT))
                         }
                     }
                 }
             if (serverContent.optBoolean("turnComplete", false)) {
+                pauseFramesForAudio = false
                 onTurnComplete()
             }
         }
@@ -376,11 +355,7 @@ class GeminiLiveClient(
                             .put("response", JSONObject().put("result", result))
                     )
                 }
-                val reply = JSONObject().put(
-                    "toolResponse",
-                    JSONObject().put("functionResponses", responses)
-                )
-                sendTextFrame(reply.toString())
+                sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
                 AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
                     if (b64 != null && connected) {
                         lastFrameSig = computeQuickSignature(b64)
