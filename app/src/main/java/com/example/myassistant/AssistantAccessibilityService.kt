@@ -2,13 +2,16 @@ package com.example.myassistant
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Path
+import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.delay
@@ -34,6 +37,11 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {}
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        GeminiLiveClient.onScreenRotated()
+    }
 
     override fun onDestroy() {
         instance = null
@@ -71,6 +79,33 @@ class AssistantAccessibilityService : AccessibilityService() {
             recentUserActions.add(entry)
             while (recentUserActions.size > 15) recentUserActions.removeAt(0)
         }
+    }
+
+    // --- Screen Metrics & Coordinates ---
+
+    fun getLiveScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            bounds.width().coerceAtLeast(1) to bounds.height().coerceAtLeast(1)
+        } else {
+            val pt = Point()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealSize(pt)
+            pt.x.coerceAtLeast(1) to pt.y.coerceAtLeast(1)
+        }
+    }
+
+    fun getOrientationLabel(): String {
+        val (w, h) = getLiveScreenSize()
+        return if (w > h) "landscape" else "portrait"
+    }
+
+    fun normalizeTapCoordinates(rawX: Float, rawY: Float): Pair<Float, Float> {
+        val (w, h) = getLiveScreenSize()
+        val x = if (rawX in 0f..1f) rawX * w else rawX.coerceIn(0f, (w - 1).toFloat())
+        val y = if (rawY in 0f..1f) rawY * h else rawY.coerceIn(0f, (h - 1).toFloat())
+        return x to y
     }
 
     // --- Clicks & Gestures ---
@@ -114,6 +149,36 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun focusChatInputBox(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val (_, liveH) = getLiveScreenSize()
+        val minBottomY = liveH * 0.45f
+        val rect = Rect()
+        var best: AccessibilityNodeInfo? = null
+        var bestBottom = -1
+
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            if (node.isEditable) {
+                node.getBoundsInScreen(rect)
+                if (rect.centerY() >= minBottomY && rect.bottom > bestBottom) {
+                    best = node
+                    bestBottom = rect.bottom
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
+        }
+
+        walk(root)
+        val target = best ?: findFirstEditableNode(root) ?: return false
+        target.getBoundsInScreen(rect)
+        TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
+        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        return target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    }
+
     fun tapSendButtonSmart(): Boolean {
         if (clickByTextOrDesc("Send message", "Send SMS", "Send MMS", "Send", "SMS")) {
             return true
@@ -124,8 +189,8 @@ class AssistantAccessibilityService : AccessibilityService() {
         if (input != null) {
             val rect = Rect()
             input.getBoundsInScreen(rect)
-            val width = resources.displayMetrics.widthPixels.toFloat()
-            val sendX = (width - 68f).coerceAtLeast(rect.right + 24f)
+            val (liveW, _) = getLiveScreenSize()
+            val sendX = (liveW.toFloat() - 68f).coerceAtLeast(rect.right + 24f)
             val sendY = rect.exactCenterY()
             tapAtCoordinates(sendX, sendY)
             return true
@@ -134,8 +199,9 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
-        TouchRippleOverlay.showTapRipple(this, x, y)
-        val path = Path().apply { moveTo(x, y) }
+        val (tx, ty) = normalizeTapCoordinates(x, y)
+        TouchRippleOverlay.showTapRipple(this, tx, ty)
+        val path = Path().apply { moveTo(tx, ty) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
             .build()
@@ -143,8 +209,9 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun longPressAt(x: Float, y: Float, holdMs: Long = 650L): Boolean {
-        TouchRippleOverlay.showTapRipple(this, x, y)
-        val path = Path().apply { moveTo(x, y) }
+        val (tx, ty) = normalizeTapCoordinates(x, y)
+        TouchRippleOverlay.showTapRipple(this, tx, ty)
+        val path = Path().apply { moveTo(tx, ty) }
         val stroke = GestureDescription.StrokeDescription(path, 0, holdMs)
         return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
@@ -156,10 +223,12 @@ class AssistantAccessibilityService : AccessibilityService() {
         endY: Float,
         durationMs: Long = 500
     ): Boolean {
-        TouchRippleOverlay.showTapRipple(this, startX, startY)
+        val (sx, sy) = normalizeTapCoordinates(startX, startY)
+        val (ex, ey) = normalizeTapCoordinates(endX, endY)
+        TouchRippleOverlay.showTapRipple(this, sx, sy)
         val path = Path().apply {
-            moveTo(startX, startY)
-            lineTo(endX, endY)
+            moveTo(sx, sy)
+            lineTo(ex, ey)
         }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
@@ -172,9 +241,9 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun swipeDirection(direction: String): Boolean {
-        val m = resources.displayMetrics
-        val w = m.widthPixels.toFloat()
-        val h = m.heightPixels.toFloat()
+        val (liveW, liveH) = getLiveScreenSize()
+        val w = liveW.toFloat()
+        val h = liveH.toFloat()
         return when (direction.lowercase().trim()) {
             "up" -> dragOnScreen(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.22f, 260)
             "down" -> dragOnScreen(w * 0.5f, h * 0.25f, w * 0.5f, h * 0.78f, 260)
@@ -201,9 +270,9 @@ class AssistantAccessibilityService : AccessibilityService() {
         if (!forceSwipeRecents) return performGlobalAction(GLOBAL_ACTION_HOME)
         if (!performGlobalAction(GLOBAL_ACTION_RECENTS)) return performGlobalAction(GLOBAL_ACTION_HOME)
         delay(650)
-        val m = resources.displayMetrics
-        val cx = m.widthPixels / 2f
-        dragOnScreen(cx, m.heightPixels * 0.55f, cx, m.heightPixels * 0.12f, 240)
+        val (liveW, liveH) = getLiveScreenSize()
+        val cx = liveW / 2f
+        dragOnScreen(cx, liveH * 0.55f, cx, liveH * 0.12f, 240)
         delay(500)
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
@@ -266,6 +335,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             "message", "aa", "send", "like", "audio call", "video call",
             "back", "more", "camera", "gallery", "voice clip", "emoji", "sticker"
         )
+        val (liveW, _) = getLiveScreenSize()
         val lines = mutableListOf<String>()
         val rect = Rect()
         fun walk(node: AccessibilityNodeInfo?) {
@@ -273,11 +343,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             val txt = node.text?.toString()?.trim().orEmpty()
             if (txt.length >= 2 && txt.lowercase() !in skip) {
                 node.getBoundsInScreen(rect)
-                val side = if (rect.centerX() > resources.displayMetrics.widthPixels / 2) {
-                    "Me"
-                } else {
-                    "Them"
-                }
+                val side = if (rect.centerX() > liveW / 2) "Me" else "Them"
                 val entry = "$side: $txt"
                 if (lines.lastOrNull() != entry) {
                     lines.add(entry)
@@ -294,7 +360,8 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun dumpScreenSnapshot(maxItems: Int = 55): String {
         val root = rootInActiveWindow ?: return "Screen unavailable (Accessibility Service disconnected)."
         val pkg = root.packageName?.toString() ?: "unknown"
-        val m = resources.displayMetrics
+        val (liveW, liveH) = getLiveScreenSize()
+        val orient = getOrientationLabel()
         val items = mutableListOf<String>()
         val rect = Rect()
         fun traverse(node: AccessibilityNodeInfo?) {
@@ -313,7 +380,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             for (i in 0 until node.childCount) traverse(node.getChild(i))
         }
         traverse(root)
-        return "Screen: ${m.widthPixels}x${m.heightPixels} | ActiveApp: $pkg | RecentUserActions: [${getLearnedActionsSummary()}] | Elements: ${items.joinToString(", ")}"
+        return "Screen: ${liveW}x${liveH} ($orient) | ActiveApp: $pkg | RecentUserActions: [${getLearnedActionsSummary()}] | Elements: ${items.joinToString(", ")}"
     }
 
     fun captureScreenJpegBase64(onResult: (String?) -> Unit) {
@@ -327,31 +394,37 @@ class AssistantAccessibilityService : AccessibilityService() {
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
-                        try {
-                            val hw = Bitmap.wrapHardwareBuffer(
-                                screenshot.hardwareBuffer,
-                                screenshot.colorSpace
-                            )
-                            screenshot.hardwareBuffer.close()
-                            if (hw == null) {
+                        val hwBuffer = screenshot.hardwareBuffer
+                        val space = screenshot.colorSpace
+                        Thread {
+                            try {
+                                val hw = Bitmap.wrapHardwareBuffer(hwBuffer, space)
+                                hwBuffer.close()
+                                if (hw == null) {
+                                    onResult(null)
+                                    return@Thread
+                                }
+                                val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                hw.recycle()
+                                val maxSide = 480f
+                                val scale = maxSide / maxOf(soft.width, soft.height).toFloat()
+                                val targetW = (soft.width * scale).toInt().coerceAtLeast(1)
+                                val targetH = (soft.height * scale).toInt().coerceAtLeast(1)
+                                val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
+                                soft.recycle()
+                                val out = ByteArrayOutputStream()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 45, out)
+                                scaled.recycle()
+                                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                onResult(b64)
+                            } catch (ignored: Exception) {
+                                try {
+                                    hwBuffer.close()
+                                } catch (closeIgnored: Exception) {
+                                }
                                 onResult(null)
-                                return
                             }
-                            val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
-                            hw.recycle()
-                            val targetW = 540
-                            val targetH = ((soft.height.toFloat() / soft.width.toFloat()) * targetW)
-                                .toInt().coerceAtLeast(1)
-                            val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
-                            soft.recycle()
-                            val out = ByteArrayOutputStream()
-                            scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
-                            scaled.recycle()
-                            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                            onResult(b64)
-                        } catch (ignored: Exception) {
-                            onResult(null)
-                        }
+                        }.start()
                     }
 
                     override fun onFailure(errorCode: Int) {
