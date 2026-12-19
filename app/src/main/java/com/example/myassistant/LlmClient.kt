@@ -102,19 +102,19 @@ class LlmClient(
         screenContext: String,
         onToolCall: suspend (String, String) -> String
     ): String = withContext(Dispatchers.IO) {
-        val pool = ApiPoolManager.getAllEndpoints(context).ifEmpty {
-            listOf(ApiEndpoint("Primary", baseUrl, apiKey, model))
-        }
+        val pool = ApiPoolManager.getAllEndpoints(context)
+            .map { Triple(it.baseUrl, it.apiKey, it.model) }
+            .ifEmpty { listOf(Triple(baseUrl, apiKey, model)) }
         var lastError = "No API key configured. Open Settings > API Pool."
 
-        for (ep in pool) {
-            val key = ep.apiKey.trim()
+        for ((epUrl, epKey, epModel) in pool) {
+            val key = epKey.trim()
             if (key.isBlank()) continue
-            val cleanModel = ep.model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
-            val result = if (ep.baseUrl.contains("googleapis", ignoreCase = true) || ep.baseUrl.isBlank()) {
+            val cleanModel = epModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
+            val result = if (epUrl.contains("googleapis", ignoreCase = true) || epUrl.isBlank()) {
                 callGeminiNative(key, cleanModel, userText, screenContext)
             } else {
-                callOpenAiCompatible(ep.baseUrl, key, cleanModel, userText, screenContext)
+                callOpenAiCompatible(epUrl, key, cleanModel, userText, screenContext)
             }
             if (result.first) {
                 chatHistory.add("user" to userText)
