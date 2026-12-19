@@ -71,12 +71,12 @@ class FloatingAssistantService : Service() {
 
     @Volatile
     private var liveSessionActive = false
-
     @Volatile
     private var modelSpeaking = false
-
     @Volatile
     private var lastAudioChunkAt = 0L
+
+    // --- Service Lifecycle ---
 
     override fun onCreate() {
         super.onCreate()
@@ -88,8 +88,7 @@ class FloatingAssistantService : Service() {
         try {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyAssistant::Wake").apply { acquire(3600000L) }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
 
         createNotificationChannel()
         val notif = buildNotification("Say \"${ConversationManager.getWakeWord(this)}\" to start Live voice")
@@ -119,7 +118,7 @@ class FloatingAssistantService : Service() {
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty()
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty()
                 if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
-                    val prompt = "Announce this new Messenger message from $sender: \"$msg\", and ask if I want to reply."
+                    val prompt = "Announce this new Messenger message from $sender: "$msg", and ask if I want to reply."
                     if (liveSessionActive) {
                         liveClient?.sendClientText(prompt)
                     } else {
@@ -131,37 +130,45 @@ class FloatingAssistantService : Service() {
         return START_NOT_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
     override fun onDestroy() {
         isRunning = false
         stopLiveSession()
         serviceScope.cancel()
-        try {
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
-        }
-        try {
-            if (::bubbleView.isInitialized) windowManager.removeView(bubbleView)
-        } catch (_: Exception) {
-        }
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
-        }
+        try { speechRecognizer?.destroy() } catch (: Exception) {}
+        try { if (::bubbleView.isInitialized) windowManager.removeView(bubbleView) } catch (: Exception) {}
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         super.onDestroy()
     }
 
-    private fun resolveGeminiApiKey(): String {
-        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
-        val primaryUrl = prefs.getString("base_url", "").orEmpty()
-        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
-        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
-            return primaryKey
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    // --- Notification & Power ---
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Assistant Voice", NotificationManager.IMPORTANCE_LOW)
+            )
         }
-        val poolMatch = ApiPoolManager.getAllEndpoints(this)
-            .firstOrNull { it.baseUrl.contains("googleapis") && it.apiKey.isNotBlank() }
-        return poolMatch?.apiKey ?: primaryKey
+    }
+
+    private fun buildNotification(status: String): Notification {
+        val stopPending = PendingIntent.getService(
+            this, 0,
+            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return b.setContentTitle("MyAndroidAssistant")
+            .setContentText(status)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
+            .build()
     }
 
     private fun wakeScreenIfOff() {
@@ -174,20 +181,78 @@ class FloatingAssistantService : Service() {
                     "MyAssistant::ScreenWake"
                 ).acquire(5000L)
             }
-        } catch (_: Exception) {
+        } catch (_: Exception) {}
+    }
+
+    // --- Overlay Bubble ---
+
+    private fun setupBubbleOverlay() {
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val sizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 58f, resources.displayMetrics).toInt()
+        bubbleView = TextView(this).apply {
+            text = "AI"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#1E88E5"))
+                setStroke(4, Color.WHITE)
+            }
+        }
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val params = WindowManager.LayoutParams(
+            sizePx, sizePx, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 40
+            y = 260
+        }
+        var ix = 0; var iy = 0; var tx = 0f; var ty = 0f
+        bubbleView.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> { ix = params.x; iy = params.y; tx = e.rawX; ty = e.rawY; true }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = ix + (e.rawX - tx).toInt()
+                    params.y = iy + (e.rawY - ty).toInt()
+                    try { windowManager.updateViewLayout(bubbleView, params) } catch (_: Exception) {}
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (Math.abs(e.rawX - tx) + Math.abs(e.rawY - ty) < 15f) {
+                        if (liveSessionActive) {
+                            stopLiveSession()
+                        } else {
+                            startLiveSession("")
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        try { windowManager.addView(bubbleView, params) } catch (_: Exception) { stopSelf() }
+    }
+
+    private fun updateBubble(label: String, hex: String) {
+        mainHandler.post {
+            if (::bubbleView.isInitialized) {
+                bubbleView.text = label
+                (bubbleView.background as? GradientDrawable)?.setColor(Color.parseColor(hex))
+            }
         }
     }
 
+    // --- Wake Word Recognition ---
+
     private fun recreateSpeechRecognizer() {
-        try {
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
-        }
-        speechRecognizer = try {
-            SpeechRecognizer.createSpeechRecognizer(this)
-        } catch (_: Exception) {
-            null
-        }
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        speechRecognizer = try { SpeechRecognizer.createSpeechRecognizer(this) } catch (_: Exception) { null }
     }
 
     private fun listenForWakeWord() {
@@ -210,25 +275,19 @@ class FloatingAssistantService : Service() {
                     override fun onReadyForSpeech(p: Bundle?) {
                         if (!liveSessionActive) updateBubble("AI", "#1E88E5")
                     }
-
                     override fun onPartialResults(partial: Bundle?) {
                         val txt = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()?.trim().orEmpty()
                         val wake = ConversationManager.getWakeWord(this@FloatingAssistantService)
                         if (!liveSessionActive && ConversationManager.containsWakeWord(txt, wake)) {
-                            try {
-                                speechRecognizer?.stopListening()
-                            } catch (_: Exception) {
-                            }
+                            try { speechRecognizer?.stopListening() } catch (_: Exception) {}
                         }
                     }
-
                     override fun onResults(r: Bundle?) {
                         val spoken = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()?.trim().orEmpty()
                         handleWakeResult(spoken)
                     }
-
                     override fun onError(e: Int) {
                         if (liveSessionActive) return
                         if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || e == SpeechRecognizer.ERROR_CLIENT) {
@@ -236,7 +295,6 @@ class FloatingAssistantService : Service() {
                         }
                         mainHandler.postDelayed({ listenForWakeWord() }, 200L)
                     }
-
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(v: Float) {}
                     override fun onBufferReceived(b: ByteArray?) {}
@@ -280,6 +338,20 @@ class FloatingAssistantService : Service() {
         }
     }
 
+    // --- Live Session & Audio ---
+
+    private fun resolveGeminiApiKey(): String {
+        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val primaryUrl = prefs.getString("base_url", "").orEmpty()
+        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
+        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
+            return primaryKey
+        }
+        val poolMatch = ApiPoolManager.getAllEndpoints(this)
+            .firstOrNull { it.baseUrl.contains("googleapis") && it.apiKey.isNotBlank() }
+        return poolMatch?.apiKey ?: primaryKey
+    }
+
     private fun startLiveSession(initialPrompt: String) {
         if (liveSessionActive) return
         if (!LlmClient.isOnline(this)) {
@@ -296,10 +368,7 @@ class FloatingAssistantService : Service() {
         wakeScreenIfOff()
         liveSessionActive = true
         modelSpeaking = false
-        try {
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
-        }
+        try { speechRecognizer?.destroy() } catch (_: Exception) {}
         speechRecognizer = null
         updateBubble("LIVE", "#E53935")
         initAudioTrack()
@@ -311,10 +380,7 @@ class FloatingAssistantService : Service() {
                 modelSpeaking = true
                 lastAudioChunkAt = System.currentTimeMillis()
                 updateBubble("SPK", "#43A047")
-                try {
-                    audioTrack?.write(pcm, 0, pcm.size)
-                } catch (_: Exception) {
-                }
+                try { audioTrack?.write(pcm, 0, pcm.size) } catch (_: Exception) {}
             },
             onTurnComplete = {
                 serviceScope.launch {
@@ -354,54 +420,6 @@ class FloatingAssistantService : Service() {
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startMicStreamLoop(client: GeminiLiveClient) {
-        micJob?.cancel()
-        micJob = serviceScope.launch(Dispatchers.IO) {
-            delay(150L)
-            val minBuf = AudioRecord.getMinBufferSize(
-                MIC_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(3200)
-            val recorder = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    MIC_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
-            } catch (_: Exception) {
-                return@launch
-            }
-            val buf = ByteArray(3200)
-            try {
-                recorder.startRecording()
-                while (isActive && liveSessionActive) {
-                    if (!LlmClient.isOnline(this@FloatingAssistantService)) {
-                        mainHandler.post { stopLiveSession() }
-                        break
-                    }
-                    val read = recorder.read(buf, 0, buf.size)
-                    if (read > 0 && !modelSpeaking && client.isConnected()) {
-                        client.sendPcm16kChunk(buf.copyOf(read))
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                try {
-                    recorder.stop()
-                } catch (_: Exception) {
-                }
-                try {
-                    recorder.release()
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
     private fun initAudioTrack() {
         releaseAudioTrack()
         val minBuf = AudioTrack.getMinBufferSize(
@@ -433,109 +451,49 @@ class FloatingAssistantService : Service() {
         try {
             audioTrack?.stop()
             audioTrack?.release()
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
         audioTrack = null
     }
 
-    private fun setupBubbleOverlay() {
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val sizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 58f, resources.displayMetrics).toInt()
-        bubbleView = TextView(this).apply {
-            text = "AI"
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1E88E5"))
-                setStroke(4, Color.WHITE)
+    @SuppressLint("MissingPermission")
+    private fun startMicStreamLoop(client: GeminiLiveClient) {
+        micJob?.cancel()
+        micJob = serviceScope.launch(Dispatchers.IO) {
+            delay(150L)
+            val minBuf = AudioRecord.getMinBufferSize(
+                MIC_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    MIC_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            } catch (: Exception) {
+                return@launch
             }
-        }
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-        val params = WindowManager.LayoutParams(
-            sizePx, sizePx, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 260
-        }
-        var ix = 0
-        var iy = 0
-        var tx = 0f
-        var ty = 0f
-        bubbleView.setOnTouchListener { _, e ->
-            when (e.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    ix = params.x
-                    iy = params.y
-                    tx = e.rawX
-                    ty = e.rawY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    params.x = ix + (e.rawX - tx).toInt()
-                    params.y = iy + (e.rawY - ty).toInt()
-                    try {
-                        windowManager.updateViewLayout(bubbleView, params)
-                    } catch (_: Exception) {
+            val buf = ByteArray(3200)
+            try {
+                recorder.startRecording()
+                while (isActive && liveSessionActive) {
+                    if (!LlmClient.isOnline(this@FloatingAssistantService)) {
+                        mainHandler.post { stopLiveSession() }
+                        break
                     }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (Math.abs(e.rawX - tx) + Math.abs(e.rawY - ty) < 15f && liveSessionActive) {
-                        stopLiveSession()
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0 && !modelSpeaking && client.isConnected()) {
+                        client.sendPcm16kChunk(buf.copyOf(read))
                     }
-                    true
                 }
-                else -> false
+            } catch (: Exception) {
+            } finally {
+                try { recorder.stop() } catch (: Exception) {}
+                try { recorder.release() } catch (: Exception) {}
             }
         }
-        try {
-            windowManager.addView(bubbleView, params)
-        } catch (_: Exception) {
-            stopSelf()
-        }
-    }
-
-    private fun updateBubble(label: String, hex: String) {
-        mainHandler.post {
-            if (::bubbleView.isInitialized) {
-                bubbleView.text = label
-                (bubbleView.background as? GradientDrawable)?.setColor(Color.parseColor(hex))
-            }
-        }
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Assistant Voice", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-    }
-
-    private fun buildNotification(status: String): Notification {
-        val stopPending = PendingIntent.getService(
-            this, 0,
-            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return b.setContentTitle("MyAndroidAssistant")
-            .setContentText(status)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
-            .build()
     }
 }
