@@ -57,7 +57,7 @@ class GeminiLiveClient(
     private var pauseFramesForAudio = false
     private val writeLock = Any()
 
-    // Connection & audio priority
+    // Connection lifecycle
 
     fun isConnected(): Boolean = connected
 
@@ -132,12 +132,15 @@ class GeminiLiveClient(
         pauseFramesForAudio = false
         screenJob?.cancel()
         screenJob = null
-        try { socket?.close() } catch (ignored: Exception) {}
+        try {
+            socket?.close()
+        } catch (ignored: Exception) {
+        }
         socket = null
         output = null
     }
 
-    // Outbound messages
+    // Outbound messages & screen watcher
 
     fun sendPcm16kChunk(pcmBytes: ByteArray) {
         if (!connected || pcmBytes.isEmpty()) return
@@ -189,8 +192,6 @@ class GeminiLiveClient(
         )
         scope.launch { sendTextFrame(msg.toString()) }
     }
-
-    // Screen watch & rotation
 
     private fun handleRotation() {
         if (!connected) return
@@ -248,10 +249,16 @@ class GeminiLiveClient(
 
     private fun buildSetupJson(): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
-        val apps = try { AppIntents.listInstalledAppNames(context) } catch (ignored: Exception) { "" }
-        val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(30) ?: "Accessibility inactive."
-        val sys = "You are Maple, a concise Android voice assistant receiving live screen images and controlling apps directly. " +
+        val apps = try {
+            AppIntents.listInstalledAppNames(context)
+        } catch (ignored: Exception) {
+            ""
+        }
+        val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
+        val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+            "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
+            "For live internet facts, current PHP prices, reviews, or product comparisons, call web_search_and_compare. " +
             "Use tap_xy, long_press_xy, click_by_text, swipe_screen, system_action, drag_map_pin, and type_text to interact directly on screen. " +
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
             "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +
@@ -283,12 +290,13 @@ class GeminiLiveClient(
             )
         fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
         return JSONArray()
+            .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
             .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
             .put(fn("send_chat_reply", "Type and tap Send inside the open chat based strictly on what was discussed", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("send_now", str("true to tap Send immediately, false to draft only")), listOf("reply_text")))
             .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
             .put(fn("pick_maps_route_in_place", "Tap an alternate route label or road name directly inside the open Google Maps screen", JSONObject().put("route_hint", str("Road name, ETA text, or faster")), listOf("route_hint")))
             .put(fn("switch_to_motorcycle_route", "Switch the open Google Maps screen to Two-wheeler motorcycle mode and enable Avoid tolls without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("read_screen", "Capture a live screenshot and read foreground app UI labels and coordinates", JSONObject().put("max_items", str("30")), listOf("max_items")))
+            .put(fn("read_screen", "Capture a live screenshot and read TopElements and BottomElements labels and coordinates", JSONObject().put("max_items", str("60")), listOf("max_items")))
             .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
             .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
             .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
@@ -311,10 +319,14 @@ class GeminiLiveClient(
             .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
     }
 
-    // Incoming WebSocket & framing
+    // Inbound messages & WebSocket framing
 
     private fun handleServerMessage(raw: String) {
-        val json = try { JSONObject(raw) } catch (ignored: Exception) { return }
+        val json = try {
+            JSONObject(raw)
+        } catch (ignored: Exception) {
+            return
+        }
         val serverContent = json.optJSONObject("serverContent")
         if (serverContent != null) {
             serverContent.optJSONObject("inputTranscription")
