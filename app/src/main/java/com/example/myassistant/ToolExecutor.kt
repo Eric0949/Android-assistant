@@ -23,9 +23,9 @@ object ToolExecutor {
             "web_search_and_compare" -> webSearchAndCompare(context, args)
             "open_and_read_chat" -> openAndReadChat(context, args)
             "send_chat_reply" -> sendChatReply(context, args)
-            "analyze_active_maps_route" -> analyzeActiveMapsRoute(args)
+            "analyze_active_maps_route" -> analyzeActiveMapsRoute()
             "pick_maps_route_in_place" -> pickMapsRouteInPlace(args)
-            "switch_to_motorcycle_route" -> switchToMotorcycleRoute(args)
+            "switch_to_motorcycle_route" -> switchToMotorcycleRoute()
             "change_maps_destination_on_screen" -> changeMapsDestinationOnScreen(args)
             "navigate_google_maps" -> navigateGoogleMaps(context, args)
             "drag_map_pin" -> dragMapPin(args)
@@ -81,19 +81,8 @@ object ToolExecutor {
             val prompt = "Search the live web in the Philippines (PHP prices when relevant) and answer clearly. " +
                 "If comparing products, compare price, key specs, pros, cons, and best pick: $query"
             val body = JSONObject()
-                .put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", prompt))
-                        )
-                    )
-                )
-                .put(
-                    "tools",
-                    JSONArray().put(JSONObject().put("googleSearch", JSONObject()))
-                )
+                .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+                .put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
             try {
                 val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
@@ -106,11 +95,8 @@ object ToolExecutor {
                 val code = conn.responseCode
                 val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader()?.use { it.readText() }.orEmpty()
-                if (code !in 200..299) {
-                    return@withContext "Live web search failed with HTTP $code."
-                }
-                val root = JSONObject(raw)
-                val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
+                if (code !in 200..299) return@withContext "Live web search failed with HTTP $code."
+                val candidate = JSONObject(raw).optJSONArray("candidates")?.optJSONObject(0)
                 val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
                 val answer = buildString {
                     if (parts != null) {
@@ -124,9 +110,7 @@ object ToolExecutor {
                 if (chunks != null) {
                     for (i in 0 until chunks.length()) {
                         val uri = chunks.optJSONObject(i)?.optJSONObject("web")?.optString("uri").orEmpty()
-                        if (uri.isNotBlank() && !urls.contains(uri) && urls.size < 4) {
-                            urls.add(uri)
-                        }
+                        if (uri.isNotBlank() && !urls.contains(uri) && urls.size < 4) urls.add(uri)
                     }
                 }
                 if (urls.isEmpty()) answer else "$answer\nSources: ${urls.joinToString(" ")}"
@@ -140,47 +124,33 @@ object ToolExecutor {
         val appName = args.optString("app_name", "Messenger").trim().ifEmpty { "Messenger" }
         val sender = args.optString("sender").trim()
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-        withContext(Dispatchers.Main) {
-            AppIntents.openApp(context, appName)
-        }
+        withContext(Dispatchers.Main) { AppIntents.openApp(context, appName) }
         delay(1400)
         if (sender.isNotBlank()) {
-            withContext(Dispatchers.Main) {
-                svc.clickByTextOrDesc(sender)
-            }
+            withContext(Dispatchers.Main) { svc.clickByTextOrDesc(sender) }
             delay(1100)
         }
-        val thread = svc.readChatThread(20)
-        return "Visible $appName chat with $sender:\n$thread"
+        return "Visible $appName chat with $sender:\n${svc.readChatThread(20)}"
     }
 
     private suspend fun sendChatReply(context: Context, args: JSONObject): String {
         val replyText = args.optString("reply_text").trim()
         val forceSend = args.optString("send_now", "true").equals("true", ignoreCase = true)
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-        withContext(Dispatchers.Main) {
-            svc.focusChatInputBox()
-        }
+        withContext(Dispatchers.Main) { svc.focusChatInputBox() }
         delay(350)
         val typed = svc.typeTextFluidly(replyText)
         delay(450)
-        val shouldSend = typed && (forceSend || StyleMemoryStore.isAutoReplyEnabled(context))
-        val sent = if (shouldSend) {
-            withContext(Dispatchers.Main) {
-                svc.tapSendButtonSmart()
-            }
-        } else {
-            false
-        }
+        val sent = if (typed && (forceSend || StyleMemoryStore.isAutoReplyEnabled(context))) {
+            withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+        } else false
         delay(500)
         return if (sent) "Sent reply: $replyText" else "Drafted reply: $replyText"
     }
 
-    private suspend fun analyzeActiveMapsRoute(args: JSONObject): String {
+    private suspend fun analyzeActiveMapsRoute(): String {
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-        withContext(Dispatchers.Main) {
-            svc.clickByTextOrDesc("Route options", "Alternate routes", "Overview", "Directions")
-        }
+        withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Route options", "Alternate routes", "Overview", "Directions") }
         delay(550)
         svc.selectMotorcycleRouteInPlace(avoidTolls = true)
         delay(450)
@@ -190,14 +160,10 @@ object ToolExecutor {
     private suspend fun pickMapsRouteInPlace(args: JSONObject): String {
         val hint = args.optString("route_hint").trim()
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-        val picked = withContext(Dispatchers.Main) {
-            svc.selectGoogleMapsRouteInPlace(hint)
-        }
+        val picked = withContext(Dispatchers.Main) { svc.selectGoogleMapsRouteInPlace(hint) }
         delay(550)
         return if (picked) {
-            withContext(Dispatchers.Main) {
-                svc.clickByTextOrDesc("Start", "Go", "Resume")
-            }
+            withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start", "Go", "Resume") }
             delay(450)
             "Switched active Maps route to $hint without reopening Maps. ${svc.readActiveGoogleMapsRoutes()}"
         } else {
@@ -205,36 +171,27 @@ object ToolExecutor {
         }
     }
 
-    private suspend fun switchToMotorcycleRoute(args: JSONObject): String {
+    private suspend fun switchToMotorcycleRoute(): String {
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
         val ok = svc.selectMotorcycleRouteInPlace(avoidTolls = true)
         delay(450)
         val status = svc.readActiveGoogleMapsRoutes()
-        return if (ok) {
-            "Switched Maps to Two-wheeler motorcycle route (tolls avoided). $status"
-        } else {
-            "Two-wheeler tab not visible yet; open Directions or Overview in Maps. $status"
-        }
+        return if (ok) "Switched Maps to Two-wheeler motorcycle route (tolls avoided). $status"
+        else "Two-wheeler tab not visible yet; open Directions or Overview in Maps. $status"
     }
 
     private suspend fun changeMapsDestinationOnScreen(args: JSONObject): String {
         val newDest = args.optString("destination").trim()
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-        withContext(Dispatchers.Main) {
-            svc.clickByTextOrDesc("Search along route", "Add stop", "Exit navigation", "Exit", "Close")
-        }
+        withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search along route", "Add stop", "Exit navigation", "Exit", "Close") }
         delay(850)
-        withContext(Dispatchers.Main) {
-            svc.clickByTextOrDesc("Search here", "Choose destination", "Search")
-        }
+        withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search here", "Choose destination", "Search") }
         delay(650)
         if (svc.typeTextFluidly(newDest)) {
             withContext(Dispatchers.Main) { svc.submitSearchAction() }
         }
         delay(1500)
-        withContext(Dispatchers.Main) {
-            svc.clickByTextOrDesc(newDest, "Directions", "Add stop")
-        }
+        withContext(Dispatchers.Main) { svc.clickByTextOrDesc(newDest, "Directions", "Add stop") }
         delay(1200)
         svc.selectMotorcycleRouteInPlace(avoidTolls = true)
         delay(450)
@@ -266,14 +223,9 @@ object ToolExecutor {
         return "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot(60)}"
     }
 
-    private suspend fun resumeLastActivity(context: Context, toolName: String, args: JSONObject): String {
-        val category = if (toolName == "play_last_netflix") {
-            "netflix"
-        } else {
-            args.optString("category", "any").lowercase().trim()
-        }
-        val day = args.optString("day", "yesterday")
-        val found = WatchHistoryStore.findLastItem(context, category, day)
+    private suspend fun resumeLastActivity(context: Context, name: String, args: JSONObject): String {
+        val category = if (name == "play_last_netflix") "netflix" else args.optString("category", "any").lowercase().trim()
+        val found = WatchHistoryStore.findLastItem(context, category, args.optString("day", "yesterday"))
             ?: return "No saved $category activity found yet."
         val (title, pkg) = found
         val svc = AssistantAccessibilityService.instance
@@ -293,13 +245,9 @@ object ToolExecutor {
             else -> {
                 withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
                 delay(1200)
-                val clickedDirectly = withContext(Dispatchers.Main) {
-                    svc?.clickByTextOrDesc(title) == true
-                }
-                if (!clickedDirectly) {
-                    withContext(Dispatchers.Main) {
-                        svc?.clickByTextOrDesc("Search or type web address", "Search") == true
-                    }
+                val clicked = withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
+                if (!clicked) {
+                    withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search or type web address", "Search") == true }
                     delay(600)
                     if (svc?.typeTextFluidly(title) == true) {
                         withContext(Dispatchers.Main) { svc.submitSearchAction() }
@@ -332,19 +280,16 @@ object ToolExecutor {
         val appName = args.optString("app_name", "").trim()
         val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
         if (appName.isNotEmpty()) {
-            withContext(Dispatchers.Main) { AppIntents.openApp(context = svc, appNameOrPackage = appName) }
+            withContext(Dispatchers.Main) { AppIntents.openApp(svc, appName) }
             delay(900)
         }
-        val closed = svc.closeCurrentApp(true)
-        return if (closed) "Closed ${appName.ifEmpty { "current app" }}." else "Returned Home."
+        return if (svc.closeCurrentApp(true)) "Closed ${appName.ifEmpty { "current app" }}." else "Returned Home."
     }
 
     private suspend fun setAlarm(context: Context, args: JSONObject): String {
         val h = args.optInt("hour", 7)
         val m = args.optInt("minute", 0)
-        val ok = withContext(Dispatchers.Main) {
-            AppIntents.setAlarm(context, h, m, args.optString("label", "Alarm"))
-        }
+        val ok = withContext(Dispatchers.Main) { AppIntents.setAlarm(context, h, m, args.optString("label", "Alarm")) }
         return if (ok) "Alarm set for $h:${m.toString().padStart(2, '0')}." else "Could not set alarm."
     }
 
@@ -355,9 +300,7 @@ object ToolExecutor {
 
     private suspend fun swipeScreen(args: JSONObject): String {
         val dir = args.optString("direction", "up")
-        val ok = withContext(Dispatchers.Main) {
-            AssistantAccessibilityService.instance?.swipeDirection(dir) == true
-        }
+        val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeDirection(dir) == true }
         delay(750)
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
         return if (ok) "Swiped $dir. $screen" else "Swipe failed."
@@ -372,9 +315,7 @@ object ToolExecutor {
     private suspend fun longPressXy(args: JSONObject): String {
         val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
         val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
-        val ok = withContext(Dispatchers.Main) {
-            AssistantAccessibilityService.instance?.longPressAt(x, y) == true
-        }
+        val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.longPressAt(x, y) == true }
         delay(850)
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
         return if (ok) "Long-pressed ($x, $y). $screen" else "Long-press failed."
@@ -383,9 +324,7 @@ object ToolExecutor {
     private suspend fun tapXy(args: JSONObject): String {
         val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
         val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
-        val ok = withContext(Dispatchers.Main) {
-            AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true
-        }
+        val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true }
         delay(1000)
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
         return if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
@@ -393,14 +332,10 @@ object ToolExecutor {
 
     private suspend fun clickByText(context: Context, args: JSONObject): String {
         val target = args.optString("text")
-        if (SafetyGuard.isSensitiveAction(context, target) &&
-            !SafetyGuard.requestUserConfirmation(context, target)
-        ) {
+        if (SafetyGuard.isSensitiveAction(context, target) && !SafetyGuard.requestUserConfirmation(context, target)) {
             return "Cancelled by user safety prompt for $target."
         }
-        val clicked = withContext(Dispatchers.Main) {
-            AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true
-        }
+        val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true }
         delay(1100)
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
         return if (clicked) "Clicked $target. $screen" else "Could not find $target. $screen"
@@ -415,9 +350,7 @@ object ToolExecutor {
     }
 
     private suspend fun submitSearch(): String {
-        val ok = withContext(Dispatchers.Main) {
-            AssistantAccessibilityService.instance?.submitSearchAction() == true
-        }
+        val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.submitSearchAction() == true }
         delay(1400)
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
         return if (ok) "Submitted search. $screen" else "Press search button manually. $screen"
@@ -431,9 +364,7 @@ object ToolExecutor {
 
     private suspend fun systemAction(args: JSONObject): String {
         val act = args.optString("action")
-        val ok = withContext(Dispatchers.Main) {
-            AssistantAccessibilityService.instance?.performSystemAction(act) == true
-        }
+        val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.performSystemAction(act) == true }
         delay(750)
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
         return if (ok) "Ran $act. $screen" else "Could not run $act."
@@ -450,9 +381,7 @@ object ToolExecutor {
         return if (w.isNotBlank()) {
             ConversationManager.setWakeWord(context, w)
             "Wake word updated to ${ConversationManager.getWakeWord(context)}."
-        } else {
-            "No wake word provided."
-        }
+        } else "No wake word provided."
     }
 
     private fun rememberFact(context: Context, args: JSONObject): String {
