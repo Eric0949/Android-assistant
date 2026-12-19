@@ -23,7 +23,7 @@ data class ChatMessageItem(
     val isUser: Boolean,
     val text: String,
     val imageBitmap: Bitmap? = null,
-    val links: List<WebLinkCard> = mutableListOf("").apply { clear() }
+    val links: List<WebLinkCard> = emptyList()
 )
 
 object RichMediaHelper {
