@@ -17,6 +17,7 @@ object ChatUiBridge {
     private val idGen = AtomicLong(1L)
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    @JvmName("updateResponding")
     fun setResponding(active: Boolean) {
         mainHandler.post { isResponding = active }
     }
