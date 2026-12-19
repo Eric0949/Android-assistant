@@ -142,6 +142,13 @@ class AssistantAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    fun longPressAt(x: Float, y: Float, holdMs: Long = 650L): Boolean {
+        TouchRippleOverlay.showTapRipple(this, x, y)
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0, holdMs)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
     fun dragOnScreen(
         startX: Float,
         startY: Float,
@@ -161,9 +168,31 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun swipeUp() {
+        swipeDirection("up")
+    }
+
+    fun swipeDirection(direction: String): Boolean {
         val m = resources.displayMetrics
-        val x = m.widthPixels / 2f
-        dragOnScreen(x, m.heightPixels * 0.8f, x, m.heightPixels * 0.2f, 260)
+        val w = m.widthPixels.toFloat()
+        val h = m.heightPixels.toFloat()
+        return when (direction.lowercase().trim()) {
+            "up" -> dragOnScreen(w * 0.5f, h * 0.78f, w * 0.5f, h * 0.22f, 260)
+            "down" -> dragOnScreen(w * 0.5f, h * 0.25f, w * 0.5f, h * 0.78f, 260)
+            "left" -> dragOnScreen(w * 0.85f, h * 0.5f, w * 0.15f, h * 0.5f, 260)
+            "right" -> dragOnScreen(w * 0.15f, h * 0.5f, w * 0.85f, h * 0.5f, 260)
+            else -> false
+        }
+    }
+
+    fun performSystemAction(action: String): Boolean {
+        return when (action.lowercase().trim()) {
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "quick_settings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            else -> false
+        }
     }
 
     fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
