@@ -20,7 +20,7 @@ class LlmClient(
         const val DEFAULT_BASE_URL = "https://googleapis.com"
         const val DEFAULT_MODEL = "gemini-2.5-flash"
         private const val GEMINI_HOST = "https://googleapis.com"
-        private val chatHistory = mutableListOf<Pair<String, String>>()
+        private val chatHistory = ArrayList<Pair<String, String>>()
 
         @Volatile
         private var cachedWorkingModel: String? = null
@@ -125,13 +125,13 @@ class LlmClient(
                 .removePrefix("models/")
                 .ifBlank { DEFAULT_MODEL }
 
-            val queue = mutableListOf<String>()
+            val queue = ArrayList<String>()
             cachedWorkingModel?.let { queue.add(it) }
             queue.add(savedModel)
             queue.add("gemini-2.5-flash")
             queue.add("gemini-2.5-flash-lite")
 
-            val tried = mutableSetOf<String>()
+            val tried = HashSet<String>()
             var discoveredAdded = false
             var lastErr = "Web search failed."
 
@@ -231,11 +231,13 @@ class LlmClient(
                     }
                 }.trim()
                 val chunks = candidate.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
-                val urls = mutableListOf()
+                val urls = ArrayList<String>()
                 if (chunks != null) {
                     for (i in 0 until chunks.length()) {
                         val uri = chunks.optJSONObject(i)?.optJSONObject("web")?.optString("uri").orEmpty()
-                        if (uri.isNotBlank() && !urls.contains(uri) && urls.size < 4) urls.add(uri)
+                        if (uri.isNotBlank() && !urls.contains(uri) && urls.size < 4) {
+                            urls.add(uri)
+                        }
                     }
                 }
                 if (urls.isEmpty()) text else "$text\nSources: ${urls.joinToString(" ")}"
