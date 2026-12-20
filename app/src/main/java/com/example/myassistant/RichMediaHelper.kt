@@ -61,6 +61,84 @@ object RichMediaHelper {
             .containsMatchIn(lower)
     }
 
+    // Vision analysis
+
+    suspend fun analyzeImageJpeg(
+        context: Context,
+        jpegBytes: ByteArray,
+        prompt: String
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val key = LlmClient.resolveGeminiKey(context)
+        if (key.isBlank()) {
+            return@withContext false to "No Gemini API key configured. Open Settings > API Pool."
+        }
+        val savedModel = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+            .getString("model", LlmClient.DEFAULT_MODEL)
+            .orEmpty()
+            .trim()
+            .removePrefix("models/")
+            .ifBlank { LlmClient.DEFAULT_MODEL }
+
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val parts = JSONArray()
+            .put(JSONObject().put("text", prompt))
+            .put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", b64)
+                )
+            )
+        val payload = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            .toString()
+
+        val candidates = listOf(savedModel, "gemini-2.5-flash", "gemini-2.5-flash-lite").distinct()
+        var lastError = "Photo analysis failed."
+        for (modelName in candidates) {
+            try {
+                val url = "https://$GEMINI_HOST/v1beta/models/$modelName:generateContent?key=$key"
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json")
+                    connectTimeout = 12000
+                    readTimeout = 30000
+                    doOutput = true
+                }
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (code in 200..299) {
+                    val respParts = JSONObject(raw)
+                        .optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                    val text = buildString {
+                        if (respParts != null) {
+                            for (i in 0 until respParts.length()) {
+                                append(respParts.optJSONObject(i)?.optString("text").orEmpty())
+                            }
+                        }
+                    }.trim()
+                    if (text.isNotBlank()) return@withContext true to text
+                } else {
+                    val serverMsg = try {
+                        JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                    } catch (ignored: Exception) {
+                        raw.take(140)
+                    }
+                    lastError = "Vision HTTP $code ($modelName)${if (serverMsg.isNotBlank()) ": $serverMsg" else ""}"
+                }
+            } catch (e: Exception) {
+                lastError = "Vision error: ${e.message ?: "network issue"}"
+            }
+        }
+        false to lastError
+    }
+
     // Image generation & editing
 
     suspend fun generateImageBitmap(context: Context, prompt: String): Pair<Bitmap?, String> =
@@ -327,7 +405,7 @@ object RichMediaHelper {
     // Link extraction
 
     fun extractLinksFromReply(query: String, reply: String): List<WebLinkCard> {
-        val urlRegex = Regex("""https?://[^\s)]>"']+""")
+        val urlRegex = Regex("""https?://[^\s)"']+""")
         val cards = ArrayList<WebLinkCard>()
         val seen = HashSet<String>()
         for (match in urlRegex.findAll(reply)) {
