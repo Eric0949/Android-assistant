@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -95,6 +96,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+// Theme
+
 private val UltronCrimson = Color(0xFFEF4444)
 private val UltronAmber = Color(0xFFF59E0B)
 
@@ -110,6 +113,8 @@ private val MapleTheme = darkColorScheme(
     onSurfaceVariant = Color(0xFFFCA5A5)
 )
 
+// Activity
+
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private lateinit var speechRecognizer: SpeechRecognizer
     private lateinit var tts: TextToSpeech
@@ -120,6 +125,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var isListening by mutableStateOf(false)
     private var speakReplies by mutableStateOf(false)
     private var activeVideoUrl by mutableStateOf<String?>(null)
+    private var attachedPhoto by mutableStateOf<Bitmap?>(null)
 
     private var showControlsSheet by mutableStateOf(false)
     private var showApiDialog by mutableStateOf(false)
@@ -135,7 +141,30 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var autoReplyEnabled by mutableStateOf(false)
     private var enrolledPitchHz by mutableFloatStateOf(0f)
 
-    // Activity lifecycle & TTS callbacks
+    private val capturePhotoLauncher =
+        registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp ->
+            if (bmp != null) {
+                attachedPhoto = bmp
+                RichMediaHelper.pendingPhotoBitmap = bmp
+                ChatUiBridge.addAssistant("Photo captured. Type or say how to edit it.", bitmap = bmp)
+            }
+        }
+
+    private val pickPhotoLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null) {
+                val bmp = try {
+                    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                } catch (ignored: Exception) {
+                    null
+                }
+                if (bmp != null) {
+                    attachedPhoto = bmp
+                    RichMediaHelper.pendingPhotoBitmap = bmp
+                    ChatUiBridge.addAssistant("Photo attached. Type or say how to edit it.", bitmap = bmp)
+                }
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -243,7 +272,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Live web search, image generation, video lookup, or device control.",
+                                    text = "Multi-agent search, photo capture/editing, image & video generation.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MapleTheme.onSurfaceVariant
                                 )
@@ -255,10 +284,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     StarterChip("Generate an image of a neon motorcycle at night") {
                                         submitUserPrompt(it)
                                     }
-                                    StarterChip("Find YouTube videos about motorcycle maintenance") {
+                                    StarterChip("Generate a short video of a motorcycle ride at sunrise") {
                                         submitUserPrompt(it)
                                     }
-                                    StarterChip("Best scenic motorcycle routes in Bulacan") {
+                                    StarterChip("Honda Click 125 vs Yamaha Mio Gear vs Suzuki Burgman") {
                                         submitUserPrompt(it)
                                     }
                                 }
@@ -294,18 +323,70 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         }
 
+                        attachedPhoto?.let { thumb ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MapleTheme.surfaceVariant)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Image(
+                                        bitmap = thumb.asImageBitmap(),
+                                        contentDescription = "Attached photo",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                    )
+                                    Text(
+                                        text = "Photo ready to edit",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MapleTheme.onSurface
+                                    )
+                                }
+                                TextButton(onClick = {
+                                    attachedPhoto = null
+                                    RichMediaHelper.pendingPhotoBitmap = null
+                                }) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(MapleTheme.surface)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            FilledTonalButton(
+                                onClick = { capturePhotoLauncher.launch(null) },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(42.dp)
+                            ) {
+                                Text("Cam", style = MaterialTheme.typography.labelSmall)
+                            }
+                            FilledTonalButton(
+                                onClick = { pickPhotoLauncher.launch("image/*") },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(42.dp)
+                            ) {
+                                Text("Pic", style = MaterialTheme.typography.labelSmall)
+                            }
                             OutlinedTextField(
                                 value = promptInput,
                                 onValueChange = { promptInput = it },
-                                placeholder = { Text("Enter command or query...") },
+                                placeholder = { Text("Command, edit, or search...") },
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(24.dp),
                                 maxLines = 4
@@ -323,7 +404,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 },
                                 shape = CircleShape,
                                 contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier.size(46.dp)
+                                modifier = Modifier.size(42.dp)
                             ) {
                                 Text(if (isListening) "..." else "Mic", style = MaterialTheme.typography.labelSmall)
                             }
@@ -338,7 +419,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 },
                                 shape = CircleShape,
                                 contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier.size(46.dp)
+                                modifier = Modifier.size(42.dp)
                             ) {
                                 Text("Go", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                             }
@@ -362,7 +443,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(220.dp)
+                                        .height(240.dp)
                                 )
                             },
                             confirmButton = {
@@ -431,6 +512,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showControlsSheet = false }
                         )
                     }
+
                     if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
                     if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
                     if (showWakeDialog) {
@@ -458,9 +540,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 override fun onStart(id: String?) {
                     ChatUiBridge.setResponding(true)
                 }
+
                 override fun onDone(id: String?) {
                     ChatUiBridge.setResponding(false)
                 }
+
                 @Deprecated("Deprecated")
                 override fun onError(id: String?) {
                     ChatUiBridge.setResponding(false)
@@ -475,12 +559,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    // Messaging, voice & service actions
+    // Messaging & actions
 
     private fun appendAssistantMessage(
         text: String,
         bitmap: Bitmap? = null,
-        links: List<WebLinkCard> = emptyList()
+        links: List = emptyList()
     ) {
         ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links)
         if (speakReplies && text.isNotBlank()) {
@@ -505,30 +589,50 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
         isGenerating = true
         lifecycleScope.launch {
-            if (RichMediaHelper.isImageGenerationPrompt(text)) {
-                val (bmp, caption) = RichMediaHelper.generateImageBitmap(this@MainActivity, text)
-                isGenerating = false
-                appendAssistantMessage(caption, bitmap = bmp)
-            } else {
-                val apps = AppIntents.listInstalledAppNames(this@MainActivity)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60)
-                    ?: "Accessibility inactive."
-                val reply = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(
-                    this@MainActivity,
-                    text,
-                    "$screen | Installed apps: $apps"
-                ) { t, a ->
-                    ToolExecutor.executeTool(this@MainActivity, t, a)
+            when {
+                RichMediaHelper.isVideoGenerationPrompt(text) -> {
+                    val (videoUri, caption) = RichMediaHelper.generateShortVideo(this@MainActivity, text)
+                    val cards = if (videoUri != null) {
+                        listOf(WebLinkCard(title = "Play generated clip", url = videoUri, isVideo = true))
+                    } else {
+                        emptyList()
+                    }
+                    isGenerating = false
+                    appendAssistantMessage(caption, links = cards)
                 }
-                val cards = RichMediaHelper.extractLinksFromReply(text, reply)
-                isGenerating = false
-                appendAssistantMessage(reply, links = cards)
+                RichMediaHelper.isPhotoEditPrompt(text) -> {
+                    val (bmp, caption) = RichMediaHelper.editPhotoBitmap(this@MainActivity, text, attachedPhoto)
+                    if (bmp != null) attachedPhoto = bmp
+                    isGenerating = false
+                    appendAssistantMessage(caption, bitmap = bmp)
+                }
+                RichMediaHelper.isImageGenerationPrompt(text) -> {
+                    val (bmp, caption) = RichMediaHelper.generateImageBitmap(this@MainActivity, text)
+                    if (bmp != null) attachedPhoto = bmp
+                    isGenerating = false
+                    appendAssistantMessage(caption, bitmap = bmp)
+                }
+                else -> {
+                    val apps = AppIntents.listInstalledAppNames(this@MainActivity)
+                    val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60)
+                        ?: "Accessibility inactive."
+                    val reply = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(
+                        this@MainActivity,
+                        text,
+                        "$screen | Installed apps: $apps"
+                    ) { t, a ->
+                        ToolExecutor.executeTool(this@MainActivity, t, a)
+                    }
+                    val cards = RichMediaHelper.extractLinksFromReply(text, reply)
+                    isGenerating = false
+                    appendAssistantMessage(reply, links = cards)
+                }
             }
         }
     }
 
     private fun openWebOrVideo(card: WebLinkCard) {
-        if (card.url.lowercase().endsWith(".mp4")) {
+        if (card.url.startsWith("file://") || card.url.lowercase().endsWith(".mp4")) {
             activeVideoUrl = card.url
             return
         }
@@ -583,7 +687,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 }
 
-// Hologram & chat composables
+// Hologram & chat UI
 
 @Composable
 private fun UltronSphereHologram(responding: Boolean) {
@@ -596,7 +700,7 @@ private fun UltronSphereHologram(responding: Boolean) {
             val theta = goldenAngle * i
             Triple((cos(theta) * ringR).toFloat(), y, (sin(theta) * ringR).toFloat())
         }
-        val links = mutableListOf<Pair<Int, Int>>()
+        val links = ArrayList<Pair<Int, Int>>()
         for (i in 0 until count) {
             for (j in i + 1 until count) {
                 val dx = pts[i].first - pts[j].first
@@ -802,7 +906,7 @@ private fun ChatBubbleRow(item: ChatMessageItem, onOpenLink: (WebLinkCard) -> Un
     }
 }
 
-// Settings & configuration dialogs
+// Settings & dialogs
 
 @Composable
 private fun ControlsDialog(
