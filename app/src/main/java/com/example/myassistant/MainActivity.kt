@@ -91,9 +91,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import kotlin.math.PI
@@ -715,17 +713,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     appendAssistantMessage(caption, bitmap = bmp)
                 }
                 currentPhoto != null && !RichMediaHelper.isImageGenerationPrompt(text) -> {
-                    val (ok, analysis) = withContext(Dispatchers.IO) {
-                        val jpegBytes = bitmapToUploadJpeg(currentPhoto)
-                        LlmClient.analyzeScreenshotWithGemini(
-                            context = this@MainActivity,
-                            jpegBytes = jpegBytes,
-                            prompt = "Analyze this uploaded photo carefully and answer the user's request (include any readable text, numbers, prices in PHP when relevant, or items visible): $text"
-                        )
-                    }
-                    val cards = if (ok) RichMediaHelper.extractLinksFromReply(text, analysis) else emptyList()
+                    val jpegBytes = bitmapToUploadJpeg(currentPhoto)
+                    val result: Pair<Boolean, String> = RichMediaHelper.analyzeImageJpeg(
+                        context = this@MainActivity,
+                        jpegBytes = jpegBytes,
+                        prompt = "Analyze this uploaded photo carefully and answer the user's request (include any readable text, numbers, prices in PHP when relevant, or items visible): $text"
+                    )
+                    val cards = if (result.first) RichMediaHelper.extractLinksFromReply(text, result.second) else emptyList()
                     isGenerating = false
-                    appendAssistantMessage(analysis, links = cards)
+                    appendAssistantMessage(result.second, links = cards)
                 }
                 RichMediaHelper.isImageGenerationPrompt(text) -> {
                     val (bmp, caption) = RichMediaHelper.generateImageBitmap(this@MainActivity, text)
