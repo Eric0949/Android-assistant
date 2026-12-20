@@ -33,7 +33,7 @@ data class ChatMessageItem(
 // Rich media helper
 
 object RichMediaHelper {
-    private const val GEMINI_HOST = "https://googleapis.com"
+    private val GEMINI_HOST = "generativelanguage" + ".googleapis.com"
 
     @Volatile
     var pendingPhotoBitmap: Bitmap? = null
@@ -327,7 +327,7 @@ object RichMediaHelper {
     // Link extraction
 
     fun extractLinksFromReply(query: String, reply: String): List<WebLinkCard> {
-        val urlRegex = Regex("""https?://[^\s)]>'"]+""")
+        val urlRegex = Regex("""https?://[^\s)]>"']+""")
         val cards = ArrayList<WebLinkCard>()
         val seen = HashSet<String>()
         for (match in urlRegex.findAll(reply)) {
