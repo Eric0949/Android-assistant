@@ -91,7 +91,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
@@ -185,7 +188,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             if (bmp != null) {
                 attachedPhoto = bmp
                 RichMediaHelper.pendingPhotoBitmap = bmp
-                ChatUiBridge.addAssistant("Photo captured. Type or say how to edit it.", bitmap = bmp)
+                ChatUiBridge.addAssistant("Photo captured. Ask me to analyze it, read its text, or edit it.", bitmap = bmp)
             }
         }
 
@@ -200,12 +203,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 if (bmp != null) {
                     attachedPhoto = bmp
                     RichMediaHelper.pendingPhotoBitmap = bmp
-                    ChatUiBridge.addAssistant("Photo attached. Type or say how to edit it.", bitmap = bmp)
+                    ChatUiBridge.addAssistant("Photo attached. Ask me to analyze it, read its text, or edit it.", bitmap = bmp)
                 }
             }
         }
-
-    // Lifecycle
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -334,7 +335,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Multi-agent search, photo capture/editing, image & video generation.",
+                                    text = "Multi-agent search, photo analysis/editing, image & video generation.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = themeColors.onSurfaceVariant
                                 )
@@ -410,7 +411,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                             .clip(RoundedCornerShape(8.dp))
                                     )
                                     Text(
-                                        text = "Photo ready to edit",
+                                        text = "Photo ready (analyze or edit)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = themeColors.onSurface
                                     )
@@ -450,7 +451,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             OutlinedTextField(
                                 value = promptInput,
                                 onValueChange = { promptInput = it },
-                                placeholder = { Text("Command, edit, or search...") },
+                                placeholder = { Text("Command, analyze, edit, or search...") },
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(24.dp),
                                 maxLines = 4
@@ -475,10 +476,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             Button(
                                 onClick = {
                                     val text = promptInput.trim()
-                                    if (text.isNotEmpty() && !isGenerating) {
+                                    if (!isGenerating && (text.isNotEmpty() || attachedPhoto != null)) {
                                         promptInput = ""
                                         speakReplies = false
-                                        submitUserPrompt(text)
+                                        submitUserPrompt(text.ifEmpty { "Analyze this photo and read any visible text." })
                                     }
                                 },
                                 shape = CircleShape,
@@ -638,7 +639,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    // Speech & messaging helpers
+    // Prompt routing & helpers
 
     private fun appendAssistantMessage(
         text: String,
@@ -655,6 +656,33 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun bitmapToUploadJpeg(bitmap: Bitmap): ByteArray {
+        val maxSide = 1280
+        val longest = maxOf(bitmap.width, bitmap.height)
+        val scaled = if (longest > maxSide) {
+            val scale = maxSide.toFloat() / longest.toFloat()
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * scale).toInt().coerceAtLeast(1),
+                (bitmap.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            bitmap
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 86, out)
+        if (scaled !== bitmap) scaled.recycle()
+        return out.toByteArray()
+    }
+
+    private fun isExplicitPhotoEditInstruction(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        val editVerbs = Regex("^(edit|retouch|recolor|remove|replace|change|enhance|blur|crop|brighten|darken|make\\s+(the|this|it))\\b")
+        val analyzeVerbs = Regex("\\b(analyze|analyse|describe|explain|identify|what|who|where|how|read|ocr|check|translate|price|spec|summary|summarize|solve|answer)\\b")
+        return editVerbs.containsMatchIn(lower) && !analyzeVerbs.containsMatchIn(lower)
+    }
+
     private fun submitUserPrompt(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty() || isGenerating) return
@@ -667,6 +695,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             return
         }
         isGenerating = true
+        val currentPhoto = attachedPhoto ?: RichMediaHelper.pendingPhotoBitmap
         lifecycleScope.launch {
             when {
                 RichMediaHelper.isVideoGenerationPrompt(text) -> {
@@ -679,11 +708,24 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     isGenerating = false
                     appendAssistantMessage(caption, links = cards)
                 }
-                RichMediaHelper.isPhotoEditPrompt(text) -> {
-                    val (bmp, caption) = RichMediaHelper.editPhotoBitmap(this@MainActivity, text, attachedPhoto)
+                currentPhoto != null && isExplicitPhotoEditInstruction(text) -> {
+                    val (bmp, caption) = RichMediaHelper.editPhotoBitmap(this@MainActivity, text, currentPhoto)
                     if (bmp != null) attachedPhoto = bmp
                     isGenerating = false
                     appendAssistantMessage(caption, bitmap = bmp)
+                }
+                currentPhoto != null && !RichMediaHelper.isImageGenerationPrompt(text) -> {
+                    val (ok, analysis) = withContext(Dispatchers.IO) {
+                        val jpegBytes = bitmapToUploadJpeg(currentPhoto)
+                        LlmClient.analyzeScreenshotWithGemini(
+                            context = this@MainActivity,
+                            jpegBytes = jpegBytes,
+                            prompt = "Analyze this uploaded photo carefully and answer the user's request (include any readable text, numbers, prices in PHP when relevant, or items visible): $text"
+                        )
+                    }
+                    val cards = if (ok) RichMediaHelper.extractLinksFromReply(text, analysis) else emptyList()
+                    isGenerating = false
+                    appendAssistantMessage(analysis, links = cards)
                 }
                 RichMediaHelper.isImageGenerationPrompt(text) -> {
                     val (bmp, caption) = RichMediaHelper.generateImageBitmap(this@MainActivity, text)
