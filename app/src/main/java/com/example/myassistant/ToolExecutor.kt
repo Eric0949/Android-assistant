@@ -17,7 +17,7 @@ object ToolExecutor {
         }
 
         return when (name) {
-            // Rich media & search
+            // Search & media
             "generate_image" -> {
                 val prompt = args.optString("prompt").trim()
                 if (prompt.isEmpty()) return "No image prompt provided."
@@ -41,7 +41,7 @@ object ToolExecutor {
                 val query = args.optString("query").trim()
                 if (query.isEmpty()) return "No search query provided."
                 val (ok, output) = withContext(Dispatchers.IO) {
-                    LlmClient.runGroundedSearch(context, query)
+                    LlmClient.runMultiAgentCompare(context, query)
                 }
                 ChatUiBridge.addUser(query)
                 ChatUiBridge.addAssistant(
@@ -51,7 +51,7 @@ object ToolExecutor {
                 output
             }
 
-            // Chat & messaging
+            // Messaging & history
             "open_and_read_chat" -> {
                 val appName = args.optString("app_name", "Messenger").trim().ifEmpty { "Messenger" }
                 val sender = args.optString("sender").trim()
@@ -105,83 +105,6 @@ object ToolExecutor {
                 if (sent) "Sent reply: $replyText" else "Drafted reply (tap Send manually): $replyText"
             }
 
-            // Maps & navigation
-            "analyze_active_maps_route" -> {
-                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Route options", "Alternate routes", "Overview", "Directions") }
-                delay(550)
-                svc.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
-                svc.readActiveGoogleMapsRoutes()
-            }
-
-            "pick_maps_route_in_place" -> {
-                val hint = args.optString("route_hint").trim()
-                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-                val picked = withContext(Dispatchers.Main) { svc.selectGoogleMapsRouteInPlace(hint) }
-                delay(550)
-                if (picked) {
-                    withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start", "Go", "Resume") }
-                    delay(450)
-                    "Switched active Maps route to $hint without reopening Maps. ${svc.readActiveGoogleMapsRoutes()}"
-                } else {
-                    "Could not tap route $hint directly. ${svc.readActiveGoogleMapsRoutes()}"
-                }
-            }
-
-            "switch_to_motorcycle_route" -> {
-                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-                val ok = svc.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
-                val status = svc.readActiveGoogleMapsRoutes()
-                if (ok) "Switched Maps to Two-wheeler motorcycle route (tolls avoided). $status"
-                else "Two-wheeler tab not visible yet; open Directions or Overview in Maps. $status"
-            }
-
-            "change_maps_destination_on_screen" -> {
-                val newDest = args.optString("destination").trim()
-                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
-                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search along route", "Add stop", "Exit navigation", "Exit", "Close") }
-                delay(850)
-                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search here", "Choose destination", "Search") }
-                delay(650)
-                if (svc.typeTextFluidly(newDest)) {
-                    withContext(Dispatchers.Main) { svc.submitSearchAction() }
-                }
-                delay(1500)
-                withContext(Dispatchers.Main) { svc.clickByTextOrDesc(newDest, "Directions", "Add stop") }
-                delay(1200)
-                svc.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
-                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start") }
-                delay(900)
-                "Updated Google Maps motorcycle destination on screen to $newDest. ${svc.dumpScreenSnapshot(60)}"
-            }
-
-            "navigate_google_maps" -> {
-                val dest = args.optString("destination")
-                val ok = AppIntents.navigateGoogleMaps(context, dest)
-                delay(1600)
-                val svc = AssistantAccessibilityService.instance
-                svc?.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
-                val screen = svc?.dumpScreenSnapshot(60) ?: ""
-                if (ok) "Launched Google Maps motorcycle navigation to $dest. $screen" else "Failed to open Google Maps."
-            }
-
-            "drag_map_pin" -> {
-                val dx = args.optString("dx").toFloatOrNull() ?: args.optDouble("dx", 0.0).toFloat()
-                val dy = args.optString("dy").toFloatOrNull() ?: args.optDouble("dy", 0.0).toFloat()
-                val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
-                val (liveW, liveH) = svc.getLiveScreenSize()
-                val cx = liveW / 2f
-                val cy = liveH / 2f
-                withContext(Dispatchers.Main) { svc.dragOnScreen(cx, cy, cx - dx, cy - dy, 550) }
-                delay(1000)
-                "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot(60)}"
-            }
-
-            // App & media actions
             "resume_last_activity", "play_last_netflix" -> {
                 val category = if (name == "play_last_netflix") "netflix" else args.optString("category", "any").lowercase().trim()
                 val found = WatchHistoryStore.findLastItem(context, category, args.optString("day", "yesterday"))
@@ -218,6 +141,83 @@ object ToolExecutor {
                 "Reopened $title ($category). ${svc?.dumpScreenSnapshot(60).orEmpty()}"
             }
 
+            // Google Maps navigation
+            "navigate_google_maps" -> {
+                val dest = args.optString("destination")
+                val ok = AppIntents.navigateGoogleMaps(context, dest)
+                delay(1600)
+                val svc = AssistantAccessibilityService.instance
+                svc?.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                val screen = svc?.dumpScreenSnapshot(60) ?: ""
+                if (ok) "Launched Google Maps motorcycle navigation to $dest. $screen" else "Failed to open Google Maps."
+            }
+
+            "change_maps_destination_on_screen" -> {
+                val newDest = args.optString("destination").trim()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search along route", "Add stop", "Exit navigation", "Exit", "Close") }
+                delay(850)
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search here", "Choose destination", "Search") }
+                delay(650)
+                if (svc.typeTextFluidly(newDest)) {
+                    withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                }
+                delay(1500)
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc(newDest, "Directions", "Add stop") }
+                delay(1200)
+                svc.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start") }
+                delay(900)
+                "Updated Google Maps motorcycle destination on screen to $newDest. ${svc.dumpScreenSnapshot(60)}"
+            }
+
+            "analyze_active_maps_route" -> {
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Route options", "Alternate routes", "Overview", "Directions") }
+                delay(550)
+                svc.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                svc.readActiveGoogleMapsRoutes()
+            }
+
+            "pick_maps_route_in_place" -> {
+                val hint = args.optString("route_hint").trim()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                val picked = withContext(Dispatchers.Main) { svc.selectGoogleMapsRouteInPlace(hint) }
+                delay(550)
+                if (picked) {
+                    withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start", "Go", "Resume") }
+                    delay(450)
+                    "Switched active Maps route to $hint without reopening Maps. ${svc.readActiveGoogleMapsRoutes()}"
+                } else {
+                    "Could not tap route $hint directly. ${svc.readActiveGoogleMapsRoutes()}"
+                }
+            }
+
+            "switch_to_motorcycle_route" -> {
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                val ok = svc.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                val status = svc.readActiveGoogleMapsRoutes()
+                if (ok) "Switched Maps to Two-wheeler motorcycle route (tolls avoided). $status"
+                else "Two-wheeler tab not visible yet; open Directions or Overview in Maps. $status"
+            }
+
+            "drag_map_pin" -> {
+                val dx = args.optString("dx").toFloatOrNull() ?: args.optDouble("dx", 0.0).toFloat()
+                val dy = args.optString("dy").toFloatOrNull() ?: args.optDouble("dy", 0.0).toFloat()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                val (liveW, liveH) = svc.getLiveScreenSize()
+                val cx = liveW / 2f
+                val cy = liveH / 2f
+                withContext(Dispatchers.Main) { svc.dragOnScreen(cx, cy, cx - dx, cy - dy, 550) }
+                delay(1000)
+                "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot(60)}"
+            }
+
+            // App & device controls
             "open_app" -> {
                 val targetApp = args.optString("package_name")
                 val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, targetApp) }
@@ -254,7 +254,15 @@ object ToolExecutor {
                 if (ok) "Alarm set for $h:${m.toString().padStart(2, '0')}." else "Could not set alarm."
             }
 
-            // Accessibility & UI gestures
+            "system_action" -> {
+                val act = args.optString("action")
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.performSystemAction(act) == true }
+                delay(750)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Ran $act. $screen" else "Could not run $act."
+            }
+
+            // Screen gestures & input
             "read_screen" -> {
                 val max = args.optString("max_items").toIntOrNull() ?: 60
                 AssistantAccessibilityService.instance?.dumpScreenSnapshot(max) ?: "Accessibility inactive."
@@ -285,7 +293,7 @@ object ToolExecutor {
                 val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.longPressAt(x, y) == true }
                 delay(850)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Long-pressed ($x, $y). $screen" else "Long-press failed."
             }
 
@@ -324,21 +332,13 @@ object ToolExecutor {
                 "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
             }
 
-            "system_action" -> {
-                val act = args.optString("action")
-                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.performSystemAction(act) == true }
-                delay(750)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
-                if (ok) "Ran $act. $screen" else "Could not run $act."
-            }
-
             "wait_and_read_screen" -> {
                 val s = (args.optString("seconds").toIntOrNull() ?: args.optInt("seconds", 2)).coerceIn(1, 5)
                 delay(s * 1000L)
                 "Waited $s seconds. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
             }
 
-            // Memory & wake word
+            // Memory & routines
             "set_wake_word" -> {
                 val w = args.optString("wake_word")
                 if (w.isNotBlank()) {
