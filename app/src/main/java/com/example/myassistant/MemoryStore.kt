@@ -129,4 +129,24 @@ object MemoryStore {
         current.remove(triggerPhrase)
         persistAndMirror(context, getFacts(context), current)
     }
+
+    fun buildPromptMemoryBlock(context: Context): String {
+        val facts = getFacts(context)
+        val routines = getRoutines(context)
+        if (facts.isEmpty() && routines.isEmpty()) return ""
+        return buildString {
+            if (facts.isNotEmpty()) {
+                append("Saved user facts:\n")
+                for (fact in facts) {
+                    append("- ").append(fact).append('\n')
+                }
+            }
+            if (routines.isNotEmpty()) {
+                append("Saved custom routines:\n")
+                for ((trigger, steps) in routines) {
+                    append("- When user says \"").append(trigger).append("\": ").append(steps).append('\n')
+                }
+            }
+        }.trim()
+    }
 }
