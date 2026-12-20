@@ -77,10 +77,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -96,24 +98,54 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-// Theme
+object HudStyleStore {
+    private const val PREFS = "maple_hud_prefs"
+    private const val KEY_PALETTE = "hud_palette"
+    private const val KEY_DISPLAY = "hud_display"
 
-private val UltronCrimson = Color(0xFFEF4444)
-private val UltronAmber = Color(0xFFF59E0B)
+    val palettes = listOf("GOLD", "CRIMSON", "CYAN", "EMERALD")
+    val displays = listOf("HEXAGRAM", "SPHERE", "RING")
 
-private val MapleTheme = darkColorScheme(
-    primary = UltronCrimson,
-    onPrimary = Color(0xFF1A0505),
-    secondary = UltronAmber,
-    background = Color(0xFF090305),
-    surface = Color(0xFF16070B),
-    surfaceVariant = Color(0xFF280C12),
-    onBackground = Color(0xFFFFF1F2),
-    onSurface = Color(0xFFFEE2E2),
-    onSurfaceVariant = Color(0xFFFCA5A5)
-)
+    fun getPalette(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PALETTE, "GOLD")
+            .orEmpty()
+            .ifBlank { "GOLD" }
 
-// Activity
+    fun setPalette(context: Context, palette: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PALETTE, palette)
+            .apply()
+    }
+
+    fun getDisplay(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_DISPLAY, "HEXAGRAM")
+            .orEmpty()
+            .ifBlank { "HEXAGRAM" }
+
+    fun setDisplay(context: Context, display: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DISPLAY, display)
+            .apply()
+    }
+
+    fun composeColors(palette: String): Pair<Color, Color> = when (palette) {
+        "CRIMSON" -> Color(0xFFEF4444) to Color(0xFFF59E0B)
+        "CYAN" -> Color(0xFF06B6D4) to Color(0xFF60A5FA)
+        "EMERALD" -> Color(0xFF10B981) to Color(0xFF84CC16)
+        else -> Color(0xFFFFB81C) to Color(0xFFEA580C)
+    }
+
+    fun rgbTriples(palette: String): Pair<Triple<Int, Int, Int>, Triple<Int, Int, Int>> = when (palette) {
+        "CRIMSON" -> Triple(239, 68, 68) to Triple(245, 158, 11)
+        "CYAN" -> Triple(6, 182, 212) to Triple(96, 165, 250)
+        "EMERALD" -> Triple(16, 185, 129) to Triple(132, 204, 22)
+        else -> Triple(255, 184, 28) to Triple(234, 88, 12)
+    }
+}
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private lateinit var speechRecognizer: SpeechRecognizer
@@ -128,6 +160,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var attachedPhoto by mutableStateOf<Bitmap?>(null)
 
     private var showControlsSheet by mutableStateOf(false)
+    private var showHudCustomDialog by mutableStateOf(false)
     private var showApiDialog by mutableStateOf(false)
     private var showSafetyDialog by mutableStateOf(false)
     private var showWakeDialog by mutableStateOf(false)
@@ -136,6 +169,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private var currentWakeWord by mutableStateOf("maple")
     private var currentLocale by mutableStateOf("en-PH")
+    private var hudPalette by mutableStateOf("GOLD")
+    private var hudDisplay by mutableStateOf("HEXAGRAM")
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
@@ -170,6 +205,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         super.onCreate(savedInstanceState)
         currentWakeWord = ConversationManager.getWakeWord(this)
         currentLocale = ConversationManager.getLocale(this)
+        hudPalette = HudStyleStore.getPalette(this)
+        hudDisplay = HudStyleStore.getDisplay(this)
         installedAppsList = AppIntents.listInstalledApps(this)
         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
@@ -188,15 +225,26 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
 
         setContent {
-            MaterialTheme(colorScheme = MapleTheme) {
-                Surface(modifier = Modifier.fillMaxSize(), color = MapleTheme.background) {
+            val (primaryAccent, secondaryAccent) = HudStyleStore.composeColors(hudPalette)
+            val themeColors = darkColorScheme(
+                primary = primaryAccent,
+                onPrimary = Color(0xFF0B0404),
+                secondary = secondaryAccent,
+                background = Color(0xFF070304),
+                surface = Color(0xFF14080A),
+                surfaceVariant = Color(0xFF241013),
+                onBackground = Color(0xFFFFF5F5),
+                onSurface = Color(0xFFFEE8E8),
+                onSurfaceVariant = primaryAccent.copy(alpha = 0.8f)
+            )
+            MaterialTheme(colorScheme = themeColors) {
+                Surface(modifier = Modifier.fillMaxSize(), color = themeColors.background) {
                     val listState = rememberLazyListState()
                     LaunchedEffect(messages.size, isGenerating) {
                         if (messages.isNotEmpty()) {
                             listState.animateScrollToItem(messages.size - 1)
                         }
                     }
-
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -205,7 +253,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(MapleTheme.surface)
+                                .background(themeColors.surface)
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -218,7 +266,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     modifier = Modifier
                                         .size(12.dp)
                                         .clip(CircleShape)
-                                        .background(if (isGenerating || ChatUiBridge.isResponding) UltronAmber else UltronCrimson)
+                                        .background(
+                                            if (isGenerating || ChatUiBridge.isResponding) secondaryAccent else primaryAccent
+                                        )
                                 )
                                 Column {
                                     Text(
@@ -226,13 +276,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                         fontSize = 18.sp,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.Bold,
-                                        color = MapleTheme.onBackground
+                                        color = themeColors.onBackground
                                     )
                                     Text(
-                                        text = "WAKE: ${currentWakeWord.uppercase()} • $currentLocale",
+                                        text = "WAKE: ${currentWakeWord.uppercase()} • $hudDisplay ($hudPalette)",
                                         fontFamily = FontFamily.Monospace,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MapleTheme.onSurfaceVariant
+                                        color = themeColors.onSurfaceVariant
                                     )
                                 }
                             }
@@ -253,7 +303,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
-
                         if (messages.isEmpty()) {
                             Column(
                                 modifier = Modifier
@@ -263,31 +312,38 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 verticalArrangement = Arrangement.Center,
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
+                                UltronCustomHologram(
+                                    responding = isGenerating || ChatUiBridge.isResponding,
+                                    primaryColor = primaryAccent,
+                                    secondaryColor = secondaryAccent,
+                                    displayStyle = hudDisplay
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
                                 Text(
                                     text = "NEURAL LINK READY",
                                     fontFamily = FontFamily.Monospace,
-                                    fontSize = 18.sp,
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = UltronAmber
+                                    color = primaryAccent
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
                                     text = "Multi-agent search, photo capture/editing, image & video generation.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MapleTheme.onSurfaceVariant
+                                    color = themeColors.onSurfaceVariant
                                 )
                                 Spacer(modifier = Modifier.height(14.dp))
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    StarterChip("Generate an image of a neon motorcycle at night") {
+                                    StarterChip("Generate an image of a neon motorcycle at night", primaryAccent) {
                                         submitUserPrompt(it)
                                     }
-                                    StarterChip("Generate a short video of a motorcycle ride at sunrise") {
+                                    StarterChip("Generate a short video of a motorcycle ride at sunrise", primaryAccent) {
                                         submitUserPrompt(it)
                                     }
-                                    StarterChip("Honda Click 125 vs Yamaha Mio Gear vs Suzuki Burgman") {
+                                    StarterChip("Honda Click 125 vs Yamaha Mio Gear vs Suzuki Burgman", primaryAccent) {
                                         submitUserPrompt(it)
                                     }
                                 }
@@ -304,30 +360,33 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 items(messages, key = { it.id }) { item ->
                                     ChatBubbleRow(
                                         item = item,
+                                        primaryColor = primaryAccent,
+                                        secondaryColor = secondaryAccent,
                                         onOpenLink = { card -> openWebOrVideo(card) }
                                     )
                                 }
                             }
                         }
-
-                        AnimatedVisibility(visible = isGenerating || ChatUiBridge.isResponding) {
+                        AnimatedVisibility(visible = messages.isNotEmpty() && (isGenerating || ChatUiBridge.isResponding)) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 4.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                UltronSphereHologram(
-                                    responding = ChatUiBridge.isResponding || isGenerating
+                                UltronCustomHologram(
+                                    responding = ChatUiBridge.isResponding || isGenerating,
+                                    primaryColor = primaryAccent,
+                                    secondaryColor = secondaryAccent,
+                                    displayStyle = hudDisplay
                                 )
                             }
                         }
-
                         attachedPhoto?.let { thumb ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(MapleTheme.surfaceVariant)
+                                    .background(themeColors.surfaceVariant)
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -347,7 +406,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     Text(
                                         text = "Photo ready to edit",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MapleTheme.onSurface
+                                        color = themeColors.onSurface
                                     )
                                 }
                                 TextButton(onClick = {
@@ -358,11 +417,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
-
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(MapleTheme.surface)
+                                .background(themeColors.surface)
                                 .padding(horizontal = 10.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -425,7 +483,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         }
                     }
-
                     activeVideoUrl?.let { videoUrl ->
                         AlertDialog(
                             onDismissRequest = { activeVideoUrl = null },
@@ -451,11 +508,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         )
                     }
-
                     if (showControlsSheet) {
                         ControlsDialog(
                             currentWakeWord = currentWakeWord,
                             currentLocale = currentLocale,
+                            hudPalette = hudPalette,
+                            hudDisplay = hudDisplay,
                             voiceLockEnabled = voiceLockEnabled,
                             autoReplyEnabled = autoReplyEnabled,
                             enrolledPitchHz = enrolledPitchHz,
@@ -488,6 +546,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 ConversationManager.setLocale(this@MainActivity, next)
                                 currentLocale = next
                             },
+                            onOpenHudCustom = { showControlsSheet = false; showHudCustomDialog = true },
                             onOpenApi = { showControlsSheet = false; showApiDialog = true },
                             onOpenWake = { showControlsSheet = false; showWakeDialog = true },
                             onOpenMemory = { showControlsSheet = false; showMemoryDialog = true },
@@ -512,7 +571,21 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showControlsSheet = false }
                         )
                     }
-
+                    if (showHudCustomDialog) {
+                        HudCustomizeDialog(
+                            currentPalette = hudPalette,
+                            currentDisplay = hudDisplay,
+                            onSelectPalette = {
+                                hudPalette = it
+                                HudStyleStore.setPalette(this@MainActivity, it)
+                            },
+                            onSelectDisplay = {
+                                hudDisplay = it
+                                HudStyleStore.setDisplay(this@MainActivity, it)
+                            },
+                            onDismiss = { showHudCustomDialog = false }
+                        )
+                    }
                     if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
                     if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
                     if (showWakeDialog) {
@@ -558,8 +631,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         tts.shutdown()
         super.onDestroy()
     }
-
-    // Messaging & actions
 
     private fun appendAssistantMessage(
         text: String,
@@ -675,6 +746,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     ?.firstOrNull()?.trim().orEmpty()
                 if (spoken.isNotBlank()) submitUserPrompt(spoken)
             }
+
             override fun onError(e: Int) { isListening = false }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(v: Float) {}
@@ -687,10 +759,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 }
 
-// Hologram & chat UI
-
 @Composable
-private fun UltronSphereHologram(responding: Boolean) {
+private fun UltronCustomHologram(
+    responding: Boolean,
+    primaryColor: Color,
+    secondaryColor: Color,
+    displayStyle: String
+) {
     val geometry = remember {
         val count = 34
         val goldenAngle = PI * (3.0 - sqrt(5.0))
@@ -713,15 +788,15 @@ private fun UltronSphereHologram(responding: Boolean) {
         }
         pts to links
     }
-    val transition = rememberInfiniteTransition(label = "ultron_sphere")
-    val yaw by transition.animateFloat(
+    val transition = rememberInfiniteTransition(label = "ultron_custom_hud")
+    val angle by transition.animateFloat(
         initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
+        targetValue = 360f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = if (responding) 2600 else 5600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "sphere_yaw"
+        label = "hud_spin"
     )
     val pulse by transition.animateFloat(
         initialValue = 0.94f,
@@ -730,18 +805,16 @@ private fun UltronSphereHologram(responding: Boolean) {
             animation = tween(durationMillis = if (responding) 520 else 1350, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "sphere_pulse"
+        label = "hud_pulse"
     )
-    val coreColor = if (responding) UltronAmber else UltronCrimson
-    val accentColor = if (responding) UltronCrimson else UltronAmber
-    Canvas(modifier = Modifier.size(168.dp)) {
+    Canvas(modifier = Modifier.size(164.dp)) {
         val center = Offset(size.width / 2f, size.height / 2f)
-        val radius = (size.minDimension * 0.39f) * pulse
+        val radius = (size.minDimension * 0.38f) * pulse
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    coreColor.copy(alpha = if (responding) 0.44f else 0.28f),
-                    accentColor.copy(alpha = 0.11f),
+                    primaryColor.copy(alpha = if (responding) 0.42f else 0.25f),
+                    secondaryColor.copy(alpha = 0.10f),
                     Color.Transparent
                 ),
                 center = center,
@@ -750,7 +823,36 @@ private fun UltronSphereHologram(responding: Boolean) {
             radius = radius * 1.28f,
             center = center
         )
-        val pitch = 0.32f + sin(yaw * 0.6f) * 0.18f
+        if (displayStyle == "RING") {
+            val outer = radius * 0.92f
+            val inner = radius * 0.64f
+            for (s in 0 until 4) {
+                drawArc(
+                    color = primaryColor.copy(alpha = 0.9f),
+                    startAngle = angle + s * 90f,
+                    sweepAngle = 58f,
+                    useCenter = false,
+                    topLeft = Offset(center.x - outer, center.y - outer),
+                    size = Size(outer * 2f, outer * 2f),
+                    style = Stroke(width = 6f, cap = StrokeCap.Round)
+                )
+            }
+            for (s in 0 until 3) {
+                drawArc(
+                    color = secondaryColor.copy(alpha = 0.85f),
+                    startAngle = -angle * 1.4f + s * 120f,
+                    sweepAngle = 72f,
+                    useCenter = false,
+                    topLeft = Offset(center.x - inner, center.y - inner),
+                    size = Size(inner * 2f, inner * 2f),
+                    style = Stroke(width = 4f, cap = StrokeCap.Round)
+                )
+            }
+            drawCircle(color = primaryColor, radius = radius * 0.16f, center = center)
+            return@Canvas
+        }
+        val yaw = Math.toRadians(angle.toDouble()).toFloat()
+        val pitch = 0.28f + sin(yaw * 0.6f) * 0.16f
         val cosY = cos(yaw)
         val sinY = sin(yaw)
         val cosX = cos(pitch)
@@ -768,88 +870,101 @@ private fun UltronSphereHologram(responding: Boolean) {
             val pa = projected[a]
             val pb = projected[b]
             val avgDepth = (pa.third + pb.third) * 0.5f
-            val alpha = (0.14f + avgDepth * 0.76f).coerceIn(0.10f, 0.92f)
+            val alpha = (0.14f + avgDepth * 0.72f).coerceIn(0.10f, 0.90f)
             drawLine(
-                color = (if (avgDepth > 0.62f) coreColor else accentColor).copy(alpha = alpha),
+                color = (if (avgDepth > 0.6f) primaryColor else secondaryColor).copy(alpha = alpha),
                 start = Offset(pa.first, pa.second),
                 end = Offset(pb.first, pb.second),
-                strokeWidth = 1.1f + avgDepth * 2.1f,
+                strokeWidth = 1.1f + avgDepth * 1.9f,
                 cap = StrokeCap.Round
             )
         }
         for ((sx, sy, depth) in projected) {
             drawCircle(
-                color = if (depth > 0.72f) {
-                    Color(0xFFFFECC8).copy(alpha = (0.25f + depth * 0.75f).coerceIn(0.24f, 1f))
-                } else {
-                    coreColor.copy(alpha = (0.25f + depth * 0.75f).coerceIn(0.24f, 1f))
-                },
-                radius = 2.1f + depth * 3.8f,
+                color = (if (depth > 0.72f) Color(0xFFFFF4D6) else primaryColor)
+                    .copy(alpha = (0.28f + depth * 0.72f).coerceIn(0.25f, 1f)),
+                radius = 1.9f + depth * 3.2f,
                 center = Offset(sx, sy)
             )
         }
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    Color(0xFFFFE0B2).copy(alpha = if (responding) 0.82f else 0.58f),
-                    coreColor.copy(alpha = if (responding) 0.50f else 0.30f),
-                    Color.Transparent
-                ),
-                center = center,
-                radius = radius * 0.34f
-            ),
-            radius = radius * 0.34f,
-            center = center
-        )
+        if (displayStyle == "HEXAGRAM") {
+            val spinRad = Math.toRadians(angle.toDouble()) - PI / 2.0
+            for (triOffset in listOf(0.0, PI)) {
+                val pts = List(3) { i ->
+                    val theta = spinRad + triOffset + i * (2.0 * PI / 3.0)
+                    Offset(
+                        x = center.x + (cos(theta) * radius * 0.62f).toFloat(),
+                        y = center.y + (sin(theta) * radius * 0.62f).toFloat()
+                    )
+                }
+                for (i in 0 until 3) {
+                    drawLine(
+                        color = primaryColor.copy(alpha = 0.95f),
+                        start = pts[i],
+                        end = pts[(i + 1) % 3],
+                        strokeWidth = 3.2f,
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+            val projY = center.y + radius * 1.05f
+            drawOval(
+                color = primaryColor.copy(alpha = 0.75f),
+                topLeft = Offset(center.x - radius * 0.72f, projY - radius * 0.14f),
+                size = Size(radius * 1.44f, radius * 0.28f),
+                style = Stroke(width = 2.6f)
+            )
+        }
     }
 }
 
 @Composable
-private fun StarterChip(text: String, onClick: (String) -> Unit) {
+private fun StarterChip(text: String, accentColor: Color, onClick: (String) -> Unit) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, UltronCrimson.copy(alpha = 0.32f), RoundedCornerShape(14.dp))
+            .border(1.dp, accentColor.copy(alpha = 0.34f), RoundedCornerShape(14.dp))
             .clickable { onClick(text) },
         shape = RoundedCornerShape(14.dp),
-        color = MapleTheme.surface
+        color = MaterialTheme.colorScheme.surface
     ) {
         Text(
             text = text,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             style = MaterialTheme.typography.bodyMedium,
-            color = MapleTheme.onSurface
+            color = MaterialTheme.colorScheme.onSurface
         )
     }
 }
 
 @Composable
-private fun ChatBubbleRow(item: ChatMessageItem, onOpenLink: (WebLinkCard) -> Unit) {
+private fun ChatBubbleRow(
+    item: ChatMessageItem,
+    primaryColor: Color,
+    secondaryColor: Color,
+    onOpenLink: (WebLinkCard) -> Unit
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (item.isUser) Arrangement.End else Arrangement.Start
     ) {
+        val bubbleShape = RoundedCornerShape(
+            topStart = 18.dp,
+            topEnd = 18.dp,
+            bottomStart = if (item.isUser) 18.dp else 4.dp,
+            bottomEnd = if (item.isUser) 4.dp else 18.dp
+        )
         Card(
             modifier = Modifier
                 .widthIn(max = 320.dp)
                 .border(
                     width = 1.dp,
-                    color = if (item.isUser) UltronAmber.copy(alpha = 0.45f) else UltronCrimson.copy(alpha = 0.35f),
-                    shape = RoundedCornerShape(
-                        topStart = 18.dp,
-                        topEnd = 18.dp,
-                        bottomStart = if (item.isUser) 18.dp else 4.dp,
-                        bottomEnd = if (item.isUser) 4.dp else 18.dp
-                    )
+                    color = (if (item.isUser) secondaryColor else primaryColor).copy(alpha = 0.4f),
+                    shape = bubbleShape
                 ),
-            shape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = if (item.isUser) 18.dp else 4.dp,
-                bottomEnd = if (item.isUser) 4.dp else 18.dp
-            ),
+            shape = bubbleShape,
             colors = CardDefaults.cardColors(
-                containerColor = if (item.isUser) Color(0xFF3A1214) else MapleTheme.surface
+                containerColor = if (item.isUser) Color(0xFF2B1316) else MaterialTheme.colorScheme.surface
             )
         ) {
             Column(
@@ -859,7 +974,7 @@ private fun ChatBubbleRow(item: ChatMessageItem, onOpenLink: (WebLinkCard) -> Un
                 Text(
                     text = item.text,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MapleTheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface
                 )
                 item.imageBitmap?.let { bmp ->
                     Image(
@@ -878,7 +993,7 @@ private fun ChatBubbleRow(item: ChatMessageItem, onOpenLink: (WebLinkCard) -> Un
                             .fillMaxWidth()
                             .clickable { onOpenLink(card) },
                         shape = RoundedCornerShape(10.dp),
-                        color = MapleTheme.surfaceVariant
+                        color = MaterialTheme.colorScheme.surfaceVariant
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -889,14 +1004,14 @@ private fun ChatBubbleRow(item: ChatMessageItem, onOpenLink: (WebLinkCard) -> Un
                                 text = card.title,
                                 modifier = Modifier.weight(1f),
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (card.isVideo) UltronAmber else UltronCrimson
+                                color = if (card.isVideo) secondaryColor else primaryColor
                             )
                             Text(
                                 text = if (card.isVideo) "PLAY" else "WEB",
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = MapleTheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -906,12 +1021,54 @@ private fun ChatBubbleRow(item: ChatMessageItem, onOpenLink: (WebLinkCard) -> Un
     }
 }
 
-// Settings & dialogs
+@Composable
+private fun HudCustomizeDialog(
+    currentPalette: String,
+    currentDisplay: String,
+    onSelectPalette: (String) -> Unit,
+    onSelectDisplay: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Customize Ultron HUD") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Color Theme", style = MaterialTheme.typography.titleSmall)
+                HudStyleStore.palettes.forEach { pal ->
+                    val selected = pal == currentPalette
+                    OutlinedButton(
+                        onClick = { onSelectPalette(pal) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "$pal (Active)" else pal)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("HUD Display Style", style = MaterialTheme.typography.titleSmall)
+                HudStyleStore.displays.forEach { disp ->
+                    val selected = disp == currentDisplay
+                    OutlinedButton(
+                        onClick = { onSelectDisplay(disp) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "$disp (Active)" else disp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
 
 @Composable
 private fun ControlsDialog(
     currentWakeWord: String,
     currentLocale: String,
+    hudPalette: String,
+    hudDisplay: String,
     voiceLockEnabled: Boolean,
     autoReplyEnabled: Boolean,
     enrolledPitchHz: Float,
@@ -920,6 +1077,7 @@ private fun ControlsDialog(
     onToggleVoiceLock: () -> Unit,
     onToggleAutoReply: () -> Unit,
     onCycleLocale: () -> Unit,
+    onOpenHudCustom: () -> Unit,
     onOpenApi: () -> Unit,
     onOpenWake: () -> Unit,
     onOpenMemory: () -> Unit,
@@ -941,6 +1099,9 @@ private fun ControlsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                OutlinedButton(onClick = onOpenHudCustom, modifier = Modifier.fillMaxWidth()) {
+                    Text("HUD Theme & Style ($hudPalette / $hudDisplay)")
+                }
                 OutlinedButton(onClick = onEnrollVoice, modifier = Modifier.fillMaxWidth()) {
                     Text(if (enrolledPitchHz > 0f) "Re-enroll Voice (${enrolledPitchHz.toInt()}Hz)" else "Enroll Owner Voice")
                 }
