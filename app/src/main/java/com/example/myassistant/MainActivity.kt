@@ -643,7 +643,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun appendAssistantMessage(
         text: String,
         bitmap: Bitmap? = null,
-        links: List = emptyList()
+        links: List<WebLinkCard> = emptyList()
     ) {
         ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links)
         if (speakReplies && text.isNotBlank()) {
@@ -735,7 +735,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun requestIgnoreBatteryOptimizations() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMizations, Uri.parse("package:$packageName")))
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
         } else {
             appendAssistantMessage("Background battery exemption is already active.")
         }
