@@ -53,6 +53,7 @@ class GeminiLiveClient(
     private var socket: SSLSocket? = null
     private var output: OutputStream? = null
     private var screenJob: Job? = null
+
     @Volatile
     private var connected = false
     @Volatile
@@ -140,7 +141,10 @@ class GeminiLiveClient(
         pauseFramesForAudio = false
         screenJob?.cancel()
         screenJob = null
-        try { socket?.close() } catch (ignored: Exception) {}
+        try {
+            socket?.close()
+        } catch (ignored: Exception) {
+        }
         socket = null
         output = null
     }
@@ -198,7 +202,7 @@ class GeminiLiveClient(
         scope.launch { sendTextFrame(msg.toString()) }
     }
 
-    // Screen frame watching
+    // Screen watching & rotation
 
     private fun handleRotation() {
         if (!connected) return
@@ -215,6 +219,17 @@ class GeminiLiveClient(
                 sendScreenJpegBase64(b64)
             }
         }
+    }
+
+    private fun computeQuickSignature(b64: String): String {
+        val sb = StringBuilder(32)
+        val step = (b64.length / 32).coerceAtLeast(1)
+        var i = 0
+        while (i < b64.length && sb.length < 32) {
+            sb.append(b64[i])
+            i += step
+        }
+        return sb.toString()
     }
 
     private fun startScreenWatchLoop() {
@@ -241,23 +256,22 @@ class GeminiLiveClient(
         }
     }
 
-    private fun computeQuickSignature(b64: String): String {
-        val sb = StringBuilder(32)
-        val step = (b64.length / 32).coerceAtLeast(1)
-        var i = 0
-        while (i < b64.length && sb.length < 32) {
-            sb.append(b64[i])
-            i += step
-        }
-        return sb.toString()
-    }
-
-    // Protocol setup & tool declarations
+    // Setup & tool declarations
 
     private fun buildSetupJson(): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
-        val apps = try { AppIntents.listInstalledAppNames(context) } catch (ignored: Exception) { "" }
+        val apps = try {
+            AppIntents.listInstalledAppNames(context)
+        } catch (ignored: Exception) {
+            ""
+        }
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
+        val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
+        val replyRule = if (autoReplyOn) {
+            "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, wait for the user's confirmation. "
+        } else {
+            "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user explicitly confirms. "
+        }
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
@@ -267,8 +281,8 @@ class GeminiLiveClient(
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
             "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +
             "Always use motorcycle-only (Two-wheeler) routes with Avoid tolls enabled when analyzing or picking Google Maps routes, and never suggest expressways restricted to cars. " +
-            "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread (bottom = newest), " +
-            "then call send_chat_reply with send_now set to true and an answer grounded strictly in the chat content. " +
+            "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread (bottom = newest). " +
+            replyRule +
             "$mem Installed apps: $apps. Current screen: $screen"
         val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         return JSONObject().put(
@@ -297,7 +311,7 @@ class GeminiLiveClient(
             .put(fn("generate_image", "Generate an image with Gemini and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed image description")), listOf("prompt")))
             .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
             .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
-            .put(fn("send_chat_reply", "Type and tap Send inside the open chat based strictly on what was discussed", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("send_now", str("true to tap Send immediately, false to draft only")), listOf("reply_text")))
+            .put(fn("send_chat_reply", "Type a reply inside the open chat based strictly on what was discussed; respects auto-reply setting and protected keyword checks", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("user_confirmed", str("true only after the user explicitly says yes/send it; otherwise false")), listOf("reply_text")))
             .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
             .put(fn("pick_maps_route_in_place", "Tap an alternate route label or road name directly inside the open Google Maps screen", JSONObject().put("route_hint", str("Road name, ETA text, or faster")), listOf("route_hint")))
             .put(fn("switch_to_motorcycle_route", "Switch the open Google Maps screen to Two-wheeler motorcycle mode and enable Avoid tolls without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
@@ -324,57 +338,14 @@ class GeminiLiveClient(
             .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
     }
 
-    // WebSocket I/O & message handling
-
-    private fun readHttpHeaders(inp: InputStream): String {
-        val buf = ByteArrayOutputStream()
-        var state = 0
-        while (true) {
-            val b = inp.read()
-            if (b == -1) break
-            buf.write(b)
-            state = when {
-                b == '\r'.code && (state == 0 || state == 2) -> state + 1
-                b == '\n'.code && (state == 1 || state == 3) -> state + 1
-                else -> 0
-            }
-            if (state == 4) break
-        }
-        return buf.toString("UTF-8")
-    }
-
-    private fun readLoop(inp: InputStream) {
-        while (connected) {
-            val b0 = inp.read()
-            val b1 = inp.read()
-            if (b0 == -1 || b1 == -1) break
-            val opcode = b0 and 0x0F
-            var len = (b1 and 0x7F).toLong()
-            if (len == 126L) {
-                len = (((inp.read() and 0xFF) shl 8) or (inp.read() and 0xFF)).toLong()
-            } else if (len == 127L) {
-                len = 0L
-                repeat(8) { len = (len shl 8) or (inp.read() and 0xFF).toLong() }
-            }
-            val payload = ByteArray(len.toInt())
-            var off = 0
-            while (off < payload.size) {
-                val r = inp.read(payload, off, payload.size - off)
-                if (r <= 0) break
-                off += r
-            }
-            if (opcode == 0x8) break
-            if (opcode == 0x1 || opcode == 0x2) {
-                handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
-            }
-        }
-        val wasConnected = connected
-        disconnect()
-        if (wasConnected) onStatus("closed")
-    }
+    // WebSocket I/O & server messages
 
     private fun handleServerMessage(raw: String) {
-        val json = try { JSONObject(raw) } catch (ignored: Exception) { return }
+        val json = try {
+            JSONObject(raw)
+        } catch (ignored: Exception) {
+            return
+        }
         val serverContent = json.optJSONObject("serverContent")
         if (serverContent != null) {
             serverContent.optJSONObject("inputTranscription")
@@ -434,6 +405,53 @@ class GeminiLiveClient(
                 }
             }
         }
+    }
+
+    private fun readHttpHeaders(inp: InputStream): String {
+        val buf = ByteArrayOutputStream()
+        var state = 0
+        while (true) {
+            val b = inp.read()
+            if (b == -1) break
+            buf.write(b)
+            state = when {
+                b == '\r'.code && (state == 0 || state == 2) -> state + 1
+                b == '\n'.code && (state == 1 || state == 3) -> state + 1
+                else -> 0
+            }
+            if (state == 4) break
+        }
+        return buf.toString("UTF-8")
+    }
+
+    private fun readLoop(inp: InputStream) {
+        while (connected) {
+            val b0 = inp.read()
+            val b1 = inp.read()
+            if (b0 == -1 || b1 == -1) break
+            val opcode = b0 and 0x0F
+            var len = (b1 and 0x7F).toLong()
+            if (len == 126L) {
+                len = (((inp.read() and 0xFF) shl 8) or (inp.read() and 0xFF)).toLong()
+            } else if (len == 127L) {
+                len = 0L
+                repeat(8) { len = (len shl 8) or (inp.read() and 0xFF).toLong() }
+            }
+            val payload = ByteArray(len.toInt())
+            var off = 0
+            while (off < payload.size) {
+                val r = inp.read(payload, off, payload.size - off)
+                if (r <= 0) break
+                off += r
+            }
+            if (opcode == 0x8) break
+            if (opcode == 0x1 || opcode == 0x2) {
+                handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
+            }
+        }
+        val wasConnected = connected
+        disconnect()
+        if (wasConnected) onStatus("closed")
     }
 
     private fun sendTextFrame(text: String) {
