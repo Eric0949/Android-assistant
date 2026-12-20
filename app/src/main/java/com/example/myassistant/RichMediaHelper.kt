@@ -3,142 +3,331 @@ package com.example.myassistant
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.Uri
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-data class WebLinkCard(
-    val title: String,
-    val url: String,
-    val isVideo: Boolean
-)
-
-data class ChatMessageItem(
-    val id: Long,
-    val isUser: Boolean,
-    val text: String,
-    val imageBitmap: Bitmap? = null,
-    val links: List<WebLinkCard> = emptyList()
-)
-
 object RichMediaHelper {
+    private const val GEMINI_HOST = "https://googleapis.com"
 
-    fun isImageGenerationPrompt(prompt: String): Boolean {
-        val lower = prompt.trim().lowercase()
-        val triggers = listOf(
-            "generate image", "generate an image", "create image", "create an image",
-            "draw ", "make a picture", "generate a photo", "create a photo", "gumawa ng larawan"
-        )
-        return triggers.any { lower.startsWith(it) || lower.contains(it) }
+    @Volatile
+    var pendingPhotoBitmap: Bitmap? = null
+
+    // Prompt detection
+
+    fun isImageGenerationPrompt(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        return Regex("\\b(generate|create|draw|make|render)\\s+(an?\\s+)?(image|picture|photo|art|illustration|wallpaper|logo)\\b")
+            .containsMatchIn(lower)
     }
 
-    fun isVideoSearchPrompt(prompt: String): Boolean {
-        val lower = prompt.trim().lowercase()
-        return lower.contains("video") || lower.contains("youtube") || lower.contains("watch ")
+    fun isPhotoEditPrompt(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        val hasEditVerb = Regex("\\b(edit|retouch|recolor|remove|replace|change|enhance|blur|add)\\b")
+            .containsMatchIn(lower)
+        val hasPhotoWord = Regex("\\b(photo|picture|image|background|sky|color|lighting|selfie|shot)\\b")
+            .containsMatchIn(lower)
+        return pendingPhotoBitmap != null && (hasEditVerb || hasPhotoWord)
     }
 
-    fun extractLinksFromReply(prompt: String, replyText: String): List<WebLinkCard> {
-        val cards = mutableListOf<WebLinkCard>()
-        val urlRegex = Regex("https?://[^\\s)\\]>\"']+")
-        urlRegex.findAll(replyText).forEach { match ->
-            val rawUrl = match.value.trimEnd('.', ',', ';')
-            val lower = rawUrl.lowercase()
-            val isVid = lower.contains("youtube.com") || lower.contains("youtu.be") || lower.endsWith(".mp4")
-            val host = try {
-                Uri.parse(rawUrl).host.orEmpty().removePrefix("www.")
-            } catch (ignored: Exception) {
-                "Web result"
-            }
-            if (cards.none { it.url == rawUrl }) {
-                cards.add(
-                    WebLinkCard(
-                        title = if (isVid) "Watch on $host" else "Open $host",
-                        url = rawUrl,
-                        isVideo = isVid
-                    )
-                )
-            }
-        }
-
-        val cleanQuery = prompt.trim()
-        if (cleanQuery.isNotEmpty() && isVideoSearchPrompt(cleanQuery) && cards.none { it.isVideo }) {
-            val encoded = Uri.encode(cleanQuery)
-            cards.add(
-                WebLinkCard(
-                    title = "Video results: $cleanQuery",
-                    url = "https://youtube.com",
-                    isVideo = true
-                )
-            )
-        }
-
-        if (cleanQuery.isNotEmpty() && cards.isEmpty() && !isImageGenerationPrompt(cleanQuery)) {
-            val encoded = Uri.encode(cleanQuery)
-            cards.add(
-                WebLinkCard(
-                    title = "Web results: $cleanQuery",
-                    url = "https://google.com",
-                    isVideo = false
-                )
-            )
-        }
-        return cards
+    fun isVideoGenerationPrompt(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        return Regex("\\b(generate|create|make|render)\\s+(a\\s+)?(short\\s+)?(video|clip|animation|reel)\\b")
+            .containsMatchIn(lower)
     }
 
-    private fun resolveGeminiKey(context: Context): String {
-        val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
-        val primaryUrl = prefs.getString("base_url", "").orEmpty()
-        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
-        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
-            return primaryKey
-        }
-        val poolMatch = ApiPoolManager.getAllEndpoints(context)
-            .firstOrNull { it.baseUrl.contains("googleapis") && it.apiKey.isNotBlank() }
-        return poolMatch?.apiKey ?: primaryKey
-    }
+    // Image generation & editing
 
     suspend fun generateImageBitmap(context: Context, prompt: String): Pair<Bitmap?, String> =
         withContext(Dispatchers.IO) {
-            val key = resolveGeminiKey(context)
-            if (key.isBlank()) {
-                return@withContext null to "Add your Google AI Studio key in API Pool to generate images."
-            }
-            val host = "generativelanguage" + ".googleapis.com"
-            val endpoint = "https://$host/v1beta/models/imagen-3.0-generate-002:predict?key=$key"
-            val body = JSONObject()
-                .put("instances", JSONArray().put(JSONObject().put("prompt", prompt)))
-                .put("parameters", JSONObject().put("sampleCount", 1))
+            runGeminiImageRequest(context, prompt, sourceBitmap = null)
+        }
 
+    suspend fun editPhotoBitmap(
+        context: Context,
+        prompt: String,
+        sourceBitmap: Bitmap? = pendingPhotoBitmap
+    ): Pair<Bitmap?, String> = withContext(Dispatchers.IO) {
+        val target = sourceBitmap
+            ?: return@withContext null to "Capture a photo with Cam or pick one with Pic first."
+        runGeminiImageRequest(context, prompt, sourceBitmap = target)
+    }
+
+    private fun findImageCapableModel(apiKey: String): String? {
+        return try {
+            val conn = (URL("https://$GEMINI_HOST/v1beta/models?key=$apiKey").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 12000
+            }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.bufferedReader().use { it.readText() }
+            val arr = JSONObject(raw).optJSONArray("models") ?: return null
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").removePrefix("models/")
+                val lower = name.lowercase()
+                val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
+                if (lower.startsWith("gemini-") && lower.contains("image") && methods.contains("generateContent")) {
+                    return name
+                }
+            }
+            null
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    private fun runGeminiImageRequest(
+        context: Context,
+        prompt: String,
+        sourceBitmap: Bitmap?
+    ): Pair<Bitmap?, String> {
+        val key = LlmClient.resolveGeminiKey(context)
+        if (key.isBlank()) {
+            return null to "No Gemini API key configured. Open Settings > API Pool."
+        }
+
+        val models = ArrayList<String>()
+        findImageCapableModel(key)?.let { models.add(it) }
+        models.add("gemini-2.5-flash-image")
+        models.add("gemini-2.0-flash-preview-image-generation")
+
+        val parts = JSONArray().put(JSONObject().put("text", prompt))
+        if (sourceBitmap != null) {
+            val jpegStream = ByteArrayOutputStream()
+            sourceBitmap.compress(Bitmap.CompressFormat.JPEG, 88, jpegStream)
+            val b64 = Base64.encodeToString(jpegStream.toByteArray(), Base64.NO_WRAP)
+            parts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", b64)
+                )
+            )
+        }
+
+        val payload = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            .put(
+                "generationConfig",
+                JSONObject().put(
+                    "responseModalities",
+                    JSONArray().put("TEXT").put("IMAGE")
+                )
+            )
+            .toString()
+
+        var lastError = "Image request failed."
+        for (modelName in models.distinct()) {
             try {
-                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                val url = "https://$GEMINI_HOST/v1beta/models/$modelName:generateContent?key=$key"
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
-                    connectTimeout = 10000
-                    readTimeout = 30000
+                    connectTimeout = 12000
+                    readTimeout = 45000
                     doOutput = true
                 }
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
                 val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code !in 200..299) {
-                    return@withContext null to "Image generation returned HTTP $code. Check model availability on your key."
+                    val serverMsg = try {
+                        JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                    } catch (ignored: Exception) {
+                        raw.take(140)
+                    }
+                    lastError = "Image HTTP $code ($modelName)${if (serverMsg.isNotBlank()) ": $serverMsg" else ""}"
+                    continue
                 }
-                val preds = JSONObject(raw).optJSONArray("predictions")
-                val b64 = preds?.optJSONObject(0)?.optString("bytesBase64Encoded").orEmpty()
-                if (b64.isBlank()) {
-                    return@withContext null to "No image data returned."
+
+                val respParts = JSONObject(raw)
+                    .optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                var caption = if (sourceBitmap != null) "Edited photo: $prompt" else "Generated image: $prompt"
+                var decoded: Bitmap? = null
+                if (respParts != null) {
+                    for (i in 0 until respParts.length()) {
+                        val p = respParts.optJSONObject(i) ?: continue
+                        p.optString("text").takeIf { it.isNotBlank() }?.let { caption = it.trim() }
+                        val inline = p.optJSONObject("inlineData")
+                        if (inline != null && inline.optString("mimeType").startsWith("image/")) {
+                            val bytes = Base64.decode(inline.optString("data"), Base64.DEFAULT)
+                            decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        }
+                    }
                 }
-                val bytes = Base64.decode(b64, Base64.DEFAULT)
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                bmp to "Generated image for: $prompt"
+                if (decoded != null) {
+                    pendingPhotoBitmap = decoded
+                    return decoded to caption
+                }
             } catch (e: Exception) {
-                null to "Image generation failed: ${e.message ?: "network error"}"
+                lastError = "Image error: ${e.message ?: "network issue"}"
             }
         }
+        return null to lastError
+    }
+
+    // Video generation
+
+    private fun findVideoCapableModel(apiKey: String): String? {
+        return try {
+            val conn = (URL("https://$GEMINI_HOST/v1beta/models?key=$apiKey").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 12000
+            }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.bufferedReader().use { it.readText() }
+            val arr = JSONObject(raw).optJSONArray("models") ?: return null
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").removePrefix("models/")
+                val lower = name.lowercase()
+                val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
+                if (lower.contains("veo") && methods.contains("predictLongRunning")) {
+                    return name
+                }
+            }
+            null
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    suspend fun generateShortVideo(context: Context, prompt: String): Pair<String?, String> =
+        withContext(Dispatchers.IO) {
+            val key = LlmClient.resolveGeminiKey(context)
+            if (key.isBlank()) {
+                return@withContext null to "No Gemini API key configured. Open Settings > API Pool."
+            }
+
+            val candidates = ArrayList<String>()
+            findVideoCapableModel(key)?.let { candidates.add(it) }
+            candidates.add("veo-3.0-fast-generate-001")
+            candidates.add("veo-2.0-generate-001")
+
+            val body = JSONObject()
+                .put("instances", JSONArray().put(JSONObject().put("prompt", prompt)))
+                .put("parameters", JSONObject().put("aspectRatio", "9:16"))
+                .toString()
+
+            var opName = ""
+            var lastError = "Video generation unavailable on this API key."
+            for (modelName in candidates.distinct()) {
+                try {
+                    val startUrl = "https://$GEMINI_HOST/v1beta/models/$modelName:predictLongRunning?key=$key"
+                    val conn = (URL(startUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        setRequestProperty("Content-Type", "application/json")
+                        connectTimeout = 12000
+                        readTimeout = 30000
+                        doOutput = true
+                    }
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                        ?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    if (code in 200..299) {
+                        opName = JSONObject(raw).optString("name").trim()
+                        if (opName.isNotEmpty()) break
+                    } else {
+                        val serverMsg = try {
+                            JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                        } catch (ignored: Exception) {
+                            raw.take(140)
+                        }
+                        lastError = "Video HTTP $code ($modelName)${if (serverMsg.isNotBlank()) ": $serverMsg" else ""}"
+                    }
+                } catch (e: Exception) {
+                    lastError = "Video error: ${e.message ?: "network issue"}"
+                }
+            }
+            if (opName.isEmpty()) {
+                return@withContext null to lastError
+            }
+            repeat(24) {
+                delay(5000L)
+                try {
+                    val pollUrl = "https://$GEMINI_HOST/v1beta/$opName?key=$key"
+                    val pollConn = (URL(pollUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 10000
+                        readTimeout = 20000
+                    }
+                    if (pollConn.responseCode !in 200..299) return@repeat
+                    val pollRaw = pollConn.inputStream.bufferedReader().use { it.readText() }
+                    val root = JSONObject(pollRaw)
+                    if (!root.optBoolean("done", false)) return@repeat
+                    root.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }?.let { err ->
+                        return@withContext null to "Video error: $err"
+                    }
+                    val uri = root.optJSONObject("response")
+                        ?.optJSONObject("generateVideoResponse")
+                        ?.optJSONArray("generatedSamples")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("video")
+                        ?.optString("uri")
+                        .orEmpty()
+                    if (uri.isBlank()) {
+                        return@withContext null to "Video job finished without a downloadable clip."
+                    }
+                    val dlUrl = if (uri.contains("key=")) uri else "$uri${if (uri.contains("?")) "&" else "?"}key=$key"
+                    val outFile = File(context.cacheDir, "maple_clip_${System.currentTimeMillis()}.mp4")
+                    val dlConn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = true
+                        connectTimeout = 15000
+                        readTimeout = 45000
+                    }
+                    dlConn.inputStream.use { input ->
+                        outFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    val fileUri = "file://${outFile.absolutePath}"
+                    return@withContext fileUri to "Generated short clip: $prompt"
+                } catch (e: Exception) {
+                    return@withContext null to "Video download error: ${e.message ?: "network issue"}"
+                }
+            }
+            null to "Video generation timed out. Try a shorter prompt."
+        }
+
+    // Link extraction
+
+    fun extractLinksFromReply(query: String, reply: String): List {
+        val urlRegex = Regex("https?://[^\s)\]>"']+")
+        val cards = ArrayList()
+        val seen = HashSet()
+        for (match in urlRegex.findAll(reply)) {
+            val clean = match.value.trimEnd('.', ',', ';')
+            if (!seen.add(clean)) continue
+            val isVid = clean.contains("youtube.com", ignoreCase = true) ||
+                clean.contains("youtu.be", ignoreCase = true) ||
+                clean.contains("tiktok.com", ignoreCase = true) ||
+                clean.lowercase().endsWith(".mp4")
+            val host = try {
+                URL(clean).host.removePrefix("www.")
+            } catch (ignored: Exception) {
+                "Source"
+            }
+            val title = if (query.isNotBlank() && cards.isEmpty()) "$host — ${query.take(36)}" else host
+            cards.add(WebLinkCard(title = title, url = clean, isVideo = isVid))
+            if (cards.size >= 4) break
+        }
+        return cards
+    }
 }
