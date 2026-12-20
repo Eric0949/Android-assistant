@@ -217,16 +217,34 @@ class FloatingAssistantService : Service() {
             if (mode == HudMode.HIDDEN) return
 
             val responding = mode == HudMode.RESPONDING
+            val preset = HudThemeStore.getColorPreset(context)
+            val style = HudThemeStore.getDisplayStyle(context)
+            val showProjector = HudThemeStore.isProjectorEnabled(context)
+
+            val mainColor = if (responding) preset.primaryHex else preset.secondaryHex
+            val altColor = if (responding) preset.secondaryHex else preset.primaryHex
+            val hiColor = preset.highlightHex
+
+            val mainR = Color.red(mainColor)
+            val mainG = Color.green(mainColor)
+            val mainB = Color.blue(mainColor)
+            val altR = Color.red(altColor)
+            val altG = Color.green(altColor)
+            val altB = Color.blue(altColor)
+            val hiR = Color.red(hiColor)
+            val hiG = Color.green(hiColor)
+            val hiB = Color.blue(hiColor)
+
             val cx = width / 2f
 
             if (compactMode) {
                 val cy = height / 2f
                 val r = (minOf(width, height) * 0.38f) *
                     (1f + Math.sin(pulsePhase.toDouble()).toFloat() * (if (responding) 0.08f else 0.04f))
-                solidPaint.color = if (responding) Color.parseColor("#F59E0B") else Color.parseColor("#DC2626")
+                solidPaint.color = mainColor
                 canvas.drawCircle(cx, cy, r, solidPaint)
                 arcPaint.strokeWidth = 3f
-                arcPaint.color = if (responding) Color.parseColor("#FEF3C7") else Color.parseColor("#FCA5A5")
+                arcPaint.color = hiColor
                 ovalRect.set(cx - r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy + r * 0.62f)
                 canvas.drawArc(ovalRect, ringAngle, 110f, false, arcPaint)
                 canvas.drawArc(ovalRect, ringAngle + 180f, 110f, false, arcPaint)
@@ -236,26 +254,19 @@ class FloatingAssistantService : Service() {
                 return
             }
 
-            canvas.drawColor(Color.argb(232, 5, 2, 1))
+            canvas.drawColor(Color.argb(232, 5, 2, 4))
 
-            val cy = height * 0.43f
+            val cy = if (showProjector) height * 0.43f else height * 0.48f
             val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * (if (responding) 0.055f else 0.028f)
             val baseRadius = (minOf(width, height) * 0.31f) * breathe
-
-            val goldR = 255
-            val goldG = if (responding) 186 else 128
-            val goldB = if (responding) 42 else 22
-            val deepR = if (responding) 234 else 210
-            val deepG = if (responding) 88 else 46
-            val deepB = 12
 
             auraPaint.shader = RadialGradient(
                 cx,
                 cy,
                 baseRadius * 1.55f,
                 intArrayOf(
-                    Color.argb(120, goldR, goldG, goldB),
-                    Color.argb(52, deepR, deepG, deepB),
+                    Color.argb(120, mainR, mainG, mainB),
+                    Color.argb(52, altR, altG, altB),
                     Color.TRANSPARENT
                 ),
                 floatArrayOf(0f, 0.50f, 1f),
@@ -263,131 +274,155 @@ class FloatingAssistantService : Service() {
             )
             canvas.drawCircle(cx, cy, baseRadius * 1.55f, auraPaint)
 
-            val baseCenterY = (cy + baseRadius * 1.38f).coerceAtMost(height * 0.87f)
-            val baseRx = baseRadius * 0.94f
-            val baseRy = baseRadius * 0.21f
-            beamPaint.shader = RadialGradient(
-                cx,
-                baseCenterY,
-                baseRadius * 0.95f,
-                intArrayOf(
-                    Color.argb(235, 255, 236, 168),
-                    Color.argb(125, goldR, goldG, goldB),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0f, 0.35f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            ovalRect.set(cx - baseRadius * 0.28f, cy + baseRadius * 0.55f, cx + baseRadius * 0.28f, baseCenterY + 12f)
-            canvas.drawOval(ovalRect, beamPaint)
+            if (showProjector) {
+                val baseCenterY = (cy + baseRadius * 1.38f).coerceAtMost(height * 0.87f)
+                val baseRx = baseRadius * 0.94f
+                val baseRy = baseRadius * 0.21f
+                beamPaint.shader = RadialGradient(
+                    cx,
+                    baseCenterY,
+                    baseRadius * 0.95f,
+                    intArrayOf(
+                        Color.argb(230, hiR, hiG, hiB),
+                        Color.argb(120, mainR, mainG, mainB),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.35f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                ovalRect.set(cx - baseRadius * 0.28f, cy + baseRadius * 0.55f, cx + baseRadius * 0.28f, baseCenterY + 12f)
+                canvas.drawOval(ovalRect, beamPaint)
 
-            val ringScales = floatArrayOf(1.00f, 0.84f, 0.66f, 0.48f, 0.28f)
-            for (idx in ringScales.indices) {
-                val s = ringScales[idx]
-                val rx = baseRx * s
-                val ry = baseRy * s
-                ovalRect.set(cx - rx, baseCenterY - ry, cx + rx, baseCenterY + ry)
-                arcPaint.strokeWidth = if (idx % 2 == 0) 3.4f else 2.0f
-                arcPaint.color = Color.argb(220 - idx * 18, goldR, goldG, goldB)
-                val dir = if (idx % 2 == 0) 1f else -1.5f
-                for (seg in 0 until 3) {
-                    canvas.drawArc(ovalRect, ringAngle * dir + seg * 120f, 92f, false, arcPaint)
+                val ringScales = floatArrayOf(1.00f, 0.84f, 0.66f, 0.48f, 0.28f)
+                for (idx in ringScales.indices) {
+                    val s = ringScales[idx]
+                    val rx = baseRx * s
+                    val ry = baseRy * s
+                    ovalRect.set(cx - rx, baseCenterY - ry, cx + rx, baseCenterY + ry)
+                    arcPaint.strokeWidth = if (idx % 2 == 0) 3.4f else 2.0f
+                    arcPaint.color = Color.argb(220 - idx * 18, mainR, mainG, mainB)
+                    val dir = if (idx % 2 == 0) 1f else -1.5f
+                    for (seg in 0 until 3) {
+                        canvas.drawArc(ovalRect, ringAngle * dir + seg * 120f, 92f, false, arcPaint)
+                    }
                 }
-            }
 
-            nodePaint.color = Color.argb(245, 255, 246, 205)
-            centerPinRect.set(
-                cx - baseRx * 0.14f,
-                baseCenterY - baseRy * 0.26f,
-                cx + baseRx * 0.14f,
-                baseCenterY + baseRy * 0.26f
-            )
-            canvas.drawOval(centerPinRect, nodePaint)
+                nodePaint.color = Color.argb(245, hiR, hiG, hiB)
+                centerPinRect.set(
+                    cx - baseRx * 0.14f,
+                    baseCenterY - baseRy * 0.26f,
+                    cx + baseRx * 0.14f,
+                    baseCenterY + baseRy * 0.26f
+                )
+                canvas.drawOval(centerPinRect, nodePaint)
+            }
 
             val cosY = Math.cos(yaw.toDouble()).toFloat()
             val sinY = Math.sin(yaw.toDouble()).toFloat()
             val cosX = Math.cos(pitch.toDouble()).toFloat()
             val sinX = Math.sin(pitch.toDouble()).toFloat()
-            projected.clear()
-            for (n in nodes) {
-                projected.add(project3D(n.x, n.y, n.z, cx, cy, baseRadius, cosY, sinY, cosX, sinX))
-            }
 
-            for ((a, b) in edges) {
-                val pa = projected[a]
-                val pb = projected[b]
-                val avgDepth = (pa.depth + pb.depth) * 0.5f
-                val alpha = (42 + avgDepth * 190).toInt().coerceIn(35, 235)
-                edgePaint.strokeWidth = 1.0f + avgDepth * 2.1f
-                edgePaint.color = if (avgDepth > 0.58f) {
-                    Color.argb(alpha, goldR, goldG, goldB)
-                } else {
-                    Color.argb(alpha, deepR, deepG, deepB)
+            if (style == HudDisplayStyle.HEXAGRAM || style == HudDisplayStyle.NEURAL_SPHERE) {
+                projected.clear()
+                for (n in nodes) {
+                    projected.add(project3D(n.x, n.y, n.z, cx, cy, baseRadius, cosY, sinY, cosX, sinX))
                 }
-                canvas.drawLine(pa.sx, pa.sy, pb.sx, pb.sy, edgePaint)
-            }
-
-            for (p in projected) {
-                val r = 1.8f + p.depth * 3.8f
-                val alpha = (80 + p.depth * 175).toInt().coerceIn(75, 255)
-                nodePaint.color = if (p.depth > 0.72f) {
-                    Color.argb(alpha, 255, 244, 210)
-                } else {
-                    Color.argb(alpha, goldR, goldG, goldB)
+                for ((a, b) in edges) {
+                    val pa = projected[a]
+                    val pb = projected[b]
+                    val avgDepth = (pa.depth + pb.depth) * 0.5f
+                    val alpha = (42 + avgDepth * 190).toInt().coerceIn(35, 235)
+                    edgePaint.strokeWidth = 1.0f + avgDepth * 2.1f
+                    edgePaint.color = if (avgDepth > 0.58f) {
+                        Color.argb(alpha, mainR, mainG, mainB)
+                    } else {
+                        Color.argb(alpha, altR, altG, altB)
+                    }
+                    canvas.drawLine(pa.sx, pa.sy, pb.sx, pb.sy, edgePaint)
                 }
-                canvas.drawCircle(p.sx, p.sy, r, nodePaint)
+                for (p in projected) {
+                    val r = 1.8f + p.depth * 3.8f
+                    val alpha = (80 + p.depth * 175).toInt().coerceIn(75, 255)
+                    nodePaint.color = if (p.depth > 0.72f) {
+                        Color.argb(alpha, hiR, hiG, hiB)
+                    } else {
+                        Color.argb(alpha, mainR, mainG, mainB)
+                    }
+                    canvas.drawCircle(p.sx, p.sy, r, nodePaint)
+                }
             }
 
-            val outerFrameR = baseRadius * 0.64f
-            ovalRect.set(cx - outerFrameR, cy - outerFrameR, cx + outerFrameR, cy + outerFrameR)
-            arcPaint.strokeWidth = 4.0f
-            arcPaint.color = Color.argb(235, goldR, goldG, goldB)
-            for (s in 0 until 6) {
-                canvas.drawArc(ovalRect, ringAngle * 0.9f + s * 60f, 44f, false, arcPaint)
+            if (style == HudDisplayStyle.ORBITAL_RINGS) {
+                val multipliers = floatArrayOf(1.02f, 0.84f, 0.66f, 0.48f)
+                for (i in multipliers.indices) {
+                    val r = baseRadius * multipliers[i]
+                    ovalRect.set(cx - r, cy - r, cx + r, cy + r)
+                    arcPaint.strokeWidth = if (i % 2 == 0) 5.2f else 3.0f
+                    arcPaint.color = if (i % 2 == 0) {
+                        Color.argb(235, mainR, mainG, mainB)
+                    } else {
+                        Color.argb(215, altR, altG, altB)
+                    }
+                    val dir = if (i % 2 == 0) 1f else -1.45f
+                    val count = if (i % 2 == 0) 4 else 3
+                    val span = if (i % 2 == 0) 58f else 82f
+                    for (seg in 0 until count) {
+                        canvas.drawArc(ovalRect, ringAngle * dir + seg * (360f / count), span, false, arcPaint)
+                    }
+                }
             }
 
-            val starSpin = Math.toRadians((ringAngle * 1.15f).toDouble()) - Math.PI / 2.0
-            val tipFlare = Color.argb(245, 255, 245, 200)
-            drawTriangle3D(
-                canvas, 0.56f, starSpin, 0.06f, cx, cy, baseRadius,
-                cosY, sinY, cosX, sinX, 4.2f, Color.argb(245, 255, 212, 96), tipFlare
-            )
-            drawTriangle3D(
-                canvas, 0.56f, starSpin + Math.PI, -0.06f, cx, cy, baseRadius,
-                cosY, sinY, cosX, sinX, 4.2f, Color.argb(240, goldR, goldG, goldB), tipFlare
-            )
+            if (style == HudDisplayStyle.HEXAGRAM) {
+                val outerFrameR = baseRadius * 0.64f
+                ovalRect.set(cx - outerFrameR, cy - outerFrameR, cx + outerFrameR, cy + outerFrameR)
+                arcPaint.strokeWidth = 4.0f
+                arcPaint.color = Color.argb(235, mainR, mainG, mainB)
+                for (s in 0 until 6) {
+                    canvas.drawArc(ovalRect, ringAngle * 0.9f + s * 60f, 44f, false, arcPaint)
+                }
+                val starSpin = Math.toRadians((ringAngle * 1.15f).toDouble()) - Math.PI / 2.0
+                val tipFlare = Color.argb(245, hiR, hiG, hiB)
+                drawTriangle3D(
+                    canvas, 0.56f, starSpin, 0.06f, cx, cy, baseRadius,
+                    cosY, sinY, cosX, sinX, 4.2f, Color.argb(245, hiR, hiG, hiB), tipFlare
+                )
+                drawTriangle3D(
+                    canvas, 0.56f, starSpin + Math.PI, -0.06f, cx, cy, baseRadius,
+                    cosY, sinY, cosX, sinX, 4.2f, Color.argb(240, mainR, mainG, mainB), tipFlare
+                )
+                val nestedSpin = -Math.toRadians((ringAngle * 1.6f).toDouble()) - Math.PI / 2.0
+                drawTriangle3D(
+                    canvas, 0.39f, nestedSpin, 0.03f, cx, cy, baseRadius,
+                    cosY, sinY, cosX, sinX, 2.3f, Color.argb(210, altR, altG, altB), null
+                )
+                drawTriangle3D(
+                    canvas, 0.39f, nestedSpin + Math.PI, -0.03f, cx, cy, baseRadius,
+                    cosY, sinY, cosX, sinX, 2.3f, Color.argb(215, hiR, hiG, hiB), null
+                )
+            }
 
-            val nestedSpin = -Math.toRadians((ringAngle * 1.6f).toDouble()) - Math.PI / 2.0
-            drawTriangle3D(
-                canvas, 0.39f, nestedSpin, 0.03f, cx, cy, baseRadius,
-                cosY, sinY, cosX, sinX, 2.3f, Color.argb(210, deepR, deepG, deepB), null
-            )
-            drawTriangle3D(
-                canvas, 0.39f, nestedSpin + Math.PI, -0.03f, cx, cy, baseRadius,
-                cosY, sinY, cosX, sinX, 2.3f, Color.argb(215, 255, 224, 130), null
-            )
-
+            val coreScale = if (style == HudDisplayStyle.MINIMAL_CORE) 0.52f else 0.25f
             coreGlowPaint.shader = RadialGradient(
                 cx,
                 cy,
-                baseRadius * 0.25f,
+                baseRadius * coreScale,
                 intArrayOf(
-                    Color.argb(245, 255, 248, 210),
-                    Color.argb(225, goldR, goldG, goldB),
-                    Color.argb(90, deepR, deepG, deepB),
+                    Color.argb(245, hiR, hiG, hiB),
+                    Color.argb(225, mainR, mainG, mainB),
+                    Color.argb(90, altR, altG, altB),
                     Color.TRANSPARENT
                 ),
                 floatArrayOf(0f, 0.42f, 0.72f, 1f),
                 Shader.TileMode.CLAMP
             )
-            canvas.drawCircle(cx, cy, baseRadius * 0.25f, coreGlowPaint)
+            canvas.drawCircle(cx, cy, baseRadius * coreScale, coreGlowPaint)
 
             arcPaint.strokeWidth = 3.2f
-            arcPaint.color = Color.argb(245, 255, 232, 145)
-            canvas.drawCircle(cx, cy, baseRadius * 0.145f, arcPaint)
-            nodePaint.color = Color.argb(245, 38, 12, 2)
+            arcPaint.color = Color.argb(245, hiR, hiG, hiB)
+            canvas.drawCircle(cx, cy, baseRadius * (if (style == HudDisplayStyle.MINIMAL_CORE) 0.34f else 0.145f), arcPaint)
+            nodePaint.color = Color.argb(245, 16, 8, 12)
             canvas.drawCircle(cx, cy, baseRadius * 0.052f, nodePaint)
-            nodePaint.color = Color.argb(255, 255, 210, 85)
+            nodePaint.color = Color.argb(255, mainR, mainG, mainB)
             canvas.drawCircle(cx, cy, baseRadius * 0.018f, nodePaint)
 
             yaw += if (responding) 0.042f else 0.019f
