@@ -98,6 +98,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+// HUD style store
+
 object HudStyleStore {
     private const val PREFS = "maple_hud_prefs"
     private const val KEY_PALETTE = "hud_palette"
@@ -146,6 +148,8 @@ object HudStyleStore {
         else -> Triple(255, 184, 28) to Triple(234, 88, 12)
     }
 }
+
+// Activity
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private lateinit var speechRecognizer: SpeechRecognizer
@@ -762,6 +766,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         speechRecognizer.startListening(intent)
     }
 }
+
+// Composables
 
 @Composable
 private fun UltronCustomHologram(
