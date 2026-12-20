@@ -426,6 +426,8 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var modelSpeaking = false
     @Volatile
+    private var btScoRouted = false
+    @Volatile
     private var lastAudioChunkAt = 0L
     @Volatile
     private var pendingSinglePressAt = 0L
@@ -458,9 +460,9 @@ class FloatingAssistantService : Service() {
         createNotificationChannel()
         val wakeWord = ConversationManager.getWakeWord(this)
         val initialText = if (isStandby) {
-            "Standby (silent & hidden) — say $wakeWord or double-press headset"
+            "Standby (silent & hidden) — say $wakeWord"
         } else {
-            "Say $wakeWord or double-press headset button"
+            "Say $wakeWord (yields to active Bluetooth music)"
         }
         val notif = buildNotification(initialText)
         try {
@@ -476,16 +478,16 @@ class FloatingAssistantService : Service() {
         setupTopHudOverlay()
         setHudMode(HudMode.HIDDEN)
         setupHeadsetMediaSession()
-        recreateSpeechRecognizer()
+        syncMediaSessionWithPlayback()
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
     }
 
     private fun refreshNotification() {
         val wakeWord = ConversationManager.getWakeWord(this)
         val status = when {
-            isSleeping -> "Sleeping — double-press headset or tap Wake"
-            isStandby -> "Standby (silent & hidden) — say $wakeWord or double-press headset"
-            else -> "Say $wakeWord or double-press headset button"
+            isSleeping -> "Sleeping — tap Wake in notification"
+            isStandby -> "Standby (silent & hidden) — say $wakeWord"
+            else -> "Say $wakeWord (yields to active Bluetooth music)"
         }
         try {
             getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(status))
@@ -513,6 +515,14 @@ class FloatingAssistantService : Service() {
 
     // Headset & audio routing
 
+    private fun syncMediaSessionWithPlayback() {
+        try {
+            val shouldOwnButtons = liveSessionActive || !isMediaPlaying()
+            mediaSession?.isActive = shouldOwnButtons
+        } catch (ignored: Exception) {
+        }
+    }
+
     private fun setupHeadsetMediaSession() {
         try {
             val session = MediaSession(this, "MapleHeadsetTrigger")
@@ -536,24 +546,34 @@ class FloatingAssistantService : Service() {
             session.setMediaButtonReceiver(mediaBtnPending)
             session.setCallback(object : MediaSession.Callback() {
                 override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    if (isMediaPlaying() && !liveSessionActive) {
+                        return false
+                    }
                     return handleHeadsetKeyIntent(mediaButtonIntent)
                 }
 
                 override fun onPlay() {
-                    registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    if (!isMediaPlaying() || liveSessionActive) {
+                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    }
                 }
 
                 override fun onPause() {
-                    registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    if (!isMediaPlaying() || liveSessionActive) {
+                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    }
                 }
             })
-            session.isActive = true
+            session.isActive = !isMediaPlaying()
             mediaSession = session
         } catch (ignored: Exception) {
         }
     }
 
     private fun handleHeadsetKeyIntent(intent: Intent): Boolean {
+        if (isMediaPlaying() && !liveSessionActive) {
+            return false
+        }
         val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
         } else {
@@ -628,6 +648,10 @@ class FloatingAssistantService : Service() {
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (enable) {
+                if (isMediaPlaying()) {
+                    btScoRouted = false
+                    return
+                }
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val btDevice = am.availableCommunicationDevices.firstOrNull {
@@ -636,15 +660,18 @@ class FloatingAssistantService : Service() {
                     }
                     if (btDevice != null) {
                         am.setCommunicationDevice(btDevice)
+                        btScoRouted = true
                     }
                 } else {
                     @Suppress("DEPRECATION")
                     if (am.isBluetoothScoAvailableOffCall) {
                         am.startBluetoothSco()
                         am.isBluetoothScoOn = true
+                        btScoRouted = true
                     }
                 }
-            } else {
+            } else if (btScoRouted) {
+                btScoRouted = false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     am.clearCommunicationDevice()
                 } else {
@@ -728,11 +755,18 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun recreateSpeechRecognizer() {
+    private fun releaseSpeechRecognizer() {
         try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
             speechRecognizer?.destroy()
         } catch (ignored: Exception) {
         }
+        speechRecognizer = null
+    }
+
+    private fun recreateSpeechRecognizer() {
+        releaseSpeechRecognizer()
         speechRecognizer = try {
             SpeechRecognizer.createSpeechRecognizer(this)
         } catch (ignored: Exception) {
@@ -875,13 +909,7 @@ class FloatingAssistantService : Service() {
             stopLiveSession()
         }
         setHudMode(HudMode.HIDDEN)
-        try {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        } catch (ignored: Exception) {
-        }
-        speechRecognizer = null
+        releaseSpeechRecognizer()
         refreshNotification()
     }
 
@@ -918,13 +946,15 @@ class FloatingAssistantService : Service() {
 
     private fun listenForWakeWord() {
         if (!isRunning || liveSessionActive || isSleeping) return
+        syncMediaSessionWithPlayback()
         setHudMode(HudMode.HIDDEN)
         if (!LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) {
             mainHandler.postDelayed({ listenForWakeWord() }, 3000L)
             return
         }
         if (isMediaPlaying()) {
-            mainHandler.postDelayed({ listenForWakeWord() }, 1500L)
+            releaseSpeechRecognizer()
+            mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
             return
         }
         mainHandler.post {
@@ -1079,11 +1109,8 @@ class FloatingAssistantService : Service() {
         wakeScreenIfOff()
         liveSessionActive = true
         modelSpeaking = false
-        try {
-            speechRecognizer?.destroy()
-        } catch (ignored: Exception) {
-        }
-        speechRecognizer = null
+        syncMediaSessionWithPlayback()
+        releaseSpeechRecognizer()
         setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
         requestDuckFocus()
         routeBluetoothMic(true)
@@ -1255,6 +1282,7 @@ class FloatingAssistantService : Service() {
         releaseAudioTrack()
         routeBluetoothMic(false)
         releaseDuckFocus()
+        syncMediaSessionWithPlayback()
         if (!isSleeping) {
             mainHandler.postDelayed({ listenForWakeWord() }, 300L)
         }
@@ -1366,10 +1394,7 @@ class FloatingAssistantService : Service() {
         }
         mediaSession = null
         serviceScope.cancel()
-        try {
-            speechRecognizer?.destroy()
-        } catch (ignored: Exception) {
-        }
+        releaseSpeechRecognizer()
         try {
             hudOverlayView?.let { windowManager.removeView(it) }
         } catch (ignored: Exception) {
