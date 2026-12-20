@@ -14,6 +14,8 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
+// Models
+
 data class WebLinkCard(
     val title: String,
     val url: String,
@@ -28,13 +30,15 @@ data class ChatMessageItem(
     val links: List<WebLinkCard> = emptyList()
 )
 
+// Rich media helper
+
 object RichMediaHelper {
     private const val GEMINI_HOST = "https://googleapis.com"
 
     @Volatile
     var pendingPhotoBitmap: Bitmap? = null
 
-    // Prompt classifiers
+    // Prompt detection
 
     fun isImageGenerationPrompt(text: String): Boolean {
         val lower = text.trim().lowercase()
@@ -322,10 +326,10 @@ object RichMediaHelper {
 
     // Link extraction
 
-    fun extractLinksFromReply(query: String, reply: String): List {
-        val urlRegex = Regex("""https?://[^\s)]>"']+""")
-        val cards = ArrayList()
-        val seen = HashSet()
+    fun extractLinksFromReply(query: String, reply: String): List<WebLinkCard> {
+        val urlRegex = Regex("""https?://[^\s)]>'"]+""")
+        val cards = ArrayList<WebLinkCard>()
+        val seen = HashSet<String>()
         for (match in urlRegex.findAll(reply)) {
             val clean = match.value.trimEnd('.', ',', ';')
             if (!seen.add(clean)) continue
