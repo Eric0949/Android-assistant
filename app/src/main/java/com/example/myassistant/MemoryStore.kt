@@ -3,68 +3,130 @@ package com.example.myassistant
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 object MemoryStore {
-    private const val PREFS = "assistant_memory_prefs"
+    private const val PREFS = "maple_memory_prefs"
+    private const val KEY_FACTS = "saved_facts_json"
+    private const val KEY_ROUTINES = "saved_routines_json"
+    private const val BACKUP_FILE = "maple_memory_backup.json"
+
+    private fun backupFile(context: Context): File? {
+        val dir = context.getExternalFilesDir(null) ?: return null
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, BACKUP_FILE)
+    }
+
+    private fun ensureRestored(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_FACTS) || prefs.contains(KEY_ROUTINES)) return
+        val file = backupFile(context) ?: return
+        if (!file.exists()) return
+        try {
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val factsArr = root.optJSONArray("facts") ?: JSONArray()
+            val routinesObj = root.optJSONObject("routines") ?: JSONObject()
+            prefs.edit()
+                .putString(KEY_FACTS, factsArr.toString())
+                .putString(KEY_ROUTINES, routinesObj.toString())
+                .apply()
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun persistAndMirror(
+        context: Context,
+        facts: List<String>,
+        routines: Map<String, String>
+    ) {
+        val factsArr = JSONArray()
+        facts.forEach { factsArr.put(it) }
+        val routinesObj = JSONObject()
+        routines.forEach { (k, v) -> routinesObj.put(k, v) }
+
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_FACTS, factsArr.toString())
+            .putString(KEY_ROUTINES, routinesObj.toString())
+            .apply()
+
+        try {
+            val payload = JSONObject()
+                .put("facts", factsArr)
+                .put("routines", routinesObj)
+                .toString()
+            backupFile(context)?.writeText(payload, Charsets.UTF_8)
+        } catch (ignored: Exception) {
+        }
+    }
 
     fun getFacts(context: Context): List<String> {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("facts_json", "[]") ?: "[]"
+        ensureRestored(context)
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_FACTS, "[]")
+            .orEmpty()
         return try {
             val arr = JSONArray(raw)
-            (0 until arr.length()).map { arr.getString(it) }
-        } catch (_: Exception) { emptyList() }
+            val list = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i).trim()
+                if (item.isNotEmpty()) list.add(item)
+            }
+            list
+        } catch (ignored: Exception) {
+            emptyList()
+        }
     }
 
     fun addFact(context: Context, fact: String) {
         val clean = fact.trim()
         if (clean.isEmpty()) return
-        val list = getFacts(context).toMutableList()
-        if (!list.any { it.equals(clean, ignoreCase = true) }) {
-            list.add(clean)
-            while (list.size > 40) list.removeAt(0)
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString("facts_json", JSONArray(list).toString()).apply()
+        val current = getFacts(context).toMutableList()
+        if (current.none { it.equals(clean, ignoreCase = true) }) {
+            current.add(clean)
+            persistAndMirror(context, current, getRoutines(context))
         }
     }
 
     fun removeFact(context: Context, fact: String) {
-        val list = getFacts(context).filterNot { it == fact }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("facts_json", JSONArray(list).toString()).apply()
+        val updated = getFacts(context).filterNot { it == fact }
+        persistAndMirror(context, updated, getRoutines(context))
     }
 
     fun getRoutines(context: Context): Map<String, String> {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("routines_json", "{}") ?: "{}"
+        ensureRestored(context)
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_ROUTINES, "{}")
+            .orEmpty()
         return try {
             val obj = JSONObject(raw)
-            linkedMapOf<String, String>().apply { obj.keys().forEach { put(it, obj.getString(it)) } }
-        } catch (_: Exception) { emptyMap() }
+            val map = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k).trim()
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    map[k] = v
+                }
+            }
+            map
+        } catch (ignored: Exception) {
+            emptyMap()
+        }
     }
 
-    fun saveRoutine(context: Context, trigger: String, steps: String) {
-        val k = trigger.trim().lowercase()
-        val v = steps.trim()
-        if (k.isEmpty() || v.isEmpty()) return
-        val map = getRoutines(context).toMutableMap()
-        map[k] = v
-        val obj = JSONObject().apply { map.forEach { (key, value) -> put(key, value) } }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("routines_json", obj.toString()).apply()
+    fun saveRoutine(context: Context, triggerPhrase: String, steps: String) {
+        val trig = triggerPhrase.trim()
+        val body = steps.trim()
+        if (trig.isEmpty() || body.isEmpty()) return
+        val current = LinkedHashMap(getRoutines(context))
+        current[trig] = body
+        persistAndMirror(context, getFacts(context), current)
     }
 
-    fun removeRoutine(context: Context, trigger: String) {
-        val map = getRoutines(context).toMutableMap().apply { remove(trigger) }
-        val obj = JSONObject().apply { map.forEach { (key, value) -> put(key, value) } }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("routines_json", obj.toString()).apply()
-    }
-
-    fun buildPromptMemoryBlock(context: Context): String {
-        val facts = getFacts(context)
-        val routines = getRoutines(context)
-        val sb = StringBuilder()
-        if (facts.isNotEmpty()) sb.append("Learned user profile & habits: ").append(facts.joinToString("; ")).append(". ")
-        if (routines.isNotEmpty()) sb.append("Learned routines: ").append(routines.entries.joinToString("; ") { "\"${it.key}\" => ${it.value}" }).append(". ")
-        return sb.toString()
+    fun removeRoutine(context: Context, triggerPhrase: String) {
+        val current = LinkedHashMap(getRoutines(context))
+        current.remove(triggerPhrase)
+        persistAndMirror(context, getFacts(context), current)
     }
 }
