@@ -323,7 +323,7 @@ object RichMediaHelper {
     // Link extraction
 
     fun extractLinksFromReply(query: String, reply: String): List {
-        val urlRegex = Regex("""https?://[^\s)]>'"]+""")
+        val urlRegex = Regex("""https?://[^\s)]>"']+""")
         val cards = ArrayList()
         val seen = HashSet()
         for (match in urlRegex.findAll(reply)) {
