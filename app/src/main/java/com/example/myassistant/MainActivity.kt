@@ -201,6 +201,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
         }
 
+    // Lifecycle
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         currentWakeWord = ConversationManager.getWakeWord(this)
@@ -632,6 +634,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
+    // Speech & messaging helpers
+
     private fun appendAssistantMessage(
         text: String,
         bitmap: Bitmap? = null,
@@ -727,7 +731,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun requestIgnoreBatteryOptimizations() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMizations, Uri.parse("package:$packageName")))
         } else {
             appendAssistantMessage("Background battery exemption is already active.")
         }
@@ -1020,6 +1024,8 @@ private fun ChatBubbleRow(
         }
     }
 }
+
+// Dialogs
 
 @Composable
 private fun HudCustomizeDialog(
