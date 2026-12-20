@@ -31,7 +31,27 @@ jobs:
           NS=$(echo "aHR0cDovL3NjaGVtYXMuYW5kcm9pZC5jb20vYXBrL3Jlcy9hbmRyb2lk" | base64 -d)
           sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"$NS\"|" app/src/main/AndroidManifest.xml
 
+      - name: Restore and verify fixed signing keystore
+        env:
+          MAPLE_KEYSTORE_B64: ${{ secrets.MAPLE_KEYSTORE_B64 }}
+          MAPLE_KEYSTORE_PASS: ${{ secrets.MAPLE_KEYSTORE_PASS }}
+          MAPLE_KEY_ALIAS: ${{ secrets.MAPLE_KEY_ALIAS }}
+          MAPLE_KEY_PASS: ${{ secrets.MAPLE_KEY_PASS }}
+        run: |
+          if [ -z "$MAPLE_KEYSTORE_B64" ] || [ -z "$MAPLE_KEYSTORE_PASS" ] || [ -z "$MAPLE_KEY_ALIAS" ] || [ -z "$MAPLE_KEY_PASS" ]; then
+            echo "ERROR: One or more MAPLE_KEYSTORE_* repository secrets are missing."
+            exit 1
+          fi
+          KS_PATH="${{ runner.temp }}/maple-release.jks"
+          printf "%s" "$MAPLE_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
+          keytool -list -keystore "$KS_PATH" -storepass "$MAPLE_KEYSTORE_PASS" -alias "$MAPLE_KEY_ALIAS"
+
       - name: Build Debug APK
+        env:
+          MAPLE_KEYSTORE_PATH: ${{ runner.temp }}/maple-release.jks
+          MAPLE_KEYSTORE_PASS: ${{ secrets.MAPLE_KEYSTORE_PASS }}
+          MAPLE_KEY_ALIAS: ${{ secrets.MAPLE_KEY_ALIAS }}
+          MAPLE_KEY_PASS: ${{ secrets.MAPLE_KEY_PASS }}
         run: gradle assembleDebug --stacktrace
 
       - name: Upload Debug APK Artifact
