@@ -13,25 +13,118 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+// Client
+
 class LlmClient(
     private val baseUrl: String,
     private val apiKey: String,
     private val model: String
 ) {
+    // Public API
+
+    suspend fun chatWithTools(
+        context: Context,
+        userText: String,
+        screenContext: String,
+        onToolCall: suspend (String, String) -> String
+    ): String = withContext(Dispatchers.IO) {
+        val detectedCompare = extractComparisonItems(userText)
+        val wantsCompare = detectedCompare.size >= 2 && (
+            userText.contains("compare", ignoreCase = true) ||
+                userText.contains("vs", ignoreCase = true) ||
+                userText.contains("versus", ignoreCase = true) ||
+                userText.contains("kumpara", ignoreCase = true) ||
+                userText.contains("spec", ignoreCase = true) ||
+                userText.contains("price", ignoreCase = true) ||
+                userText.contains("presyo", ignoreCase = true)
+            )
+        if (wantsCompare) {
+            val (ok, compared) = runMultiAgentCompare(context, userText, detectedCompare)
+            if (ok) {
+                recordHistory(userText, compared)
+                return@withContext compared
+            }
+        }
+
+        val pool = ApiPoolManager.getAllEndpoints(context)
+            .map { Triple(it.baseUrl, it.apiKey, it.model) }
+            .ifEmpty { listOf(Triple(baseUrl, apiKey, model)) }
+
+        var lastError = "No API key configured. Open Settings > API Pool."
+        for ((epUrl, epKey, epModel) in pool) {
+            val key = epKey.trim()
+            if (key.isBlank()) continue
+            val cleanModel = epModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
+            val result = if (epUrl.contains("googleapis", ignoreCase = true) || epUrl.isBlank()) {
+                runGroundedSearch(context, userText, screenContext, includeHistory = true)
+            } else {
+                callOpenAiCompatible(epUrl, key, cleanModel, userText, screenContext)
+            }
+            if (result.first) {
+                recordHistory(userText, result.second)
+                return@withContext result.second
+            }
+            lastError = result.second
+        }
+        lastError
+    }
+
+    // Provider calls
+
+    private fun callOpenAiCompatible(
+        rawBaseUrl: String,
+        key: String,
+        cleanModel: String,
+        userText: String,
+        screenContext: String
+    ): Pair<Boolean, String> {
+        val trimmed = rawBaseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
+        val endpoint = "$trimmed/chat/completions"
+        val msgs = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", "You are Maple. Screen: $screenContext"))
+            .put(JSONObject().put("role", "user").put("content", userText))
+        val body = JSONObject()
+            .put("model", cleanModel)
+            .put("messages", msgs)
+        val (code, raw) = postJsonStatic(endpoint, body.toString(), "Bearer $key")
+        if (code in 200..299) {
+            val text = try {
+                JSONObject(raw)
+                    .optJSONArray("choices")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("message")
+                    ?.optString("content")
+                    .orEmpty()
+                    .trim()
+            } catch (ignored: Exception) {
+                ""
+            }
+            if (text.isNotBlank()) return true to text
+        }
+        val msg = parseApiErrorMessageStatic(raw)
+        return false to "API error $code ($endpoint)${if (msg.isNotBlank()) ": $msg" else ""}"
+    }
 
     companion object {
-        const val DEFAULT_BASE_URL = "https://googleapis.com"
+        private val GEMINI_HOST = "generativelanguage" + ".googleapis.com"
+        val DEFAULT_BASE_URL = "https://$GEMINI_HOST/v1beta/openai"
         const val DEFAULT_MODEL = "gemini-2.5-flash"
-        private const val GEMINI_HOST = "https://googleapis.com"
+
         private val chatHistory = ArrayList<Pair<String, String>>()
 
         @Volatile
         private var cachedWorkingModel: String? = null
 
-        // State & preferences
+        // History & prefs
 
         fun clearHistory() {
             chatHistory.clear()
+        }
+
+        private fun recordHistory(userText: String, reply: String) {
+            chatHistory.add("user" to userText)
+            chatHistory.add("model" to reply)
+            while (chatHistory.size > 12) chatHistory.removeAt(0)
         }
 
         fun isOnline(context: Context): Boolean {
@@ -63,6 +156,8 @@ class LlmClient(
                 .apply()
         }
 
+        // Model discovery
+
         fun resolveGeminiKey(context: Context): String {
             val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
             val primaryUrl = prefs.getString("base_url", "").orEmpty()
@@ -74,8 +169,6 @@ class LlmClient(
                 .firstOrNull { it.baseUrl.contains("googleapis", ignoreCase = true) && it.apiKey.isNotBlank() }
             return poolMatch?.apiKey?.trim().orEmpty().ifBlank { primaryKey }
         }
-
-        // Gemini discovery & grounded search
 
         fun findWorkingGenerateContentModel(apiKey: String): String? {
             cachedWorkingModel?.let { return it }
@@ -110,6 +203,72 @@ class LlmClient(
                 null
             }
         }
+
+        // Multi-agent comparison
+
+        fun extractComparisonItems(query: String): List<String> {
+            val cleaned = query
+                .replace(Regex("(?i)^\\s*(compare|ikumpara|pagkumparahin|difference between|which is better)\\s+"), "")
+                .replace(Regex("(?i)\\b(specs?|prices?|presyo|reviews?|pros|cons|features?|details?|philippines|php|in)\\b"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val parts = cleaned
+                .split(Regex("(?i)\\s+(?:vs\\.?|versus|compared to|or|and|at)\\s+|\\s*,\\s*"))
+                .map { it.trim().trim('?', '.', ':', ';') }
+                .filter { it.length >= 2 }
+                .distinctBy { it.lowercase() }
+            return if (parts.size >= 2) parts.take(4) else emptyList()
+        }
+
+        suspend fun runMultiAgentCompare(
+            context: Context,
+            query: String,
+            explicitItems: List<String> = emptyList()
+        ): Pair<Boolean, String> = coroutineScope {
+            val isLyricQuery = Regex("(?i)\\b(song|lyrics?|kanta|awit|title of|who sings|kumanta)\\b")
+                .containsMatchIn(query)
+            if (isLyricQuery) {
+                return@coroutineScope runGroundedSearch(
+                    context,
+                    "Identify the exact song title, artist, release year, and matching lyric line for: $query"
+                )
+            }
+
+            val items = (if (explicitItems.size >= 2) explicitItems else extractComparisonItems(query))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .take(4)
+
+            if (items.size < 2) {
+                return@coroutineScope runGroundedSearch(context, query)
+            }
+
+            val agentReports = items.mapIndexed { idx, item ->
+                async(Dispatchers.IO) {
+                    val researchPrompt = "Research Agent ${idx + 1}: Find accurate current details for \"$item\" in the Philippines. " +
+                        "Include: (1) current price range in PHP (SRP and street price), (2) key specifications, " +
+                        "(3) top 3 strengths, (4) top 3 weaknesses, and (5) availability/warranty notes."
+                    val (ok, data) = runGroundedSearch(context, researchPrompt)
+                    item to (if (ok) data else "Lookup note: $data")
+                }
+            }.awaitAll()
+
+            val mergedEvidence = buildString {
+                append("Original request: ").append(query).append("\n\n")
+                for ((name, report) in agentReports) {
+                    append("=== AGENT FINDINGS: ").append(name).append(" ===\n")
+                    append(report).append("\n\n")
+                }
+                append("Synthesize all agent reports into a crisp comparison:\n")
+                append("1. Markdown side-by-side table comparing Price (PHP), Key Specs, Strengths, and Weaknesses.\n")
+                append("2. Notable extras (maintenance, warranty, resale, or ecosystem).\n")
+                append("3. Best pick by priority (budget, daily use, top performance).")
+            }
+
+            runGroundedSearch(context, mergedEvidence)
+        }
+
+        // Grounded search
 
         fun runGroundedSearch(
             context: Context,
@@ -168,14 +327,12 @@ class LlmClient(
                             .put("role", "user")
                             .put("parts", JSONArray().put(JSONObject().put("text", query)))
                     )
-
                     val body = JSONObject()
                         .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
                         .put("contents", contents)
                     if (withSearchTool) {
                         body.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
                     }
-
                     val endpoint = "https://$GEMINI_HOST/v1beta/models/$candidateModel:generateContent?key=$key"
                     val (code, raw) = postJsonStatic(endpoint, body.toString(), null)
                     if (code in 200..299) {
@@ -187,7 +344,6 @@ class LlmClient(
                     lastErr = "HTTP $code ($candidateModel${if (withSearchTool) "+search" else ""})${if (msg.isNotBlank()) ": $msg" else ""}"
                     if (code == 404) break
                 }
-
                 if (!discoveredAdded) {
                     discoveredAdded = true
                     findWorkingGenerateContentModel(key)?.let { found ->
@@ -198,62 +354,7 @@ class LlmClient(
             return false to lastErr
         }
 
-        // Comparison & multi-agent research
-
-        fun extractComparisonItems(query: String): List<String> {
-            val cleaned = query
-                .replace(Regex("(?i)^\\s*(compare|ikumpara|pagkumparahin|difference between|which is better)\\s+"), "")
-                .replace(Regex("(?i)\\b(specs?|prices?|presyo|reviews?|pros|cons|features?|details?|philippines|php|in)\\b"), " ")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            val parts = cleaned
-                .split(Regex("(?i)\\s+(?:vs\\.?|versus|compared to|or|and|at)\\s+|\\s*,\\s*"))
-                .map { it.trim().trim('?', '.', ':', ';') }
-                .filter { it.length >= 2 }
-                .distinctBy { it.lowercase() }
-            return if (parts.size >= 2) parts.take(4) else emptyList()
-        }
-
-        suspend fun runMultiAgentCompare(
-            context: Context,
-            query: String,
-            explicitItems: List<String> = emptyList()
-        ): Pair<Boolean, String> = coroutineScope {
-            val items = (if (explicitItems.size >= 2) explicitItems else extractComparisonItems(query))
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .take(4)
-
-            if (items.size < 2) {
-                return@coroutineScope runGroundedSearch(context, query)
-            }
-
-            val agentReports = items.mapIndexed { idx, item ->
-                async(Dispatchers.IO) {
-                    val researchPrompt = "Research Agent ${idx + 1}: Find accurate current details for \"$item\" in the Philippines. " +
-                        "Include: (1) current price range in PHP (SRP and street price), (2) key specifications, " +
-                        "(3) top 3 strengths, (4) top 3 weaknesses, and (5) availability/warranty notes."
-                    val (ok, data) = runGroundedSearch(context, researchPrompt)
-                    item to (if (ok) data else "Lookup note: $data")
-                }
-            }.awaitAll()
-
-            val mergedEvidence = buildString {
-                append("Original request: ").append(query).append("\n\n")
-                for ((name, report) in agentReports) {
-                    append("=== AGENT FINDINGS: ").append(name).append(" ===\n")
-                    append(report).append("\n\n")
-                }
-                append("Synthesize all agent reports into a crisp comparison:\n")
-                append("1. Markdown side-by-side table comparing Price (PHP), Key Specs, Strengths, and Weaknesses.\n")
-                append("2. Notable extras (maintenance, warranty, resale, or ecosystem).\n")
-                append("3. Best pick by priority (budget, daily use, top performance).")
-            }
-
-            runGroundedSearch(context, mergedEvidence)
-        }
-
-        // HTTP & response parsing
+        // HTTP & parsing helpers
 
         private fun postJsonStatic(url: String, payload: String, authHeader: String?): Pair<Int, String> {
             return try {
@@ -314,90 +415,5 @@ class LlmClient(
                 raw.take(160)
             }
         }
-    }
-
-    // Chat orchestration
-
-    suspend fun chatWithTools(
-        context: Context,
-        userText: String,
-        screenContext: String,
-        onToolCall: suspend (String, String) -> String
-    ): String = withContext(Dispatchers.IO) {
-        val detectedCompare = extractComparisonItems(userText)
-        val wantsCompare = detectedCompare.size >= 2 && (
-            userText.contains("compare", ignoreCase = true) ||
-                userText.contains("vs", ignoreCase = true) ||
-                userText.contains("versus", ignoreCase = true) ||
-                userText.contains("kumpara", ignoreCase = true) ||
-                userText.contains("spec", ignoreCase = true) ||
-                userText.contains("price", ignoreCase = true) ||
-                userText.contains("presyo", ignoreCase = true)
-            )
-        if (wantsCompare) {
-            val (ok, compared) = runMultiAgentCompare(context, userText, detectedCompare)
-            if (ok) {
-                chatHistory.add("user" to userText)
-                chatHistory.add("model" to compared)
-                while (chatHistory.size > 12) chatHistory.removeAt(0)
-                return@withContext compared
-            }
-        }
-        val pool = ApiPoolManager.getAllEndpoints(context)
-            .map { Triple(it.baseUrl, it.apiKey, it.model) }
-            .ifEmpty { listOf(Triple(baseUrl, apiKey, model)) }
-        var lastError = "No API key configured. Open Settings > API Pool."
-        for ((epUrl, epKey, epModel) in pool) {
-            val key = epKey.trim()
-            if (key.isBlank()) continue
-            val cleanModel = epModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
-            val result = if (epUrl.contains("googleapis", ignoreCase = true) || epUrl.isBlank()) {
-                runGroundedSearch(context, userText, screenContext, includeHistory = true)
-            } else {
-                callOpenAiCompatible(epUrl, key, cleanModel, userText, screenContext)
-            }
-            if (result.first) {
-                chatHistory.add("user" to userText)
-                chatHistory.add("model" to result.second)
-                while (chatHistory.size > 12) chatHistory.removeAt(0)
-                return@withContext result.second
-            }
-            lastError = result.second
-        }
-        lastError
-    }
-
-    private fun callOpenAiCompatible(
-        rawBaseUrl: String,
-        key: String,
-        cleanModel: String,
-        userText: String,
-        screenContext: String
-    ): Pair<Boolean, String> {
-        val trimmed = rawBaseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
-        val endpoint = "$trimmed/chat/completions"
-        val msgs = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", "You are Maple. Screen: $screenContext"))
-            .put(JSONObject().put("role", "user").put("content", userText))
-        val body = JSONObject()
-            .put("model", cleanModel)
-            .put("messages", msgs)
-        val (code, raw) = postJsonStatic(endpoint, body.toString(), "Bearer $key")
-        if (code in 200..299) {
-            val text = try {
-                JSONObject(raw)
-                    .optJSONArray("choices")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("message")
-                    ?.optString("content")
-                    .orEmpty()
-                    .trim()
-            } catch (ignored: Exception) {
-                ""
-            }
-            if (text.isNotBlank()) return true to text
-        }
-        val msg = parseApiErrorMessageStatic(raw)
-        return false to "API error $code ($endpoint)${if (msg.isNotBlank()) ": $msg" else ""}"
     }
 }
