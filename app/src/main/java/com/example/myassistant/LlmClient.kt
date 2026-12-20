@@ -15,13 +15,17 @@ class LlmClient(
     private val apiKey: String,
     private val model: String
 ) {
+
     companion object {
         const val DEFAULT_BASE_URL = "https://googleapis.com"
         const val DEFAULT_MODEL = "gemini-2.5-flash"
         private const val GEMINI_HOST = "https://googleapis.com"
         private val chatHistory = mutableListOf<Pair<String, String>>()
+
         @Volatile
         private var cachedWorkingModel: String? = null
+
+        // State & preferences
 
         fun clearHistory() {
             chatHistory.clear()
@@ -67,6 +71,8 @@ class LlmClient(
                 .firstOrNull { it.baseUrl.contains("googleapis", ignoreCase = true) && it.apiKey.isNotBlank() }
             return poolMatch?.apiKey?.trim().orEmpty().ifBlank { primaryKey }
         }
+
+        // Gemini discovery & grounded search
 
         fun findWorkingGenerateContentModel(apiKey: String): String? {
             cachedWorkingModel?.let { return it }
@@ -189,6 +195,8 @@ class LlmClient(
             return false to lastErr
         }
 
+        // HTTP & response parsing
+
         private fun postJsonStatic(url: String, payload: String, authHeader: String?): Pair<Int, String> {
             return try {
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -247,6 +255,8 @@ class LlmClient(
             }
         }
     }
+
+    // Chat orchestration
 
     suspend fun chatWithTools(
         context: Context,
