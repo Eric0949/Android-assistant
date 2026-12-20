@@ -18,11 +18,10 @@ class LlmClient(
     companion object {
         const val DEFAULT_BASE_URL = "https://googleapis.com"
         const val DEFAULT_MODEL = "gemini-2.5-flash"
+        private const val GEMINI_HOST = "https://googleapis.com"
         private val chatHistory = mutableListOf<Pair<String, String>>()
         @Volatile
         private var cachedWorkingModel: String? = null
-
-        // History & connectivity
 
         fun clearHistory() {
             chatHistory.clear()
@@ -39,8 +38,6 @@ class LlmClient(
             }
         }
 
-        // Preferences & model discovery
-
         fun loadFromPrefs(context: Context): LlmClient {
             val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
             val url = prefs.getString("base_url", DEFAULT_BASE_URL).orEmpty().ifBlank { DEFAULT_BASE_URL }
@@ -51,18 +48,30 @@ class LlmClient(
 
         fun saveToPrefs(context: Context, baseUrl: String, apiKey: String, model: String) {
             cachedWorkingModel = null
+            val cleanedUrl = baseUrl.trim().trimEnd('/').ifBlank { DEFAULT_BASE_URL }
             context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE).edit()
-                .putString("base_url", baseUrl.trim().trimEnd('/'))
+                .putString("base_url", cleanedUrl)
                 .putString("api_key", apiKey.trim())
-                .putString("model", model.trim().removePrefix("models/"))
+                .putString("model", model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL })
                 .apply()
+        }
+
+        fun resolveGeminiKey(context: Context): String {
+            val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+            val primaryUrl = prefs.getString("base_url", "").orEmpty()
+            val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
+            if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis", ignoreCase = true))) {
+                return primaryKey
+            }
+            val poolMatch = ApiPoolManager.getAllEndpoints(context)
+                .firstOrNull { it.baseUrl.contains("googleapis", ignoreCase = true) && it.apiKey.isNotBlank() }
+            return poolMatch?.apiKey?.trim().orEmpty().ifBlank { primaryKey }
         }
 
         fun findWorkingGenerateContentModel(apiKey: String): String? {
             cachedWorkingModel?.let { return it }
             return try {
-                val host = "generativelanguage" + ".googleapis.com"
-                val conn = (URL("https://$host/v1beta/models?key=$apiKey").openConnection() as HttpURLConnection).apply {
+                val conn = (URL("https://$GEMINI_HOST/v1beta/models?key=$apiKey").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8000
                     readTimeout = 12000
@@ -92,9 +101,152 @@ class LlmClient(
                 null
             }
         }
-    }
 
-    // Chat orchestration
+        fun runGroundedSearch(
+            context: Context,
+            query: String,
+            screenContext: String = "",
+            includeHistory: Boolean = false
+        ): Pair<Boolean, String> {
+            val key = resolveGeminiKey(context)
+            if (key.isBlank()) {
+                return false to "No Gemini API key found. Open Settings > API Pool and tap Save."
+            }
+            val savedModel = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+                .getString("model", DEFAULT_MODEL)
+                .orEmpty()
+                .trim()
+                .removePrefix("models/")
+                .ifBlank { DEFAULT_MODEL }
+
+            val queue = mutableListOf<String>()
+            cachedWorkingModel?.let { queue.add(it) }
+            queue.add(savedModel)
+            queue.add("gemini-2.5-flash")
+            queue.add("gemini-2.5-flash-lite")
+
+            val tried = mutableSetOf<String>()
+            var discoveredAdded = false
+            var lastErr = "Web search failed."
+
+            val sysText = buildString {
+                append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
+                append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish. ")
+                append("If comparing products, list price, key specs, pros, cons, and best pick.")
+                if (screenContext.isNotBlank()) {
+                    append(" Screen snapshot: ")
+                    append(screenContext)
+                }
+            }
+
+            while (queue.isNotEmpty()) {
+                val candidateModel = queue.removeAt(0).trim().removePrefix("models/")
+                if (candidateModel.isEmpty() || !tried.add(candidateModel)) continue
+
+                for (withSearchTool in listOf(true, false)) {
+                    val contents = JSONArray()
+                    if (includeHistory) {
+                        for ((role, msg) in chatHistory.takeLast(6)) {
+                            contents.put(
+                                JSONObject()
+                                    .put("role", if (role == "user") "user" else "model")
+                                    .put("parts", JSONArray().put(JSONObject().put("text", msg)))
+                            )
+                        }
+                    }
+                    contents.put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("parts", JSONArray().put(JSONObject().put("text", query)))
+                    )
+
+                    val body = JSONObject()
+                        .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
+                        .put("contents", contents)
+                    if (withSearchTool) {
+                        body.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
+                    }
+
+                    val endpoint = "https://$GEMINI_HOST/v1beta/models/$candidateModel:generateContent?key=$key"
+                    val (code, raw) = postJsonStatic(endpoint, body.toString(), null)
+                    if (code in 200..299) {
+                        cachedWorkingModel = candidateModel
+                        val reply = extractGeminiTextAndSourcesStatic(raw)
+                        if (reply.isNotBlank()) return true to reply
+                    }
+                    val msg = parseApiErrorMessageStatic(raw)
+                    lastErr = "HTTP $code ($candidateModel${if (withSearchTool) "+search" else ""})${if (msg.isNotBlank()) ": $msg" else ""}"
+                    if (code == 404) break
+                }
+
+                if (!discoveredAdded) {
+                    discoveredAdded = true
+                    findWorkingGenerateContentModel(key)?.let { found ->
+                        if (!tried.contains(found)) queue.add(0, found)
+                    }
+                }
+            }
+            return false to lastErr
+        }
+
+        private fun postJsonStatic(url: String, payload: String, authHeader: String?): Pair<Int, String> {
+            return try {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json")
+                    if (!authHeader.isNullOrBlank()) {
+                        setRequestProperty("Authorization", authHeader)
+                    }
+                    connectTimeout = 10000
+                    readTimeout = 25000
+                    doOutput = true
+                }
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                code to raw
+            } catch (e: Exception) {
+                0 to (e.message ?: "network error")
+            }
+        }
+
+        private fun extractGeminiTextAndSourcesStatic(raw: String): String {
+            return try {
+                val candidate = JSONObject(raw).optJSONArray("candidates")?.optJSONObject(0) ?: return ""
+                val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+                val text = buildString {
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            append(parts.optJSONObject(i)?.optString("text").orEmpty())
+                        }
+                    }
+                }.trim()
+                val chunks = candidate.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
+                val urls = mutableListOf()
+                if (chunks != null) {
+                    for (i in 0 until chunks.length()) {
+                        val uri = chunks.optJSONObject(i)?.optJSONObject("web")?.optString("uri").orEmpty()
+                        if (uri.isNotBlank() && !urls.contains(uri) && urls.size < 4) urls.add(uri)
+                    }
+                }
+                if (urls.isEmpty()) text else "$text\nSources: ${urls.joinToString(" ")}"
+            } catch (ignored: Exception) {
+                ""
+            }
+        }
+
+        private fun parseApiErrorMessageStatic(raw: String): String {
+            return try {
+                val root = JSONObject(raw)
+                root.optJSONObject("error")?.optString("message")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: root.optJSONArray("error")?.optJSONObject(0)?.optJSONObject("error")?.optString("message").orEmpty()
+            } catch (ignored: Exception) {
+                raw.take(160)
+            }
+        }
+    }
 
     suspend fun chatWithTools(
         context: Context,
@@ -106,13 +258,12 @@ class LlmClient(
             .map { Triple(it.baseUrl, it.apiKey, it.model) }
             .ifEmpty { listOf(Triple(baseUrl, apiKey, model)) }
         var lastError = "No API key configured. Open Settings > API Pool."
-
         for ((epUrl, epKey, epModel) in pool) {
             val key = epKey.trim()
             if (key.isBlank()) continue
             val cleanModel = epModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
             val result = if (epUrl.contains("googleapis", ignoreCase = true) || epUrl.isBlank()) {
-                callGeminiNative(key, cleanModel, userText, screenContext)
+                runGroundedSearch(context, userText, screenContext, includeHistory = true)
             } else {
                 callOpenAiCompatible(epUrl, key, cleanModel, userText, screenContext)
             }
@@ -125,74 +276,6 @@ class LlmClient(
             lastError = result.second
         }
         lastError
-    }
-
-    // Provider calls
-
-    private fun callGeminiNative(
-        key: String,
-        cleanModel: String,
-        userText: String,
-        screenContext: String
-    ): Pair<Boolean, String> {
-        val host = "generativelanguage" + ".googleapis.com"
-        val queue = mutableListOf<String>()
-        cachedWorkingModel?.let { queue.add(it) }
-        queue.add(cleanModel)
-        queue.add("gemini-2.5-flash")
-        queue.add("gemini-2.5-flash-lite")
-        queue.add("gemini-2.0-flash")
-
-        val tried = mutableSetOf<String>()
-        var discoveredAdded = false
-        var lastErr = "API error 404"
-
-        while (queue.isNotEmpty()) {
-            val candidateModel = queue.removeAt(0).trim().removePrefix("models/")
-            if (candidateModel.isEmpty() || !tried.add(candidateModel)) continue
-
-            val endpoint = "https://$host/v1beta/models/$candidateModel:generateContent?key=$key"
-            val contents = JSONArray()
-            val sysText = "You are Maple, a concise Android assistant in the Philippines. " +
-                "Answer clearly in English, Tagalog, or Taglish. " +
-                "Screen snapshot: $screenContext"
-
-            for ((role, msg) in chatHistory.takeLast(6)) {
-                contents.put(
-                    JSONObject()
-                        .put("role", if (role == "user") "user" else "model")
-                        .put("parts", JSONArray().put(JSONObject().put("text", msg)))
-                )
-            }
-            contents.put(
-                JSONObject()
-                    .put("role", "user")
-                    .put("parts", JSONArray().put(JSONObject().put("text", userText)))
-            )
-
-            val body = JSONObject()
-                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
-                .put("contents", contents)
-                .put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
-
-            val (code, raw) = postJson(endpoint, body.toString(), null)
-            if (code in 200..299) {
-                cachedWorkingModel = candidateModel
-                val reply = extractGeminiTextAndSources(raw)
-                if (reply.isNotBlank()) return true to reply
-            }
-            val msg = parseApiErrorMessage(raw)
-            lastErr = "API error $code ($candidateModel)${if (msg.isNotBlank()) ": $msg" else ""}"
-            if (code == 404 && !discoveredAdded) {
-                discoveredAdded = true
-                findWorkingGenerateContentModel(key)?.let { found ->
-                    if (!tried.contains(found)) queue.add(0, found)
-                }
-            } else if (code != 404) {
-                return false to lastErr
-            }
-        }
-        return false to lastErr
     }
 
     private fun callOpenAiCompatible(
@@ -210,7 +293,7 @@ class LlmClient(
         val body = JSONObject()
             .put("model", cleanModel)
             .put("messages", msgs)
-        val (code, raw) = postJson(endpoint, body.toString(), "Bearer $key")
+        val (code, raw) = postJsonStatic(endpoint, body.toString(), "Bearer $key")
         if (code in 200..299) {
             val text = try {
                 JSONObject(raw)
@@ -225,67 +308,7 @@ class LlmClient(
             }
             if (text.isNotBlank()) return true to text
         }
-        val msg = parseApiErrorMessage(raw)
+        val msg = parseApiErrorMessageStatic(raw)
         return false to "API error $code ($endpoint)${if (msg.isNotBlank()) ": $msg" else ""}"
-    }
-
-    // HTTP & response parsing
-
-    private fun postJson(url: String, payload: String, authHeader: String?): Pair<Int, String> {
-        return try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json")
-                if (!authHeader.isNullOrBlank()) {
-                    setRequestProperty("Authorization", authHeader)
-                }
-                connectTimeout = 10000
-                readTimeout = 25000
-                doOutput = true
-            }
-            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            code to raw
-        } catch (e: Exception) {
-            0 to (e.message ?: "network error")
-        }
-    }
-
-    private fun extractGeminiTextAndSources(raw: String): String {
-        return try {
-            val candidate = JSONObject(raw).optJSONArray("candidates")?.optJSONObject(0) ?: return ""
-            val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
-            val text = buildString {
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        append(parts.optJSONObject(i)?.optString("text").orEmpty())
-                    }
-                }
-            }.trim()
-            val chunks = candidate.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")
-            val urls = mutableListOf<String>()
-            if (chunks != null) {
-                for (i in 0 until chunks.length()) {
-                    val uri = chunks.optJSONObject(i)?.optJSONObject("web")?.optString("uri").orEmpty()
-                    if (uri.isNotBlank() && !urls.contains(uri) && urls.size < 4) urls.add(uri)
-                }
-            }
-            if (urls.isEmpty()) text else "$text\nSources: ${urls.joinToString(" ")}"
-        } catch (ignored: Exception) {
-            ""
-        }
-    }
-
-    private fun parseApiErrorMessage(raw: String): String {
-        return try {
-            val root = JSONObject(raw)
-            root.optJSONObject("error")?.optString("message")
-                ?.takeIf { it.isNotBlank() }
-                ?: root.optJSONArray("error")?.optJSONObject(0)?.optJSONObject("error")?.optString("message").orEmpty()
-        } catch (ignored: Exception) {
-            raw.take(140)
-        }
     }
 }
