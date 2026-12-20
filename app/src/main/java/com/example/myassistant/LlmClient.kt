@@ -4,6 +4,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -138,7 +141,7 @@ class LlmClient(
             val sysText = buildString {
                 append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
                 append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish. ")
-                append("If comparing products, list price, key specs, pros, cons, and best pick.")
+                append("If comparing 2 or more items, include a clear side-by-side table of PHP prices, specs, pros, cons, and best pick.")
                 if (screenContext.isNotBlank()) {
                     append(" Screen snapshot: ")
                     append(screenContext)
@@ -193,6 +196,61 @@ class LlmClient(
                 }
             }
             return false to lastErr
+        }
+
+        // Comparison & multi-agent research
+
+        fun extractComparisonItems(query: String): List<String> {
+            val cleaned = query
+                .replace(Regex("(?i)^\\s*(compare|ikumpara|pagkumparahin|difference between|which is better)\\s+"), "")
+                .replace(Regex("(?i)\\b(specs?|prices?|presyo|reviews?|pros|cons|features?|details?|philippines|php|in)\\b"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val parts = cleaned
+                .split(Regex("(?i)\\s+(?:vs\\.?|versus|compared to|or|and|at)\\s+|\\s*,\\s*"))
+                .map { it.trim().trim('?', '.', ':', ';') }
+                .filter { it.length >= 2 }
+                .distinctBy { it.lowercase() }
+            return if (parts.size >= 2) parts.take(4) else emptyList()
+        }
+
+        suspend fun runMultiAgentCompare(
+            context: Context,
+            query: String,
+            explicitItems: List<String> = emptyList()
+        ): Pair<Boolean, String> = coroutineScope {
+            val items = (if (explicitItems.size >= 2) explicitItems else extractComparisonItems(query))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .take(4)
+
+            if (items.size < 2) {
+                return@coroutineScope runGroundedSearch(context, query)
+            }
+
+            val agentReports = items.mapIndexed { idx, item ->
+                async(Dispatchers.IO) {
+                    val researchPrompt = "Research Agent ${idx + 1}: Find accurate current details for \"$item\" in the Philippines. " +
+                        "Include: (1) current price range in PHP (SRP and street price), (2) key specifications, " +
+                        "(3) top 3 strengths, (4) top 3 weaknesses, and (5) availability/warranty notes."
+                    val (ok, data) = runGroundedSearch(context, researchPrompt)
+                    item to (if (ok) data else "Lookup note: $data")
+                }
+            }.awaitAll()
+
+            val mergedEvidence = buildString {
+                append("Original request: ").append(query).append("\n\n")
+                for ((name, report) in agentReports) {
+                    append("=== AGENT FINDINGS: ").append(name).append(" ===\n")
+                    append(report).append("\n\n")
+                }
+                append("Synthesize all agent reports into a crisp comparison:\n")
+                append("1. Markdown side-by-side table comparing Price (PHP), Key Specs, Strengths, and Weaknesses.\n")
+                append("2. Notable extras (maintenance, warranty, resale, or ecosystem).\n")
+                append("3. Best pick by priority (budget, daily use, top performance).")
+            }
+
+            runGroundedSearch(context, mergedEvidence)
         }
 
         // HTTP & response parsing
@@ -266,6 +324,25 @@ class LlmClient(
         screenContext: String,
         onToolCall: suspend (String, String) -> String
     ): String = withContext(Dispatchers.IO) {
+        val detectedCompare = extractComparisonItems(userText)
+        val wantsCompare = detectedCompare.size >= 2 && (
+            userText.contains("compare", ignoreCase = true) ||
+                userText.contains("vs", ignoreCase = true) ||
+                userText.contains("versus", ignoreCase = true) ||
+                userText.contains("kumpara", ignoreCase = true) ||
+                userText.contains("spec", ignoreCase = true) ||
+                userText.contains("price", ignoreCase = true) ||
+                userText.contains("presyo", ignoreCase = true)
+            )
+        if (wantsCompare) {
+            val (ok, compared) = runMultiAgentCompare(context, userText, detectedCompare)
+            if (ok) {
+                chatHistory.add("user" to userText)
+                chatHistory.add("model" to compared)
+                while (chatHistory.size > 12) chatHistory.removeAt(0)
+                return@withContext compared
+            }
+        }
         val pool = ApiPoolManager.getAllEndpoints(context)
             .map { Triple(it.baseUrl, it.apiKey, it.model) }
             .ifEmpty { listOf(Triple(baseUrl, apiKey, model)) }
