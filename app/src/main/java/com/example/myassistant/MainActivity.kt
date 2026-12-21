@@ -306,6 +306,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
+
                         if (messages.isEmpty()) {
                             Column(
                                 modifier = Modifier
@@ -370,6 +371,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
+
                         AnimatedVisibility(visible = messages.isNotEmpty() && (isGenerating || ChatUiBridge.isResponding)) {
                             Box(
                                 modifier = Modifier
@@ -385,6 +387,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 )
                             }
                         }
+
                         attachedPhoto?.let { thumb ->
                             Row(
                                 modifier = Modifier
@@ -420,6 +423,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -486,6 +490,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         }
                     }
+
                     activeVideoUrl?.let { videoUrl ->
                         AlertDialog(
                             onDismissRequest = { activeVideoUrl = null },
@@ -511,6 +516,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         )
                     }
+
                     if (showControlsSheet) {
                         ControlsDialog(
                             currentWakeWord = currentWakeWord,
@@ -576,6 +582,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showControlsSheet = false }
                         )
                     }
+
                     if (showHudCustomDialog) {
                         HudCustomizeDialog(
                             currentPalette = hudPalette,
