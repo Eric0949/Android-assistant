@@ -20,8 +20,6 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -473,7 +471,6 @@ class FloatingAssistantService : Service() {
     private var isCompactOverlay = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var focusRequest: AudioFocusRequest? = null
     private var mediaSession: MediaSession? = null
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
@@ -587,9 +584,9 @@ class FloatingAssistantService : Service() {
                 val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().trim().ifEmpty { "Messenger" }
                 if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
                     val prompt = if (StyleMemoryStore.isAutoReplyEnabled(this)) {
-                        "New $appName message from sender: msg. First call open_and_read_chat with app_name appName and sender sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content, and briefly tell me what you sent."
+                        "New $appName message from $sender: $msg. Call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content. Do not speak or announce the sent reply."
                     } else {
-                        "Announce this new $appName message from sender: msg, and ask if I want to reply."
+                        "Announce this new $appName message from $sender: $msg, and ask if I want to reply."
                     }
                     if (liveSessionActive) {
                         liveClient?.sendClientText(prompt)
@@ -1069,13 +1066,8 @@ class FloatingAssistantService : Service() {
             mainHandler.postDelayed({ listenForWakeWord() }, 3000L)
             return
         }
-        if (isBluetoothMusicPlaying()) {
-            releaseSpeechRecognizer()
-            mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
-            return
-        }
         mainHandler.post {
-            if (isDestroying || liveSessionActive || isSleeping || isBluetoothMusicPlaying()) return@post
+            if (isDestroying || liveSessionActive || isSleeping) return@post
             try {
                 if (speechRecognizer == null) recreateSpeechRecognizer()
                 val locale = ConversationManager.getLocale(this@FloatingAssistantService)
@@ -1380,7 +1372,7 @@ class FloatingAssistantService : Service() {
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -1475,98 +1467,24 @@ class FloatingAssistantService : Service() {
         return (rms * 4.2f).coerceIn(0f, 1f)
     }
 
-    private fun isBluetoothMusicPlaying(): Boolean {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (!am.isMusicActive) return false
-        val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        return devices.any {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-        }
-    }
-
     private fun requestDuckFocus() {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .build()
-            focusRequest = req
-            am.requestAudioFocus(req)
-        } else {
-            @Suppress("DEPRECATION")
-            am.requestAudioFocus(
-                null,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
-            )
-        }
+        // Intentionally do not request audio focus so music plays uninterrupted at full volume.
     }
 
     private fun releaseDuckFocus() {
-        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            focusRequest?.let { am.abandonAudioFocusRequest(it) }
-            focusRequest = null
-        } else {
-            @Suppress("DEPRECATION")
-            am.abandonAudioFocus(null)
-        }
+        // Nothing to abandon because no audio focus was requested.
     }
 
     private fun routeBluetoothMic(enable: Boolean) {
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (enable) {
-                if (isBluetoothMusicPlaying()) {
-                    btScoRouted = false
-                    return
-                }
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val btDevice = am.availableCommunicationDevices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                    }
-                    if (btDevice != null) {
-                        am.setCommunicationDevice(btDevice)
-                        btScoRouted = true
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    if (am.isBluetoothScoAvailableOffCall) {
-                        am.startBluetoothSco()
-                        am.isBluetoothScoOn = true
-                        btScoRouted = true
-                    }
-                }
-            } else if (btScoRouted) {
-                btScoRouted = false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    am.clearCommunicationDevice()
-                } else {
-                    @Suppress("DEPRECATION")
-                    am.isBluetoothScoOn = false
-                    @Suppress("DEPRECATION")
-                    am.stopBluetoothSco()
-                }
-                am.mode = AudioManager.MODE_NORMAL
-            }
-        } catch (ignored: Exception) {
-        }
+        // Keep AudioManager in normal A2DP media mode so Bluetooth music stays uninterrupted.
+        btScoRouted = false
     }
 
     // --- Headset MediaSession ---
 
     private fun syncMediaSessionWithPlayback() {
         try {
-            val shouldOwnButtons = liveSessionActive || !isBluetoothMusicPlaying()
-            mediaSession?.isActive = shouldOwnButtons
+            mediaSession?.isActive = liveSessionActive
         } catch (ignored: Exception) {
         }
     }
@@ -1594,30 +1512,30 @@ class FloatingAssistantService : Service() {
             session.setMediaButtonReceiver(mediaBtnPending)
             session.setCallback(object : MediaSession.Callback() {
                 override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                    if (isBluetoothMusicPlaying() && !liveSessionActive) {
+                    if (!liveSessionActive) {
                         return false
                     }
                     return handleHeadsetKeyIntent(mediaButtonIntent)
                 }
                 override fun onPlay() {
-                    if (!isBluetoothMusicPlaying() || liveSessionActive) {
+                    if (liveSessionActive) {
                         registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
                     }
                 }
                 override fun onPause() {
-                    if (!isBluetoothMusicPlaying() || liveSessionActive) {
+                    if (liveSessionActive) {
                         registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
                     }
                 }
             })
-            session.isActive = !isBluetoothMusicPlaying()
+            session.isActive = false
             mediaSession = session
         } catch (ignored: Exception) {
         }
     }
 
     private fun handleHeadsetKeyIntent(intent: Intent): Boolean {
-        if (isBluetoothMusicPlaying() && !liveSessionActive) {
+        if (!liveSessionActive) {
             return false
         }
         val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1693,3 +1611,4 @@ class FloatingAssistantService : Service() {
         }
     }
 }
+```[cite: 13]    
