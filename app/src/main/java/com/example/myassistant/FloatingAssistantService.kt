@@ -488,6 +488,8 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var liveConnected = false
     @Volatile
+    private var continuousConversation = false
+    @Volatile
     private var isSleeping = false
     @Volatile
     private var isStandby = false
@@ -520,6 +522,7 @@ class FloatingAssistantService : Service() {
         isRunning = true
         isStandby = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
             .getBoolean(KEY_IS_STANDBY, false)
+        continuousConversation = false
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         try {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -531,9 +534,9 @@ class FloatingAssistantService : Service() {
         createNotificationChannel()
         val wakeWord = ConversationManager.getWakeWord(this)
         val initialText = if (isStandby) {
-            "Standby (silent & hidden) — say $wakeWord"
+            "Silent mode — say $wakeWord to resume"
         } else {
-            "Say $wakeWord (yields to active Bluetooth music)"
+            "Say $wakeWord once for continuous chat"
         }
         val notif = buildNotification(initialText)
         try {
@@ -570,7 +573,7 @@ class FloatingAssistantService : Service() {
             }
             ACTION_START_LIVE -> {
                 if (liveSessionActive) {
-                    stopLiveSession()
+                    enterStandbyMode()
                 } else {
                     isStandby = false
                     saveStandbyState(false)
@@ -584,9 +587,9 @@ class FloatingAssistantService : Service() {
                 val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().trim().ifEmpty { "Messenger" }
                 if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
                     val prompt = if (StyleMemoryStore.isAutoReplyEnabled(this)) {
-                        "New $appName message from $sender: $msg. First call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content, and briefly tell me what you sent."
+                        "New $appName message from sender: msg. First call open_and_read_chat with app_name appName and sender sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content, and briefly tell me what you sent."
                     } else {
-                        "Announce this new $appName message from $sender: $msg, and ask if I want to reply."
+                        "Announce this new $appName message from sender: msg, and ask if I want to reply."
                     }
                     if (liveSessionActive) {
                         liveClient?.sendClientText(prompt)
@@ -683,8 +686,9 @@ class FloatingAssistantService : Service() {
         val wakeWord = ConversationManager.getWakeWord(this)
         val status = when {
             isSleeping -> "Sleeping — tap Wake in notification"
-            isStandby -> "Standby (silent & hidden) — say $wakeWord"
-            else -> "Say $wakeWord (yields to active Bluetooth music)"
+            isStandby -> "Silent mode — say $wakeWord to resume"
+            continuousConversation -> "Continuous chat active (say quiet to silence)"
+            else -> "Say $wakeWord once for continuous chat"
         }
         try {
             getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(status))
@@ -829,7 +833,7 @@ class FloatingAssistantService : Service() {
                         snapBubbleToX(view, lp, targetX)
                     } else {
                         if (liveSessionActive) {
-                            stopLiveSession()
+                            enterStandbyMode()
                         } else {
                             startLiveSession("")
                         }
@@ -936,27 +940,22 @@ class FloatingAssistantService : Service() {
     private fun isStandbyCommand(text: String): Boolean {
         val lower = text.trim().lowercase()
         val phrases = listOf(
-            "standby mode", "enter standby", "go on standby",
-            "silent mode", "quiet mode", "tahimik muna"
+            "silent mode", "quiet mode", "standby mode",
+            "enter standby", "go on standby", "go quiet",
+            "be quiet", "stay silent", "tahimik muna", "tahimik"
         )
-        return lower == "standby" || phrases.any { lower.contains(it) }
-    }
-
-    private fun isExitStandbyCommand(candidates: List<String>): Boolean {
-        val phrases = listOf("exit standby", "standby off", "active mode", "leave standby")
-        return candidates.any { raw ->
-            val lower = raw.trim().lowercase()
+        return lower == "quiet" || lower == "silent" || lower == "standby" ||
             phrases.any { lower.contains(it) }
-        }
     }
 
     private fun enterStandbyMode() {
         isStandby = true
         isSleeping = false
+        continuousConversation = false
         returnToStandbyAfterTurn = false
         saveStandbyState(true)
         if (liveSessionActive) {
-            stopLiveSession()
+            stopLiveSession(unexpectedClose = false)
         }
         AIAvatar.setState("idle")
         setHudMode(HudMode.HIDDEN)
@@ -966,6 +965,7 @@ class FloatingAssistantService : Service() {
 
     private fun exitStandbyMode(startLiveNow: Boolean = false, initialPrompt: String = "") {
         isStandby = false
+        continuousConversation = true
         saveStandbyState(false)
         refreshNotification()
         if (startLiveNow) {
@@ -996,10 +996,11 @@ class FloatingAssistantService : Service() {
     private fun enterSleepMode() {
         isSleeping = true
         isStandby = false
+        continuousConversation = false
         returnToStandbyAfterTurn = false
         saveStandbyState(false)
         if (liveSessionActive) {
-            stopLiveSession()
+            stopLiveSession(unexpectedClose = false)
         }
         AIAvatar.setState("idle")
         setHudMode(HudMode.HIDDEN)
@@ -1148,16 +1149,13 @@ class FloatingAssistantService : Service() {
         val wake = ConversationManager.getWakeWord(this)
         if (isSleeping) {
             if (isWakeFromSleepCommand(candidates, wake)) {
+                continuousConversation = true
                 exitSleepMode(startLiveNow = true)
             }
             return
         }
+        // Strict silent/quiet mode: ONLY the wake word ("Maple") cancels it
         if (isStandby) {
-            if (isExitStandbyCommand(candidates)) {
-                returnToStandbyAfterTurn = false
-                exitStandbyMode(startLiveNow = true)
-                return
-            }
             val wakeHit = matchesWakeWordAccurate(candidates, wake)
             if (wakeHit == null) {
                 setHudMode(HudMode.HIDDEN)
@@ -1175,17 +1173,33 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val remainder = ConversationManager.stripWakeWord(wakeHit, wake)
-                returnToStandbyAfterTurn = true
+                returnToStandbyAfterTurn = false
                 exitStandbyMode(startLiveNow = true, initialPrompt = remainder)
             }
             return
         }
-        if (isStandbyCommand(first)) {
+        if (candidates.any { isStandbyCommand(it) }) {
             enterStandbyMode()
             return
         }
         if (isSleepCommand(first)) {
             enterSleepMode()
+            return
+        }
+        // Continuous conversation: once active, no wake word is required for follow-ups
+        if (continuousConversation) {
+            serviceScope.launch {
+                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                    this@FloatingAssistantService,
+                    spokenTranscript = first
+                )
+                if (!isOwner) {
+                    listenForWakeWord()
+                    return@launch
+                }
+                val cleaned = ConversationManager.stripWakeWord(first, wake).ifBlank { first }
+                startLiveSession(cleaned)
+            }
             return
         }
         val matched = matchesWakeWordAccurate(candidates, wake)
@@ -1203,6 +1217,7 @@ class FloatingAssistantService : Service() {
                 listenForWakeWord()
                 return@launch
             }
+            continuousConversation = true
             val remainder = ConversationManager.stripWakeWord(matched, wake)
             startLiveSession(remainder)
         }
@@ -1214,6 +1229,7 @@ class FloatingAssistantService : Service() {
         if (isDestroying || liveSessionActive) return
         isSleeping = false
         isStandby = false
+        continuousConversation = true
         val apiKey = resolveGeminiApiKey()
         if (!LlmClient.isOnline(this) || apiKey.isBlank()) {
             setHudMode(HudMode.HIDDEN)
@@ -1224,6 +1240,7 @@ class FloatingAssistantService : Service() {
         liveSessionActive = true
         liveConnected = false
         modelSpeaking = false
+        refreshNotification()
         syncMediaSessionWithPlayback()
         releaseSpeechRecognizer()
         AIAvatar.setState("thinking")
@@ -1277,7 +1294,7 @@ class FloatingAssistantService : Service() {
                 } else if (isSleepCommand(text)) {
                     mainHandler.post { enterSleepMode() }
                 } else if (ConversationManager.isStopPhrase(text)) {
-                    mainHandler.post { stopLiveSession() }
+                    mainHandler.post { enterStandbyMode() }
                 } else if (liveSessionActive) {
                     setHudMode(
                         if (modelSpeaking) HudMode.RESPONDING else HudMode.LISTENING,
@@ -1330,6 +1347,7 @@ class FloatingAssistantService : Service() {
         AIAvatar.setState("idle")
         if (goBackToStandby) {
             isStandby = true
+            continuousConversation = false
             saveStandbyState(true)
             refreshNotification()
         }
@@ -1647,12 +1665,15 @@ class FloatingAssistantService : Service() {
 
     private fun triggerWakeFromHeadsetDoublePress() {
         when {
-            isSleeping -> exitSleepMode(startLiveNow = true)
+            isSleeping -> {
+                continuousConversation = true
+                exitSleepMode(startLiveNow = true)
+            }
             isStandby -> {
-                returnToStandbyAfterTurn = true
+                returnToStandbyAfterTurn = false
                 exitStandbyMode(startLiveNow = true)
             }
-            liveSessionActive -> stopLiveSession()
+            liveSessionActive -> enterStandbyMode()
             else -> startLiveSession("")
         }
     }
