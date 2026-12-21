@@ -99,8 +99,6 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-// HUD style store
-
 object HudStyleStore {
     private const val PREFS = "maple_hud_prefs"
     private const val KEY_PALETTE = "hud_palette"
@@ -150,8 +148,6 @@ object HudStyleStore {
     }
 }
 
-// Activity
-
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private lateinit var speechRecognizer: SpeechRecognizer
     private lateinit var tts: TextToSpeech
@@ -166,6 +162,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private var showControlsSheet by mutableStateOf(false)
     private var showHudCustomDialog by mutableStateOf(false)
+    private var showWebAiDialog by mutableStateOf(false)
+    private var showUiAgentDialog by mutableStateOf(false)
     private var showApiDialog by mutableStateOf(false)
     private var showSafetyDialog by mutableStateOf(false)
     private var showWakeDialog by mutableStateOf(false)
@@ -333,7 +331,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Multi-agent search, photo analysis/editing, image & video generation.",
+                                    text = "Web AI URL Bridge, dedicated UI agent, photo analysis/editing, image & video.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = themeColors.onSurfaceVariant
                                 )
@@ -552,6 +550,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 currentLocale = next
                             },
                             onOpenHudCustom = { showControlsSheet = false; showHudCustomDialog = true },
+                            onOpenWebAi = { showControlsSheet = false; showWebAiDialog = true },
+                            onOpenUiAgent = { showControlsSheet = false; showUiAgentDialog = true },
                             onOpenApi = { showControlsSheet = false; showApiDialog = true },
                             onOpenWake = { showControlsSheet = false; showWakeDialog = true },
                             onOpenMemory = { showControlsSheet = false; showMemoryDialog = true },
@@ -591,6 +591,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showHudCustomDialog = false }
                         )
                     }
+                    if (showWebAiDialog) WebAiBrowserDialog { showWebAiDialog = false }
+                    if (showUiAgentDialog) UiAgentDialog { showUiAgentDialog = false }
                     if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
                     if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
                     if (showWakeDialog) {
@@ -610,34 +612,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
         }
     }
-
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            tts.language = Locale.US
-            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String?) {
-                    ChatUiBridge.setResponding(true)
-                }
-
-                override fun onDone(id: String?) {
-                    ChatUiBridge.setResponding(false)
-                }
-
-                @Deprecated("Deprecated")
-                override fun onError(id: String?) {
-                    ChatUiBridge.setResponding(false)
-                }
-            })
-        }
-    }
-
-    override fun onDestroy() {
-        speechRecognizer.destroy()
-        tts.shutdown()
-        super.onDestroy()
-    }
-
-    // Prompt routing & helpers
 
     private fun appendAssistantMessage(
         text: String,
@@ -695,6 +669,19 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         isGenerating = true
         val currentPhoto = attachedPhoto ?: RichMediaHelper.pendingPhotoBitmap
         lifecycleScope.launch {
+            val webCfg = WebAiBridge.loadConfig(this@MainActivity)
+            if (webCfg.enabled && !RichMediaHelper.isVideoGenerationPrompt(text)) {
+                val jpegBytes = currentPhoto?.let { bitmapToUploadJpeg(it) }
+                val (ok, webReply) = WebAiBridge.askWebsiteAgent(
+                    context = this@MainActivity,
+                    prompt = text,
+                    jpegBytes = jpegBytes
+                )
+                val cards = if (ok) RichMediaHelper.extractLinksFromReply(text, webReply) else emptyList()
+                isGenerating = false
+                appendAssistantMessage(webReply, links = cards)
+                return@launch
+            }
             when {
                 RichMediaHelper.isVideoGenerationPrompt(text) -> {
                     val (videoUri, caption) = RichMediaHelper.generateShortVideo(this@MainActivity, text)
@@ -733,12 +720,34 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     val apps = AppIntents.listInstalledAppNames(this@MainActivity)
                     val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60)
                         ?: "Accessibility inactive."
-                    val reply = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(
-                        this@MainActivity,
-                        text,
-                        "$screen | Installed apps: $apps"
-                    ) { t, a ->
-                        ToolExecutor.executeTool(this@MainActivity, t, a)
+                    val screenContext = "$screen | Installed apps: $apps"
+                    val uiAgent = UiAgentStore.load(this@MainActivity)
+                    val reply = if (uiAgent.enabled) {
+                        val (ok, agentText) = UiAgentStore.runUiAgent(
+                            this@MainActivity,
+                            text,
+                            screenContext
+                        )
+                        if (ok) {
+                            agentText
+                        } else {
+                            val fallback = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(
+                                this@MainActivity,
+                                text,
+                                screenContext
+                            ) { t, a ->
+                                ToolExecutor.executeTool(this@MainActivity, t, a)
+                            }
+                            "$agentText\n\nFallback:\n$fallback"
+                        }
+                    } else {
+                        LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(
+                            this@MainActivity,
+                            text,
+                            screenContext
+                        ) { t, a ->
+                            ToolExecutor.executeTool(this@MainActivity, t, a)
+                        }
                     }
                     val cards = RichMediaHelper.extractLinksFromReply(text, reply)
                     isGenerating = false
@@ -803,9 +812,33 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         })
         speechRecognizer.startListening(intent)
     }
-}
 
-// Composables
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            tts.language = Locale.US
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {
+                    ChatUiBridge.setResponding(true)
+                }
+
+                override fun onDone(id: String?) {
+                    ChatUiBridge.setResponding(false)
+                }
+
+                @Deprecated("Deprecated")
+                override fun onError(id: String?) {
+                    ChatUiBridge.setResponding(false)
+                }
+            })
+        }
+    }
+
+    override fun onDestroy() {
+        speechRecognizer.destroy()
+        tts.shutdown()
+        super.onDestroy()
+    }
+}
 
 @Composable
 private fun UltronCustomHologram(
@@ -967,6 +1000,48 @@ private fun UltronCustomHologram(
 }
 
 @Composable
+private fun HudCustomizeDialog(
+    currentPalette: String,
+    currentDisplay: String,
+    onSelectPalette: (String) -> Unit,
+    onSelectDisplay: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Customize Ultron HUD") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Color Theme", style = MaterialTheme.typography.titleSmall)
+                HudStyleStore.palettes.forEach { pal ->
+                    val selected = pal == currentPalette
+                    OutlinedButton(
+                        onClick = { onSelectPalette(pal) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "$pal (Active)" else pal)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("HUD Display Style", style = MaterialTheme.typography.titleSmall)
+                HudStyleStore.displays.forEach { disp ->
+                    val selected = disp == currentDisplay
+                    OutlinedButton(
+                        onClick = { onSelectDisplay(disp) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "$disp (Active)" else disp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
 private fun StarterChip(text: String, accentColor: Color, onClick: (String) -> Unit) {
     Surface(
         modifier = Modifier
@@ -1069,50 +1144,6 @@ private fun ChatBubbleRow(
     }
 }
 
-// Dialogs
-
-@Composable
-private fun HudCustomizeDialog(
-    currentPalette: String,
-    currentDisplay: String,
-    onSelectPalette: (String) -> Unit,
-    onSelectDisplay: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Customize Ultron HUD") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Color Theme", style = MaterialTheme.typography.titleSmall)
-                HudStyleStore.palettes.forEach { pal ->
-                    val selected = pal == currentPalette
-                    OutlinedButton(
-                        onClick = { onSelectPalette(pal) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(if (selected) "$pal (Active)" else pal)
-                    }
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text("HUD Display Style", style = MaterialTheme.typography.titleSmall)
-                HudStyleStore.displays.forEach { disp ->
-                    val selected = disp == currentDisplay
-                    OutlinedButton(
-                        onClick = { onSelectDisplay(disp) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(if (selected) "$disp (Active)" else disp)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Done") }
-        }
-    )
-}
-
 @Composable
 private fun ControlsDialog(
     currentWakeWord: String,
@@ -1128,6 +1159,8 @@ private fun ControlsDialog(
     onToggleAutoReply: () -> Unit,
     onCycleLocale: () -> Unit,
     onOpenHudCustom: () -> Unit,
+    onOpenWebAi: () -> Unit,
+    onOpenUiAgent: () -> Unit,
     onOpenApi: () -> Unit,
     onOpenWake: () -> Unit,
     onOpenMemory: () -> Unit,
@@ -1149,6 +1182,12 @@ private fun ControlsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                OutlinedButton(onClick = onOpenWebAi, modifier = Modifier.fillMaxWidth()) {
+                    Text("Web AI URL Bridge (No API Key)")
+                }
+                OutlinedButton(onClick = onOpenUiAgent, modifier = Modifier.fillMaxWidth()) {
+                    Text("Dedicated UI Agent")
+                }
                 OutlinedButton(onClick = onOpenHudCustom, modifier = Modifier.fillMaxWidth()) {
                     Text("HUD Theme & Style ($hudPalette / $hudDisplay)")
                 }
@@ -1194,6 +1233,136 @@ private fun ControlsDialog(
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
+@Composable
+fun WebAiBrowserDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    val initial = remember { WebAiBridge.loadConfig(ctx) }
+    var enabled by remember { mutableStateOf(initial.enabled) }
+    var siteUrl by remember { mutableStateOf(initial.siteUrl) }
+    var summarize by remember { mutableStateOf(initial.summarizeReply) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Web AI URL Bridge (No API Key)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = { enabled = !enabled },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (enabled) "Bridge: ON" else "Bridge: OFF")
+                    }
+                    OutlinedButton(
+                        onClick = { summarize = !summarize },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (summarize) "Summary: ON" else "Summary: OFF")
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = siteUrl,
+                        onValueChange = { siteUrl = it },
+                        label = { Text("AI Website URL") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(onClick = {
+                        WebAiBridge.saveConfig(ctx, WebAiConfig(enabled, siteUrl, summarize))
+                        WebAiBridge.reloadConfiguredUrl(ctx)
+                    }) {
+                        Text("Load")
+                    }
+                }
+                AndroidView(
+                    factory = { c -> WebAiBridge.getOrCreateWebView(c) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                WebAiBridge.saveConfig(ctx, WebAiConfig(enabled, siteUrl, summarize))
+                onDismiss()
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+fun UiAgentDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    val initial = remember { UiAgentStore.load(ctx) }
+    var enabled by remember { mutableStateOf(initial.enabled) }
+    var label by remember { mutableStateOf(initial.label) }
+    var modelId by remember { mutableStateOf(initial.modelId) }
+    var baseUrl by remember { mutableStateOf(initial.baseUrl) }
+    var apiKey by remember { mutableStateOf(initial.apiKey) }
+    var systemPrompt by remember { mutableStateOf(initial.systemPrompt) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Dedicated UI Agent") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 400.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { enabled = !enabled },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (enabled) "UI Agent Override: ON" else "UI Agent Override: OFF")
+                }
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Display Name") }
+                )
+                OutlinedTextField(
+                    value = modelId,
+                    onValueChange = { modelId = it },
+                    label = { Text("Model ID (e.g. gemini-decision-1)") }
+                )
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    label = { Text("Optional Custom Base URL") }
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("Optional Separate API Key") }
+                )
+                OutlinedTextField(
+                    value = systemPrompt,
+                    onValueChange = { systemPrompt = it },
+                    label = { Text("Agent Instructions") },
+                    maxLines = 4
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                UiAgentStore.save(
+                    ctx,
+                    UiAgentConfig(enabled, label, baseUrl, apiKey, modelId, systemPrompt)
+                )
+                onDismiss()
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
     )
 }
 
