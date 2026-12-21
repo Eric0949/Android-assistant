@@ -3,6 +3,7 @@ package com.example.myassistant
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -83,6 +84,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -90,6 +94,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
@@ -149,7 +154,7 @@ object HudStyleStore {
 }
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
-    private lateinit var speechRecognizer: SpeechRecognizer
+    private var speechRecognizer: SpeechRecognizer? = null
     private lateinit var tts: TextToSpeech
 
     private val messages = ChatUiBridge.messages
@@ -161,6 +166,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var attachedPhoto by mutableStateOf<Bitmap?>(null)
 
     private var showControlsSheet by mutableStateOf(false)
+    private var showPersonaDialog by mutableStateOf(false)
     private var showHudCustomDialog by mutableStateOf(false)
     private var showWebAiDialog by mutableStateOf(false)
     private var showUiAgentDialog by mutableStateOf(false)
@@ -174,6 +180,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var currentLocale by mutableStateOf("en-PH")
     private var hudPalette by mutableStateOf("GOLD")
     private var hudDisplay by mutableStateOf("HEXAGRAM")
+    private var avatarStyle by mutableStateOf(MapleAvatarStyle.HOLO)
+    private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
@@ -210,6 +218,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         currentLocale = ConversationManager.getLocale(this)
         hudPalette = HudStyleStore.getPalette(this)
         hudDisplay = HudStyleStore.getDisplay(this)
+        avatarStyle = MaplePersonaStore.getAvatar(this)
+        voiceStyle = MaplePersonaStore.getVoice(this)
         installedAppsList = AppIntents.listInstalledApps(this)
         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
@@ -225,7 +235,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}.launch(perms.toTypedArray())
 
         tts = TextToSpeech(this, this)
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (ignored: Exception) {
+            null
+        }
 
         setContent {
             val (primaryAccent, secondaryAccent) = HudStyleStore.composeColors(hudPalette)
@@ -282,7 +296,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                         color = themeColors.onBackground
                                     )
                                     Text(
-                                        text = "WAKE: ${currentWakeWord.uppercase()} • $hudDisplay ($hudPalette)",
+                                        text = "WAKE: ${currentWakeWord.uppercase()} • ${avatarStyle.id} • ${voiceStyle.id}",
                                         fontFamily = FontFamily.Monospace,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = themeColors.onSurfaceVariant
@@ -306,7 +320,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
-
                         if (messages.isEmpty()) {
                             Column(
                                 modifier = Modifier
@@ -320,7 +333,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     responding = isGenerating || ChatUiBridge.isResponding,
                                     primaryColor = primaryAccent,
                                     secondaryColor = secondaryAccent,
-                                    displayStyle = hudDisplay
+                                    displayStyle = hudDisplay,
+                                    avatarStyle = avatarStyle
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
@@ -371,7 +385,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
-
                         AnimatedVisibility(visible = messages.isNotEmpty() && (isGenerating || ChatUiBridge.isResponding)) {
                             Box(
                                 modifier = Modifier
@@ -383,11 +396,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     responding = ChatUiBridge.isResponding || isGenerating,
                                     primaryColor = primaryAccent,
                                     secondaryColor = secondaryAccent,
-                                    displayStyle = hudDisplay
+                                    displayStyle = hudDisplay,
+                                    avatarStyle = avatarStyle
                                 )
                             }
                         }
-
                         attachedPhoto?.let { thumb ->
                             Row(
                                 modifier = Modifier
@@ -423,7 +436,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
-
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -460,7 +472,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 onClick = {
                                     if (isListening) {
                                         isListening = false
-                                        speechRecognizer.cancel()
+                                        speechRecognizer?.cancel()
                                     } else {
                                         isListening = true
                                         speakReplies = true
@@ -490,7 +502,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         }
                     }
-
                     activeVideoUrl?.let { videoUrl ->
                         AlertDialog(
                             onDismissRequest = { activeVideoUrl = null },
@@ -516,19 +527,20 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         )
                     }
-
                     if (showControlsSheet) {
                         ControlsDialog(
                             currentWakeWord = currentWakeWord,
                             currentLocale = currentLocale,
                             hudPalette = hudPalette,
                             hudDisplay = hudDisplay,
+                            avatarLabel = avatarStyle.label,
+                            voiceLabel = voiceStyle.label,
                             voiceLockEnabled = voiceLockEnabled,
                             autoReplyEnabled = autoReplyEnabled,
                             enrolledPitchHz = enrolledPitchHz,
                             appCount = installedAppsList.size,
                             onEnrollVoice = {
-                                speechRecognizer.cancel()
+                                speechRecognizer?.cancel()
                                 lifecycleScope.launch {
                                     val res = VoiceProfileManager.enrollOwnerVoice(this@MainActivity)
                                     voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
@@ -555,6 +567,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 ConversationManager.setLocale(this@MainActivity, next)
                                 currentLocale = next
                             },
+                            onOpenPersona = { showControlsSheet = false; showPersonaDialog = true },
                             onOpenHudCustom = { showControlsSheet = false; showHudCustomDialog = true },
                             onOpenWebAi = { showControlsSheet = false; showWebAiDialog = true },
                             onOpenUiAgent = { showControlsSheet = false; showUiAgentDialog = true },
@@ -582,7 +595,23 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showControlsSheet = false }
                         )
                     }
-
+                    if (showPersonaDialog) {
+                        AvatarAndVoiceDialog(
+                            currentAvatar = avatarStyle,
+                            currentVoice = voiceStyle,
+                            onSelectAvatar = { chosen ->
+                                avatarStyle = chosen
+                                MaplePersonaStore.setAvatar(this@MainActivity, chosen)
+                            },
+                            onSelectVoice = { chosen ->
+                                voiceStyle = chosen
+                                MaplePersonaStore.setVoice(this@MainActivity, chosen)
+                                tts.setPitch(chosen.playbackPitch)
+                                tts.setSpeechRate(chosen.playbackSpeed)
+                            },
+                            onDismiss = { showPersonaDialog = false }
+                        )
+                    }
                     if (showHudCustomDialog) {
                         HudCustomizeDialog(
                             currentPalette = hudPalette,
@@ -628,6 +657,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links)
         if (speakReplies && text.isNotBlank()) {
             ChatUiBridge.setResponding(true)
+            tts.setPitch(voiceStyle.playbackPitch)
+            tts.setSpeechRate(voiceStyle.playbackSpeed)
             tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "maple_chat_reply")
         } else if (text.isNotBlank() || bitmap != null) {
             ChatUiBridge.setResponding(true)
@@ -657,8 +688,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private fun isExplicitPhotoEditInstruction(text: String): Boolean {
         val lower = text.trim().lowercase()
-        val editVerbs = Regex("^(edit|retouch|recolor|remove|replace|change|enhance|blur|crop|brighten|darken|make\\s+(the|this|it))\\b")
-        val analyzeVerbs = Regex("\\b(analyze|analyse|describe|explain|identify|what|who|where|how|read|ocr|check|translate|price|spec|summary|summarize|solve|answer)\\b")
+        val editVerbs = Regex("""^(edit|retouch|recolor|remove|replace|change|enhance|blur|crop|brighten|darken|make\s+(the|this|it))\b""")
+        val analyzeVerbs = Regex("""\b(analyze|analyse|describe|explain|identify|what|who|where|how|read|ocr|check|translate|price|spec|summary|summarize|solve|answer)\b""")
         return editVerbs.containsMatchIn(lower) && !analyzeVerbs.containsMatchIn(lower)
     }
 
@@ -781,9 +812,18 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             appendAssistantMessage("Enable Display over other apps, then tap HUD again.")
             return
         }
+        if (FloatingAssistantService.isRunning) {
+            startService(
+                Intent(this, FloatingAssistantService::class.java).apply {
+                    action = FloatingAssistantService.ACTION_STOP
+                }
+            )
+            appendAssistantMessage("Ultron HUD stopped.")
+            return
+        }
         val i = Intent(this, FloatingAssistantService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
-        appendAssistantMessage("Ultron HUD armed. Say $currentWakeWord or double-press your Bluetooth headset button.")
+        appendAssistantMessage("Ultron HUD armed (${avatarStyle.label} / ${voiceStyle.label}). Say $currentWakeWord to begin.")
     }
 
     private fun requestIgnoreBatteryOptimizations() {
@@ -796,11 +836,25 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun startListening() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            isListening = false
+            appendAssistantMessage("Microphone permission is required for voice input.")
+            return
+        }
+        val recognizer = speechRecognizer ?: try {
+            SpeechRecognizer.createSpeechRecognizer(this).also { speechRecognizer = it }
+        } catch (ignored: Exception) {
+            null
+        }
+        if (recognizer == null) {
+            isListening = false
+            return
+        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLocale)
         }
-        speechRecognizer.setRecognitionListener(object : RecognitionListener {
+        recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(p: Bundle?) {}
             override fun onResults(r: Bundle?) {
                 isListening = false
@@ -808,7 +862,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     ?.firstOrNull()?.trim().orEmpty()
                 if (spoken.isNotBlank()) submitUserPrompt(spoken)
             }
-
             override fun onError(e: Int) { isListening = false }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(v: Float) {}
@@ -817,21 +870,21 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             override fun onPartialResults(p: Bundle?) {}
             override fun onEvent(t: Int, p: Bundle?) {}
         })
-        speechRecognizer.startListening(intent)
+        recognizer.startListening(intent)
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts.language = Locale.US
+            tts.setPitch(voiceStyle.playbackPitch)
+            tts.setSpeechRate(voiceStyle.playbackSpeed)
             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {
                     ChatUiBridge.setResponding(true)
                 }
-
                 override fun onDone(id: String?) {
                     ChatUiBridge.setResponding(false)
                 }
-
                 @Deprecated("Deprecated")
                 override fun onError(id: String?) {
                     ChatUiBridge.setResponding(false)
@@ -841,7 +894,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        speechRecognizer.destroy()
+        speechRecognizer?.destroy()
+        speechRecognizer = null
         tts.shutdown()
         super.onDestroy()
     }
@@ -852,7 +906,8 @@ private fun UltronCustomHologram(
     responding: Boolean,
     primaryColor: Color,
     secondaryColor: Color,
-    displayStyle: String
+    displayStyle: String,
+    avatarStyle: MapleAvatarStyle = MapleAvatarStyle.HOLO
 ) {
     val geometry = remember {
         val count = 34
@@ -911,6 +966,23 @@ private fun UltronCustomHologram(
             radius = radius * 1.28f,
             center = center
         )
+        if (avatarStyle != MapleAvatarStyle.HOLO) {
+            val animPhase = Math.toRadians((angle * 2.0).toDouble()).toFloat()
+            drawIntoCanvas { canvas ->
+                MaplePersonaStore.drawAvatar(
+                    canvas = canvas.nativeCanvas,
+                    style = avatarStyle,
+                    cx = center.x,
+                    cy = center.y,
+                    radius = radius,
+                    responding = responding,
+                    phase = animPhase,
+                    primaryColor = primaryColor.toArgb(),
+                    accentColor = secondaryColor.toArgb()
+                )
+            }
+            return@Canvas
+        }
         if (displayStyle == "RING") {
             val outer = radius * 0.92f
             val inner = radius * 0.64f
@@ -1004,6 +1076,51 @@ private fun UltronCustomHologram(
             )
         }
     }
+}
+
+@Composable
+fun AvatarAndVoiceDialog(
+    currentAvatar: MapleAvatarStyle,
+    currentVoice: MapleVoiceStyle,
+    onSelectAvatar: (MapleAvatarStyle) -> Unit,
+    onSelectVoice: (MapleVoiceStyle) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Maple Avatar & Voice") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Live Avatar", style = MaterialTheme.typography.titleSmall)
+                MapleAvatarStyle.entries.forEach { avatar ->
+                    OutlinedButton(
+                        onClick = { onSelectAvatar(avatar) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (avatar == currentAvatar) "${avatar.label} (Active)" else avatar.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Voice Style", style = MaterialTheme.typography.titleSmall)
+                MapleVoiceStyle.entries.forEach { voice ->
+                    OutlinedButton(
+                        onClick = { onSelectVoice(voice) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (voice == currentVoice) "${voice.label} (Active)" else voice.label)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
 }
 
 @Composable
@@ -1157,6 +1274,8 @@ private fun ControlsDialog(
     currentLocale: String,
     hudPalette: String,
     hudDisplay: String,
+    avatarLabel: String,
+    voiceLabel: String,
     voiceLockEnabled: Boolean,
     autoReplyEnabled: Boolean,
     enrolledPitchHz: Float,
@@ -1165,6 +1284,7 @@ private fun ControlsDialog(
     onToggleVoiceLock: () -> Unit,
     onToggleAutoReply: () -> Unit,
     onCycleLocale: () -> Unit,
+    onOpenPersona: () -> Unit,
     onOpenHudCustom: () -> Unit,
     onOpenWebAi: () -> Unit,
     onOpenUiAgent: () -> Unit,
@@ -1189,6 +1309,9 @@ private fun ControlsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                OutlinedButton(onClick = onOpenPersona, modifier = Modifier.fillMaxWidth()) {
+                    Text("Avatar & Voice ($avatarLabel / $voiceLabel)")
+                }
                 OutlinedButton(onClick = onOpenWebAi, modifier = Modifier.fillMaxWidth()) {
                     Text("Web AI URL Bridge (No API Key)")
                 }
@@ -1285,7 +1408,11 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
                     }
                 }
                 AndroidView(
-                    factory = { c -> WebAiBridge.getOrCreateWebView(c) },
+                    factory = { c ->
+                        val wv = WebAiBridge.getOrCreateWebView(c)
+                        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                        wv
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(340.dp)
