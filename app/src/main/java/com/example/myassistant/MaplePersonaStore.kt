@@ -195,6 +195,10 @@ object MaplePersonaStore {
             return
         }
 
+        val emo = AIAvatar.emotion
+        val vis = AIAvatar.resolvedVisemes(phase, responding)
+        val activeSpeaking = responding || AIAvatar.state == AvatarState.RESPONDING || vis.open > 0.05f
+
         val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
             strokeWidth = (radius * 0.065f).coerceAtLeast(3f)
@@ -207,13 +211,10 @@ object MaplePersonaStore {
         }
         val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.FILL
-            color = if (responding) accentColor else primaryColor
+            color = if (activeSpeaking) accentColor else primaryColor
         }
-        val mouthOpen = if (responding) {
-            radius * (0.06f + 0.10f * abs(sin(phase.toDouble())).toFloat())
-        } else {
-            radius * 0.025f
-        }
+        val mouthOpen = radius * (0.025f + vis.open * 0.135f)
+        val mouthHalfW = radius * (0.21f + vis.wide * 0.08f - vis.round * 0.07f)
 
         when (style) {
             MapleAvatarStyle.ROBOT -> {
@@ -227,17 +228,18 @@ object MaplePersonaStore {
                 canvas.drawRoundRect(box, radius * 0.22f, radius * 0.22f, stroke)
                 canvas.drawLine(cx, box.top, cx, box.top - radius * 0.24f, stroke)
                 canvas.drawCircle(cx, box.top - radius * 0.28f, radius * 0.07f, glow)
+                val visorH = radius * 0.14f * emo.eyeScaleY
                 val visor = RectF(
                     cx - radius * 0.50f,
-                    cy - radius * 0.26f,
+                    cy - radius * 0.12f - visorH,
                     cx + radius * 0.50f,
-                    cy + radius * 0.02f
+                    cy - radius * 0.12f + visorH
                 )
                 canvas.drawRoundRect(visor, radius * 0.10f, radius * 0.10f, glow)
                 val grille = RectF(
-                    cx - radius * 0.36f,
+                    cx - mouthHalfW * 1.4f,
                     cy + radius * 0.24f - mouthOpen,
-                    cx + radius * 0.36f,
+                    cx + mouthHalfW * 1.4f,
                     cy + radius * 0.24f + mouthOpen
                 )
                 canvas.drawRoundRect(grille, 6f, 6f, stroke)
@@ -245,22 +247,24 @@ object MaplePersonaStore {
             MapleAvatarStyle.MAN -> {
                 canvas.drawCircle(cx, cy, radius * 0.72f, fill)
                 canvas.drawCircle(cx, cy, radius * 0.72f, stroke)
+                val browOffset = emo.browLift * radius
+                val browTilt = emo.browSlant * radius
                 canvas.drawLine(
                     cx - radius * 0.36f,
-                    cy - radius * 0.18f,
+                    cy - radius * 0.18f - browOffset + browTilt,
                     cx - radius * 0.12f,
-                    cy - radius * 0.16f,
+                    cy - radius * 0.16f - browOffset - browTilt,
                     stroke
                 )
                 canvas.drawLine(
                     cx + radius * 0.12f,
-                    cy - radius * 0.16f,
+                    cy - radius * 0.16f - browOffset - browTilt,
                     cx + radius * 0.36f,
-                    cy - radius * 0.18f,
+                    cy - radius * 0.18f - browOffset + browTilt,
                     stroke
                 )
-                canvas.drawCircle(cx - radius * 0.24f, cy - radius * 0.06f, radius * 0.06f, glow)
-                canvas.drawCircle(cx + radius * 0.24f, cy - radius * 0.06f, radius * 0.06f, glow)
+                canvas.drawCircle(cx - radius * 0.24f, cy - radius * 0.06f, radius * 0.06f * emo.eyeScaleY, glow)
+                canvas.drawCircle(cx + radius * 0.24f, cy - radius * 0.06f, radius * 0.06f * emo.eyeScaleY, glow)
                 canvas.drawLine(
                     cx - radius * 0.34f,
                     cy + radius * 0.48f,
@@ -269,9 +273,9 @@ object MaplePersonaStore {
                     stroke
                 )
                 val mouth = RectF(
-                    cx - radius * 0.22f,
+                    cx - mouthHalfW,
                     cy + radius * 0.24f - mouthOpen,
-                    cx + radius * 0.22f,
+                    cx + mouthHalfW,
                     cy + radius * 0.24f + mouthOpen
                 )
                 canvas.drawRoundRect(mouth, 10f, 10f, glow)
@@ -286,26 +290,26 @@ object MaplePersonaStore {
                 canvas.drawOval(halo, stroke)
                 canvas.drawCircle(cx, cy, radius * 0.66f, fill)
                 canvas.drawCircle(cx, cy, radius * 0.66f, stroke)
-                canvas.drawCircle(cx - radius * 0.23f, cy - radius * 0.08f, radius * 0.065f, glow)
-                canvas.drawCircle(cx + radius * 0.23f, cy - radius * 0.08f, radius * 0.065f, glow)
+                canvas.drawCircle(cx - radius * 0.23f, cy - radius * 0.08f, radius * 0.065f * emo.eyeScaleY, glow)
+                canvas.drawCircle(cx + radius * 0.23f, cy - radius * 0.08f, radius * 0.065f * emo.eyeScaleY, glow)
                 canvas.drawLine(
                     cx - radius * 0.30f,
                     cy - radius * 0.12f,
                     cx - radius * 0.42f,
-                    cy - radius * 0.19f,
+                    cy - radius * 0.19f - emo.browLift * radius,
                     stroke
                 )
                 canvas.drawLine(
                     cx + radius * 0.30f,
                     cy - radius * 0.12f,
                     cx + radius * 0.42f,
-                    cy - radius * 0.19f,
+                    cy - radius * 0.19f - emo.browLift * radius,
                     stroke
                 )
                 val lips = RectF(
-                    cx - radius * 0.20f,
+                    cx - mouthHalfW,
                     cy + radius * 0.24f - mouthOpen,
-                    cx + radius * 0.20f,
+                    cx + mouthHalfW,
                     cy + radius * 0.24f + mouthOpen
                 )
                 canvas.drawOval(lips, glow)
@@ -329,6 +333,12 @@ object MaplePersonaStore {
         responding: Boolean,
         phase: Float
     ) {
+        val avatarState = AIAvatar.state
+        val emo = AIAvatar.emotion
+        val vis = AIAvatar.resolvedVisemes(phase, responding)
+        val isSpeaking = responding || avatarState == AvatarState.RESPONDING || vis.open > 0.05f
+        val isThinking = avatarState == AvatarState.THINKING
+
         val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
@@ -337,10 +347,11 @@ object MaplePersonaStore {
         for (i in 0 until barCount) {
             val t = i.toFloat() / (barCount - 1).toFloat()
             val bx = cx - spanW * 0.5f + t * spanW
-            val scroll = (phase * 0.20f + i * 0.37f) % 1f
+            val speedScale = if (isThinking) 0.36f else 0.20f
+            val scroll = (phase * speedScale + i * 0.37f) % 1f
             val barH = radius * (0.28f + 0.34f * abs(sin((phase * 0.7f + i).toDouble())).toFloat())
             val topY = cy - radius * 0.92f + scroll * radius * 1.15f
-            val alpha = if (responding) 92 else 54
+            val alpha = if (isSpeaking || isThinking) 94 else 54
             barPaint.color = if (i % 3 == 0) {
                 Color.argb(alpha, 130, 195, 255)
             } else {
@@ -355,7 +366,7 @@ object MaplePersonaStore {
                 headCy,
                 radius * 0.98f,
                 intArrayOf(
-                    Color.argb(if (responding) 150 else 108, 165, 215, 255),
+                    Color.argb(if (isSpeaking) 152 else 108, 165, 215, 255),
                     Color.argb(58, 70, 135, 240),
                     Color.TRANSPARENT
                 ),
@@ -365,28 +376,37 @@ object MaplePersonaStore {
         }
         canvas.drawCircle(cx, headCy, radius * 0.98f, aura)
 
-        val yaw = sin((phase * 0.42f).toDouble()).toFloat() * 0.42f
-        val pitch = 0.24f + if (responding) {
-            sin((phase * 1.35f).toDouble()).toFloat() * 0.065f
+        val yaw = when (avatarState) {
+            AvatarState.THINKING -> sin((phase * 0.65f).toDouble()).toFloat() * 0.52f
+            AvatarState.LISTENING -> sin((phase * 0.30f).toDouble()).toFloat() * 0.22f
+            else -> sin((phase * 0.42f).toDouble()).toFloat() * 0.42f
+        }
+        val pitch = 0.24f + if (isSpeaking) {
+            sin((phase * 1.35f).toDouble()).toFloat() * (0.04f + vis.open * 0.04f)
+        } else if (isThinking) {
+            -0.06f
         } else {
             sin((phase * 0.28f).toDouble()).toFloat() * 0.025f
         }
+        val roll = emo.headRollRad + if (isThinking) 0.08f else 0f
         val cosY = cos(yaw)
         val sinY = sin(yaw)
         val cosX = cos(pitch)
         val sinX = sin(pitch)
+        val cosZ = cos(roll)
+        val sinZ = sin(roll)
         val camDist = 2.65f
-        val jawDrop = if (responding) {
-            0.03f + 0.095f * abs(sin((phase * 1.15f).toDouble())).toFloat()
-        } else {
-            0.0f
-        }
+        val jawDrop = vis.open * 0.135f
+        val mouthHalfW = 0.17f + vis.wide * 0.075f - vis.round * 0.065f
+        val cornerLift = emo.smileCurve
 
         fun project(x: Float, y: Float, z: Float, originY: Float = headCy): Projected3D {
-            val x1 = x * cosY + z * sinY
-            val z1 = -x * sinY + z * cosY
-            val y2 = y * cosX - z1 * sinX
-            val z2 = y * sinX + z1 * cosX
+            val rx = x * cosZ - y * sinZ
+            val ry = x * sinZ + y * cosZ
+            val x1 = rx * cosY + z * sinY
+            val z1 = -rx * sinY + z * cosY
+            val y2 = ry * cosX - z1 * sinX
+            val z2 = ry * sinX + z1 * cosX
             val persp = camDist / (camDist - z2)
             val depth = ((z2 + 0.72f) / 1.44f).coerceIn(0f, 1f)
             return Projected3D(
@@ -454,9 +474,10 @@ object MaplePersonaStore {
                 var z = cosT * ringScale * 0.58f
                 if (cosT > 0f) {
                     val frontWeight = cosT
-                    val brow = gauss2D(abs(sinT) - 0.32f, ny + 0.16f, 0.28f, 0.09f) * 0.055f
+                    val browY = ny + 0.16f + emo.browLift - abs(sinT) * emo.browSlant
+                    val brow = gauss2D(abs(sinT) - 0.32f, browY, 0.28f, 0.09f) * 0.055f
                     val socket = gauss2D(abs(sinT) - 0.34f, ny + 0.02f, 0.17f, 0.095f) * 0.075f
-                    val cheek = gauss2D(abs(sinT) - 0.48f, ny - 0.14f, 0.22f, 0.14f) * 0.048f
+                    val cheek = gauss2D(abs(sinT) - 0.48f, ny - 0.14f, 0.22f, 0.14f) * (0.048f + cornerLift * 0.25f)
                     val nose = gauss2D(sinT, ny - 0.11f, 0.11f, 0.17f) * 0.115f
                     val chin = gauss2D(sinT, ny - 0.62f, 0.22f, 0.16f) * 0.055f
                     z += (brow + cheek + nose + chin - socket) * frontWeight
@@ -465,7 +486,7 @@ object MaplePersonaStore {
                             (1f - (abs(sinT) * 0.55f).coerceIn(0f, 1f))
                         y += jawDrop * jawMask
                         z -= jawDrop * 0.32f * jawMask
-                        x *= 1f - jawDrop * 0.10f * jawMask
+                        x *= 1f + (vis.wide - vis.round) * 0.06f * jawMask
                     }
                 }
                 project(x, y, z)
@@ -501,17 +522,18 @@ object MaplePersonaStore {
 
         val eyeGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(if (responding) 255 else 235, 226, 246, 255)
+            color = Color.argb(if (isSpeaking) 255 else 235, 226, 246, 255)
         }
         val eyeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(if (responding) 145 else 95, 110, 195, 255)
+            color = Color.argb(if (isSpeaking) 145 else 95, 110, 195, 255)
         }
+        val halfEyeSpanY = 0.044f * emo.eyeScaleY
         for (side in listOf(-1f, 1f)) {
-            val outer = project(side * 0.29f, -0.02f, 0.45f)
-            val inner = project(side * 0.11f, 0.00f, 0.49f)
-            val top = project(side * 0.20f, -0.055f, 0.485f)
-            val bot = project(side * 0.20f, 0.032f, 0.485f)
+            val outer = project(side * 0.29f, -0.02f - emo.browLift * 0.25f, 0.45f)
+            val inner = project(side * 0.11f, 0.00f - emo.browLift * 0.25f, 0.49f)
+            val top = project(side * 0.20f, -0.01f - halfEyeSpanY, 0.485f)
+            val bot = project(side * 0.20f, -0.01f + halfEyeSpanY * 0.78f, 0.485f)
             if (inner.zCam < 0.05f && outer.zCam < 0.05f) continue
             val midX = (inner.sx + outer.sx) * 0.5f
             val midY = (top.sy + bot.sy) * 0.5f
@@ -530,10 +552,10 @@ object MaplePersonaStore {
             canvas.drawPath(eyePath, eyeGlow)
         }
 
-        val mLeft = project(-0.17f, 0.36f, 0.46f)
-        val mRight = project(0.17f, 0.36f, 0.46f)
-        val mUpper = project(0f, 0.345f - jawDrop * 0.18f, 0.50f)
-        val mLower = project(0f, 0.385f + jawDrop * 0.85f, 0.49f - jawDrop * 0.25f)
+        val mLeft = project(-mouthHalfW, 0.36f - cornerLift, 0.46f)
+        val mRight = project(mouthHalfW, 0.36f - cornerLift, 0.46f)
+        val mUpper = project(0f, 0.345f - jawDrop * 0.18f, 0.50f + vis.round * 0.025f)
+        val mLower = project(0f, 0.385f + jawDrop * 0.85f, 0.49f - jawDrop * 0.25f + vis.round * 0.025f)
         if (mUpper.zCam > 0.05f) {
             val mouthPath = Path().apply {
                 moveTo(mLeft.sx, mLeft.sy)
