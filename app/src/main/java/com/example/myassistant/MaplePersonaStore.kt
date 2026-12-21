@@ -15,7 +15,6 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 enum class MapleAvatarStyle(val id: String, val label: String) {
     HOLO("HOLO", "Holo Core"),
@@ -388,13 +387,13 @@ object MaplePersonaStore {
         } else {
             sin((phase * 0.28f).toDouble()).toFloat() * 0.025f
         }
-        val roll = emo.headRollRad + if (isThinking) 0.08f else 0f
-        val cosY = cos(yaw)
-        val sinY = sin(yaw)
-        val cosX = cos(pitch)
-        val sinX = sin(pitch)
-        val cosZ = cos(roll)
-        val sinZ = sin(roll)
+        val roll: Float = emo.headRollRad + if (isThinking) 0.08f else 0f
+        val cosY = cos(yaw.toDouble()).toFloat()
+        val sinY = sin(yaw.toDouble()).toFloat()
+        val cosX = cos(pitch.toDouble()).toFloat()
+        val sinX = sin(pitch.toDouble()).toFloat()
+        val cosZ = cos(roll.toDouble()).toFloat()
+        val sinZ = sin(roll.toDouble()).toFloat()
         val camDist = 2.65f
         val jawDrop = vis.open * 0.135f
         val mouthHalfW = 0.17f + vis.wide * 0.075f - vis.round * 0.065f
