@@ -13,6 +13,7 @@ import android.media.PlaybackParams
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -75,6 +76,8 @@ object MaplePersonaStore {
 
     private const val COMB_MAX_SAMPLES = 256
     private const val DECIMATE_FACTOR = 3
+
+    private data class Projected3D(val sx: Float, val sy: Float, val zCam: Float, val depth: Float)
 
     private var carrierPhaseA = 0.0
     private var carrierPhaseB = 0.0
@@ -312,6 +315,12 @@ object MaplePersonaStore {
         }
     }
 
+    private fun gauss2D(dx: Float, dy: Float, sx: Float, sy: Float): Float {
+        val ux = dx / sx
+        val uy = dy / sy
+        return exp((-0.5f * (ux * ux + uy * uy)).toDouble()).toFloat()
+    }
+
     private fun drawDataMeshAvatar(
         canvas: Canvas,
         cx: Float,
@@ -328,10 +337,10 @@ object MaplePersonaStore {
         for (i in 0 until barCount) {
             val t = i.toFloat() / (barCount - 1).toFloat()
             val bx = cx - spanW * 0.5f + t * spanW
-            val scroll = ((phase * 0.22f + i * 0.37f) % 1f)
+            val scroll = (phase * 0.20f + i * 0.37f) % 1f
             val barH = radius * (0.28f + 0.34f * abs(sin((phase * 0.7f + i).toDouble())).toFloat())
             val topY = cy - radius * 0.92f + scroll * radius * 1.15f
-            val alpha = if (responding) 95 else 58
+            val alpha = if (responding) 92 else 54
             barPaint.color = if (i % 3 == 0) {
                 Color.argb(alpha, 130, 195, 255)
             } else {
@@ -339,11 +348,12 @@ object MaplePersonaStore {
             }
             canvas.drawRect(bx - 2.5f, topY, bx + 2.5f, topY + barH, barPaint)
         }
+        val headCy = cy - radius * 0.12f
         val aura = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 cx,
-                cy - radius * 0.04f,
-                radius * 0.96f,
+                headCy,
+                radius * 0.98f,
                 intArrayOf(
                     Color.argb(if (responding) 150 else 108, 165, 215, 255),
                     Color.argb(58, 70, 135, 240),
@@ -353,170 +363,185 @@ object MaplePersonaStore {
                 Shader.TileMode.CLAMP
             )
         }
-        canvas.drawCircle(cx, cy - radius * 0.04f, radius * 0.96f, aura)
-        val headFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.argb(232, 11, 16, 30)
+        canvas.drawCircle(cx, headCy, radius * 0.98f, aura)
+
+        val yaw = sin((phase * 0.42f).toDouble()).toFloat() * 0.42f
+        val pitch = 0.24f + if (responding) {
+            sin((phase * 1.35f).toDouble()).toFloat() * 0.065f
+        } else {
+            sin((phase * 0.28f).toDouble()).toFloat() * 0.025f
         }
+        val cosY = cos(yaw)
+        val sinY = sin(yaw)
+        val cosX = cos(pitch)
+        val sinX = sin(pitch)
+        val camDist = 2.65f
+        val jawDrop = if (responding) {
+            0.03f + 0.095f * abs(sin((phase * 1.15f).toDouble())).toFloat()
+        } else {
+            0.0f
+        }
+
+        fun project(x: Float, y: Float, z: Float, originY: Float = headCy): Projected3D {
+            val x1 = x * cosY + z * sinY
+            val z1 = -x * sinY + z * cosY
+            val y2 = y * cosX - z1 * sinX
+            val z2 = y * sinX + z1 * cosX
+            val persp = camDist / (camDist - z2)
+            val depth = ((z2 + 0.72f) / 1.44f).coerceIn(0f, 1f)
+            return Projected3D(
+                sx = cx + x1 * radius * persp,
+                sy = originY + y2 * radius * persp,
+                zCam = z2,
+                depth = depth
+            )
+        }
+
         val wire = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = (radius * 0.017f).coerceAtLeast(1.2f)
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        val rimWire = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = (radius * 0.032f).coerceAtLeast(2.2f)
-            color = Color.argb(235, 190, 228, 255)
-            strokeCap = Paint.Cap.ROUND
-        }
-        val shoulderTopY = cy + radius * 0.46f
-        val shoulderBotY = cy + radius * 0.88f
-        val shoulderPath = Path().apply {
-            moveTo(cx - radius * 0.92f, shoulderBotY)
-            quadTo(cx - radius * 0.62f, shoulderTopY, cx - radius * 0.24f, cy + radius * 0.40f)
-            lineTo(cx + radius * 0.24f, cy + radius * 0.40f)
-            quadTo(cx + radius * 0.62f, shoulderTopY, cx + radius * 0.92f, shoulderBotY)
-            close()
-        }
-        canvas.drawPath(shoulderPath, headFill)
-        for (row in 0..4) {
-            val f = row / 4f
-            val y = shoulderTopY + f * (shoulderBotY - shoulderTopY)
-            val halfW = radius * (0.34f + f * 0.58f)
-            wire.color = Color.argb(145 - row * 18, 128, 186, 255)
-            val curve = Path().apply {
-                moveTo(cx - halfW, y + radius * 0.06f)
-                quadTo(cx, y - radius * 0.08f, cx + halfW, y + radius * 0.06f)
+
+        val shRings = 5
+        val shCols = 14
+        val shGrid = Array(shRings) { r ->
+            val f = r.toFloat() / (shRings - 1).toFloat()
+            val y = 0.56f + f * 0.36f
+            val rx = 0.28f + f * 0.62f
+            val rz = 0.22f + f * 0.20f
+            Array(shCols) { c ->
+                val az = -PI * 0.85 + (c.toFloat() / (shCols - 1).toFloat()) * (PI * 1.70)
+                val sx = (sin(az) * rx).toFloat()
+                val sz = (cos(az) * rz).toFloat() - 0.06f
+                project(sx, y, sz, originY = headCy)
             }
-            canvas.drawPath(curve, wire)
         }
-        for (col in -5..5) {
-            val f = col / 5f
-            wire.color = Color.argb(135, 128, 186, 255)
-            canvas.drawLine(
-                cx + f * radius * 0.30f,
-                cy + radius * 0.41f,
-                cx + f * radius * 0.90f,
-                shoulderBotY,
-                wire
-            )
-        }
-        val headRx = radius * 0.56f
-        val headRy = radius * 0.68f
-        val headCy = cy - radius * 0.14f
-        val sway = sin((phase * 0.45f).toDouble()).toFloat() * 0.09f
-        fun headHalfWidth(ny: Float): Float {
-            val base = sqrt((1f - ny * ny).coerceAtLeast(0f))
-            val jawTaper = if (ny > 0.1f) 1f - (ny - 0.1f) * 0.38f else 1f
-            return headRx * base * jawTaper
-        }
-        val headOutline = Path()
-        val steps = 28
-        for (i in 0..steps) {
-            val a = -PI / 2.0 + i * (2.0 * PI / steps)
-            val ny = sin(a).toFloat()
-            val side = if (cos(a) >= 0.0) 1f else -1f
-            val px = cx + side * headHalfWidth(ny)
-            val py = headCy + ny * headRy
-            if (i == 0) headOutline.moveTo(px, py) else headOutline.lineTo(px, py)
-        }
-        headOutline.close()
-        canvas.drawPath(headOutline, headFill)
-        val latRows = 12
-        for (r in 1 until latRows) {
-            val ny = -0.92f + (r.toFloat() / latRows.toFloat()) * 1.84f
-            val hw = headHalfWidth(ny)
-            val y = headCy + ny * headRy
-            val bow = radius * 0.11f * (1f - ny * ny * 0.5f)
-            val alpha = (115 + (1f - abs(ny)) * 115f).toInt().coerceIn(80, 235)
-            wire.color = Color.argb(alpha, 145, 205, 255)
-            val rowPath = Path().apply {
-                moveTo(cx - hw, y)
-                quadTo(cx + sway * radius * 0.35f, y + bow, cx + hw, y)
+        for (r in 0 until shRings) {
+            for (c in 0 until shCols - 1) {
+                val p1 = shGrid[r][c]
+                val p2 = shGrid[r][c + 1]
+                val d = (p1.depth + p2.depth) * 0.5f
+                wire.strokeWidth = (0.9f + d * 1.4f).coerceAtLeast(0.8f)
+                wire.color = Color.argb((30 + d * 145f).toInt().coerceIn(22, 195), 128, 188, 255)
+                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
             }
-            canvas.drawPath(rowPath, wire)
         }
-        val lonCols = 12
-        for (c in 0..lonCols) {
-            val u = -1f + (c.toFloat() / lonCols.toFloat()) * 2f
-            val colPath = Path()
-            for (s in 0..20) {
-                val ny = -0.95f + (s / 20f) * 1.90f
-                val hw = headHalfWidth(ny)
-                val noseBump = if (abs(u) < 0.18f && ny in -0.06f..0.28f) {
-                    (1f - abs(u) / 0.18f) * radius * 0.045f
-                } else {
-                    0f
+        for (c in 0 until shCols) {
+            for (r in 0 until shRings - 1) {
+                val p1 = shGrid[r][c]
+                val p2 = shGrid[r + 1][c]
+                val d = (p1.depth + p2.depth) * 0.5f
+                wire.strokeWidth = (0.9f + d * 1.3f).coerceAtLeast(0.8f)
+                wire.color = Color.argb((26 + d * 135f).toInt().coerceIn(20, 185), 128, 188, 255)
+                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
+            }
+        }
+
+        val latCount = 15
+        val lonCount = 24
+        val headGrid = Array(latCount) { r ->
+            val phi = -PI * 0.46 + (r.toFloat() / (latCount - 1).toFloat()) * (PI * 0.92)
+            val ny = sin(phi).toFloat()
+            val ringScale = cos(phi).toFloat()
+            Array(lonCount) { c ->
+                val theta = -PI + (c.toFloat() / lonCount.toFloat()) * (2.0 * PI)
+                val sinT = sin(theta).toFloat()
+                val cosT = cos(theta).toFloat()
+                val jawTaper = if (ny > 0.08f) 1f - (ny - 0.08f) * 0.36f else 1f
+                var x = sinT * ringScale * 0.54f * jawTaper
+                var y = ny * 0.65f
+                var z = cosT * ringScale * 0.58f
+                if (cosT > 0f) {
+                    val frontWeight = cosT
+                    val brow = gauss2D(abs(sinT) - 0.32f, ny + 0.16f, 0.28f, 0.09f) * 0.055f
+                    val socket = gauss2D(abs(sinT) - 0.34f, ny + 0.02f, 0.17f, 0.095f) * 0.075f
+                    val cheek = gauss2D(abs(sinT) - 0.48f, ny - 0.14f, 0.22f, 0.14f) * 0.048f
+                    val nose = gauss2D(sinT, ny - 0.11f, 0.11f, 0.17f) * 0.115f
+                    val chin = gauss2D(sinT, ny - 0.62f, 0.22f, 0.16f) * 0.055f
+                    z += (brow + cheek + nose + chin - socket) * frontWeight
+                    if (ny > 0.32f) {
+                        val jawMask = ((ny - 0.32f) / 0.58f).coerceIn(0f, 1f) *
+                            (1f - (abs(sinT) * 0.55f).coerceIn(0f, 1f))
+                        y += jawDrop * jawMask
+                        z -= jawDrop * 0.32f * jawMask
+                        x *= 1f - jawDrop * 0.10f * jawMask
+                    }
                 }
-                val px = cx + (u + sway * (1f - ny * ny)) * hw
-                val py = headCy + ny * headRy + noseBump
-                if (s == 0) colPath.moveTo(px, py) else colPath.lineTo(px, py)
+                project(x, y, z)
             }
-            val centerBoost = 1f - abs(u) * 0.45f
-            wire.color = Color.argb((125 + centerBoost * 105f).toInt().coerceIn(85, 235), 155, 212, 255)
-            canvas.drawPath(colPath, wire)
         }
-        canvas.drawPath(headOutline, rimWire)
-        val eyeY = headCy + radius * 0.01f
-        val eyeOffsetX = radius * 0.21f
+
+        for (r in 0 until latCount) {
+            for (c in 0 until lonCount) {
+                val p1 = headGrid[r][c]
+                val p2 = headGrid[r][(c + 1) % lonCount]
+                val zMid = (p1.zCam + p2.zCam) * 0.5f
+                if (zMid < -0.22f) continue
+                val d = (p1.depth + p2.depth) * 0.5f
+                val alpha = (26 + d * d * 212f).toInt().coerceIn(20, 240)
+                wire.strokeWidth = (0.85f + d * 1.65f).coerceAtLeast(0.8f)
+                wire.color = Color.argb(alpha, 150, 210, 255)
+                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
+            }
+        }
+        for (c in 0 until lonCount) {
+            for (r in 0 until latCount - 1) {
+                val p1 = headGrid[r][c]
+                val p2 = headGrid[r + 1][c]
+                val zMid = (p1.zCam + p2.zCam) * 0.5f
+                if (zMid < -0.22f) continue
+                val d = (p1.depth + p2.depth) * 0.5f
+                val alpha = (24 + d * d * 208f).toInt().coerceIn(18, 238)
+                wire.strokeWidth = (0.85f + d * 1.6f).coerceAtLeast(0.8f)
+                wire.color = Color.argb(alpha, 160, 216, 255)
+                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
+            }
+        }
+
         val eyeGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = Color.argb(if (responding) 255 else 235, 226, 246, 255)
         }
         val eyeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(if (responding) 140 else 95, 110, 195, 255)
-        }
-        val slit = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.6f
-            color = Color.argb(145, 75, 145, 235)
+            color = Color.argb(if (responding) 145 else 95, 110, 195, 255)
         }
         for (side in listOf(-1f, 1f)) {
-            val ex = cx + side * eyeOffsetX
-            val haloRect = RectF(
-                ex - radius * 0.17f,
-                eyeY - radius * 0.075f,
-                ex + radius * 0.17f,
-                eyeY + radius * 0.075f
+            val outer = project(side * 0.29f, -0.02f, 0.45f)
+            val inner = project(side * 0.11f, 0.00f, 0.49f)
+            val top = project(side * 0.20f, -0.055f, 0.485f)
+            val bot = project(side * 0.20f, 0.032f, 0.485f)
+            if (inner.zCam < 0.05f && outer.zCam < 0.05f) continue
+            val midX = (inner.sx + outer.sx) * 0.5f
+            val midY = (top.sy + bot.sy) * 0.5f
+            val eyeHalfW = abs(outer.sx - inner.sx) * 0.65f
+            val eyeHalfH = abs(bot.sy - top.sy) * 0.90f
+            canvas.drawOval(
+                RectF(midX - eyeHalfW, midY - eyeHalfH, midX + eyeHalfW, midY + eyeHalfH),
+                eyeHalo
             )
-            canvas.drawOval(haloRect, eyeHalo)
             val eyePath = Path().apply {
-                moveTo(ex - radius * 0.13f, eyeY - side * radius * 0.018f)
-                quadTo(ex, eyeY - radius * 0.055f, ex + radius * 0.13f, eyeY + side * radius * 0.018f)
-                quadTo(ex, eyeY + radius * 0.055f, ex - radius * 0.13f, eyeY - side * radius * 0.018f)
+                moveTo(inner.sx, inner.sy)
+                quadTo(top.sx, top.sy, outer.sx, outer.sy)
+                quadTo(bot.sx, bot.sy, inner.sx, inner.sy)
                 close()
             }
             canvas.drawPath(eyePath, eyeGlow)
-            for (k in -1..1) {
-                canvas.drawLine(
-                    ex - radius * 0.11f,
-                    eyeY + k * radius * 0.018f,
-                    ex + radius * 0.11f,
-                    eyeY + k * radius * 0.018f,
-                    slit
-                )
+        }
+
+        val mLeft = project(-0.17f, 0.36f, 0.46f)
+        val mRight = project(0.17f, 0.36f, 0.46f)
+        val mUpper = project(0f, 0.345f - jawDrop * 0.18f, 0.50f)
+        val mLower = project(0f, 0.385f + jawDrop * 0.85f, 0.49f - jawDrop * 0.25f)
+        if (mUpper.zCam > 0.05f) {
+            val mouthPath = Path().apply {
+                moveTo(mLeft.sx, mLeft.sy)
+                quadTo(mUpper.sx, mUpper.sy, mRight.sx, mRight.sy)
+                quadTo(mLower.sx, mLower.sy, mLeft.sx, mLeft.sy)
+                close()
             }
+            canvas.drawPath(mouthPath, eyeGlow)
         }
-        val nosePath = Path().apply {
-            moveTo(cx - radius * 0.075f, headCy + radius * 0.24f)
-            quadTo(cx, headCy + radius * 0.30f, cx + radius * 0.075f, headCy + radius * 0.24f)
-        }
-        canvas.drawPath(nosePath, rimWire)
-        val mouthY = headCy + radius * 0.41f
-        val meshMouthOpen = if (responding) {
-            radius * (0.025f + 0.065f * abs(sin(phase.toDouble())).toFloat())
-        } else {
-            radius * 0.014f
-        }
-        val mouthPath = Path().apply {
-            moveTo(cx - radius * 0.21f, mouthY - radius * 0.025f)
-            quadTo(cx, mouthY + radius * 0.045f - meshMouthOpen, cx + radius * 0.21f, mouthY - radius * 0.025f)
-            quadTo(cx, mouthY + radius * 0.065f + meshMouthOpen, cx - radius * 0.21f, mouthY - radius * 0.025f)
-            close()
-        }
-        canvas.drawPath(mouthPath, eyeGlow)
-        canvas.drawPath(mouthPath, rimWire)
     }
 }
