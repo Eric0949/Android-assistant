@@ -14,6 +14,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 enum class MapleAvatarStyle(val id: String, val label: String) {
     HOLO("HOLO", "Holo Core"),
@@ -29,11 +30,42 @@ enum class MapleVoiceStyle(
     val geminiVoiceName: String,
     val playbackSpeed: Float,
     val playbackPitch: Float,
-    val robotEffect: Boolean
+    val robotEffect: Boolean,
+    val speakingStyleInstruction: String
 ) {
-    MAN("MAN", "Man (Deep)", "Charon", 0.98f, 0.94f, false),
-    ROBOT("ROBOT", "Robot (Synth)", "Puck", 1.00f, 1.00f, true),
-    SULTRY("SULTRY", "Sultry (Warm)", "Aoede", 0.93f, 0.95f, false)
+    MAN(
+        id = "MAN",
+        label = "Man (Deep)",
+        geminiVoiceName = "Charon",
+        playbackSpeed = 0.98f,
+        playbackPitch = 0.94f,
+        robotEffect = false,
+        speakingStyleInstruction = "Speak in a calm, grounded, concise tone."
+    ),
+    ROBOT(
+        id = "ROBOT",
+        label = "Robot (Synth Unit)",
+        geminiVoiceName = "Puck",
+        playbackSpeed = 0.96f,
+        playbackPitch = 0.88f,
+        robotEffect = true,
+        speakingStyleInstruction =
+            "Speak strictly like a synthetic AI machine unit. " +
+                "Never use contractions (say 'do not', 'cannot', 'will not', 'it is'). " +
+                "Eliminate filler words, greetings, and casual slang. " +
+                "Use short, evenly paced, clipped clauses separated by periods. " +
+                "Use machine terminology when natural ('Affirmative', 'Negative', 'Processing complete', 'Optimal option'). " +
+                "Begin multi-part replies with a brief tag such as 'STATUS:' or 'ANALYSIS:'."
+    ),
+    SULTRY(
+        id = "SULTRY",
+        label = "Sultry (Warm)",
+        geminiVoiceName = "Aoede",
+        playbackSpeed = 0.93f,
+        playbackPitch = 0.95f,
+        robotEffect = false,
+        speakingStyleInstruction = "Speak in a smooth, poised, unhurried, warm tone."
+    )
 }
 
 object MaplePersonaStore {
@@ -41,7 +73,15 @@ object MaplePersonaStore {
     private const val KEY_AVATAR = "maple_avatar_style"
     private const val KEY_VOICE = "maple_voice_style"
 
-    private var robotPhase = 0.0
+    private const val COMB_MAX_SAMPLES = 256
+    private const val DECIMATE_FACTOR = 3
+
+    private var carrierPhaseA = 0.0
+    private var carrierPhaseB = 0.0
+    private val combBuffer = FloatArray(COMB_MAX_SAMPLES)
+    private var combIndex = 0
+    private var holdCounter = 0
+    private var heldSample = 0f
 
     fun getAvatar(context: Context): MapleAvatarStyle {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -65,10 +105,18 @@ object MaplePersonaStore {
     }
 
     fun setVoice(context: Context, style: MapleVoiceStyle) {
+        combBuffer.fill(0f)
+        combIndex = 0
+        holdCounter = 0
+        heldSample = 0f
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_VOICE, style.id)
             .apply()
+    }
+
+    fun buildVoiceStylePrompt(context: Context): String {
+        return getVoice(context).speakingStyleInstruction
     }
 
     fun applyVoiceToAudioTrack(track: AudioTrack?, voice: MapleVoiceStyle) {
@@ -87,19 +135,38 @@ object MaplePersonaStore {
         sampleRate: Int,
         voice: MapleVoiceStyle
     ): ByteArray {
-        if (!voice.robotEffect || pcm.size < 2 || sampleRate <= 0) return pcm
+        if (!voice.robotEffect || pcm.size < 2) return pcm
         val out = pcm.copyOf()
-        val step = 2.0 * PI * 115.0 / sampleRate.toDouble()
+        val sr = sampleRate.coerceAtLeast(8000).toDouble()
+        val stepA = 2.0 * PI * 92.0 / sr
+        val stepB = 2.0 * PI * 138.0 / sr
+        val delaySamples = ((sr * 0.006).toInt()).coerceIn(24, COMB_MAX_SAMPLES - 1)
+
         var i = 0
         while (i + 1 < out.size) {
             val lo = out[i].toInt() and 0xFF
             val hi = out[i + 1].toInt()
-            val sample = ((hi shl 8) or lo).toShort().toInt()
-            val carrier = sin(robotPhase)
-            robotPhase += step
-            if (robotPhase >= 2.0 * PI) robotPhase -= 2.0 * PI
-            val modulated = (sample * (0.35 + 0.65 * carrier)).toInt()
-            val quantized = (modulated / 256) * 256
+            val rawSample = ((hi shl 8) or lo).toShort().toFloat()
+
+            if (holdCounter == 0) {
+                heldSample = rawSample
+            }
+            holdCounter = (holdCounter + 1) % DECIMATE_FACTOR
+
+            val mod = 0.25 + 0.45 * sin(carrierPhaseA) + 0.30 * sin(carrierPhaseB)
+            carrierPhaseA += stepA
+            carrierPhaseB += stepB
+            if (carrierPhaseA >= 2.0 * PI) carrierPhaseA -= 2.0 * PI
+            if (carrierPhaseB >= 2.0 * PI) carrierPhaseB -= 2.0 * PI
+            val ringSample = (heldSample * mod).toFloat()
+
+            val readIdx = (combIndex - delaySamples + COMB_MAX_SAMPLES) % COMB_MAX_SAMPLES
+            val delayed = combBuffer[readIdx]
+            val resonated = ringSample * 0.68f + delayed * 0.58f
+            combBuffer[combIndex] = resonated.coerceIn(-30000f, 30000f)
+            combIndex = (combIndex + 1) % COMB_MAX_SAMPLES
+
+            val quantized = ((resonated.toInt()) / 512) * 512
             val clamped = quantized.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             out[i] = (clamped and 0xFF).toByte()
             out[i + 1] = ((clamped shr 8) and 0xFF).toByte()
@@ -340,7 +407,7 @@ object MaplePersonaStore {
         val headCy = cy - radius * 0.14f
         val sway = sin((phase * 0.45f).toDouble()).toFloat() * 0.09f
         fun headHalfWidth(ny: Float): Float {
-            val base = kotlin.math.sqrt((1f - ny * ny).coerceAtLeast(0f))
+            val base = sqrt((1f - ny * ny).coerceAtLeast(0f))
             val jawTaper = if (ny > 0.1f) 1f - (ny - 0.1f) * 0.38f else 1f
             return headRx * base * jawTaper
         }
@@ -408,7 +475,12 @@ object MaplePersonaStore {
         }
         for (side in listOf(-1f, 1f)) {
             val ex = cx + side * eyeOffsetX
-            val haloRect = RectF(ex - radius * 0.17f, eyeY - radius * 0.075f, ex + radius * 0.17f, eyeY + radius * 0.075f)
+            val haloRect = RectF(
+                ex - radius * 0.17f,
+                eyeY - radius * 0.075f,
+                ex + radius * 0.17f,
+                eyeY + radius * 0.075f
+            )
             canvas.drawOval(haloRect, eyeHalo)
             val eyePath = Path().apply {
                 moveTo(ex - radius * 0.13f, eyeY - side * radius * 0.018f)
@@ -433,15 +505,15 @@ object MaplePersonaStore {
         }
         canvas.drawPath(nosePath, rimWire)
         val mouthY = headCy + radius * 0.41f
-        val mouthOpen = if (responding) {
+        val meshMouthOpen = if (responding) {
             radius * (0.025f + 0.065f * abs(sin(phase.toDouble())).toFloat())
         } else {
             radius * 0.014f
         }
         val mouthPath = Path().apply {
             moveTo(cx - radius * 0.21f, mouthY - radius * 0.025f)
-            quadTo(cx, mouthY + radius * 0.045f - mouthOpen, cx + radius * 0.21f, mouthY - radius * 0.025f)
-            quadTo(cx, mouthY + radius * 0.065f + mouthOpen, cx - radius * 0.21f, mouthY - radius * 0.025f)
+            quadTo(cx, mouthY + radius * 0.045f - meshMouthOpen, cx + radius * 0.21f, mouthY - radius * 0.025f)
+            quadTo(cx, mouthY + radius * 0.065f + meshMouthOpen, cx - radius * 0.21f, mouthY - radius * 0.025f)
             close()
         }
         canvas.drawPath(mouthPath, eyeGlow)
