@@ -314,7 +314,6 @@ class FloatingAssistantService : Service() {
             for (n in nodes) {
                 projected.add(project3D(n.x, n.y, n.z, cx, cy, baseRadius, cosY, sinY, cosX, sinX))
             }
-
             for ((a, b) in edges) {
                 val pa = projected[a]
                 val pb = projected[b]
@@ -328,7 +327,6 @@ class FloatingAssistantService : Service() {
                 }
                 canvas.drawLine(pa.sx, pa.sy, pb.sx, pb.sy, edgePaint)
             }
-
             for (p in projected) {
                 val r = 1.8f + p.depth * 3.8f
                 val alpha = (80 + p.depth * 175).toInt().coerceIn(75, 255)
@@ -358,7 +356,6 @@ class FloatingAssistantService : Service() {
                 canvas, 0.56f, starSpin + Math.PI, -0.06f, cx, cy, baseRadius,
                 cosY, sinY, cosX, sinX, 4.2f, Color.argb(240, goldR, goldG, goldB), tipFlare
             )
-
             val nestedSpin = -Math.toRadians((ringAngle * 1.6f).toDouble()) - Math.PI / 2.0
             drawTriangle3D(
                 canvas, 0.39f, nestedSpin, 0.03f, cx, cy, baseRadius,
@@ -383,14 +380,11 @@ class FloatingAssistantService : Service() {
                 Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, baseRadius * 0.25f, coreGlowPaint)
-
             arcPaint.strokeWidth = 3.2f
             arcPaint.color = Color.argb(245, 255, 232, 145)
             canvas.drawCircle(cx, cy, baseRadius * 0.145f, arcPaint)
-
             nodePaint.color = Color.argb(245, 38, 12, 2)
             canvas.drawCircle(cx, cy, baseRadius * 0.052f, nodePaint)
-
             nodePaint.color = Color.argb(255, 255, 210, 85)
             canvas.drawCircle(cx, cy, baseRadius * 0.018f, nodePaint)
 
@@ -418,6 +412,8 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var liveSessionActive = false
     @Volatile
+    private var liveConnected = false
+    @Volatile
     private var isSleeping = false
     @Volatile
     private var isStandby = false
@@ -430,7 +426,12 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var lastAudioChunkAt = 0L
     @Volatile
+    private var lastLiveErrorToastAt = 0L
+    @Volatile
+    private var consecutiveCloseCount = 0
+    @Volatile
     private var pendingSinglePressAt = 0L
+    @Volatile
     private var pendingSinglePressRunnable: Runnable? = null
 
     private fun saveStandbyState(enabled: Boolean) {
@@ -512,8 +513,6 @@ class FloatingAssistantService : Service() {
         }
         return true
     }
-
-    // Headset & audio routing
 
     private fun syncMediaSessionWithPlayback() {
         try {
@@ -686,8 +685,6 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // Overlay & power helpers
-
     private fun setupTopHudOverlay() {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -839,8 +836,6 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // Modes & wake word handling
-
     private fun isStandbyCommand(text: String): Boolean {
         val lower = text.trim().lowercase()
         val phrases = listOf(
@@ -976,6 +971,7 @@ class FloatingAssistantService : Service() {
                     }
 
                     override fun onBeginningOfSpeech() {}
+
                     override fun onPartialResults(partial: Bundle?) {
                         val list = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                         val wake = ConversationManager.getWakeWord(this@FloatingAssistantService)
@@ -1094,8 +1090,6 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // Live audio session
-
     private fun startLiveSession(initialPrompt: String) {
         if (liveSessionActive) return
         isSleeping = false
@@ -1103,15 +1097,16 @@ class FloatingAssistantService : Service() {
         val apiKey = resolveGeminiApiKey()
         if (!LlmClient.isOnline(this) || apiKey.isBlank()) {
             setHudMode(HudMode.HIDDEN)
-            mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
+            mainHandler.postDelayed({ listenForWakeWord() }, 2500L)
             return
         }
         wakeScreenIfOff()
         liveSessionActive = true
+        liveConnected = false
         modelSpeaking = false
         syncMediaSessionWithPlayback()
         releaseSpeechRecognizer()
-        setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
+        setHudMode(HudMode.LISTENING, "CONNECTING")
         requestDuckFocus()
         routeBluetoothMic(true)
         initAudioTrack()
@@ -1161,23 +1156,35 @@ class FloatingAssistantService : Service() {
                 }
             },
             onStatus = { status ->
-                if (status != "connected") {
-                    mainHandler.post {
-                        if (!isStandby) {
+                mainHandler.post {
+                    if (status == "connected") {
+                        liveConnected = true
+                        consecutiveCloseCount = 0
+                        setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
+                        liveClient?.let { active ->
+                            if (micJob == null) startMicStreamLoop(active)
+                        }
+                    } else {
+                        val wasUnexpected = !liveConnected
+                        if (wasUnexpected) {
+                            consecutiveCloseCount = (consecutiveCloseCount + 1).coerceAtMost(4)
+                        }
+                        val now = System.currentTimeMillis()
+                        if (!isStandby && (now - lastLiveErrorToastAt) >= 8000L) {
+                            lastLiveErrorToastAt = now
                             Toast.makeText(
                                 this@FloatingAssistantService,
                                 "Live: $status",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
-                        stopLiveSession()
+                        stopLiveSession(unexpectedClose = wasUnexpected)
                     }
                 }
             }
         )
         liveClient = client
         client.connect(initialPrompt)
-        startMicStreamLoop(client)
     }
 
     private fun initAudioTrack() {
@@ -1264,10 +1271,11 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun stopLiveSession() {
+    private fun stopLiveSession(unexpectedClose: Boolean = false) {
         val goBackToStandby = returnToStandbyAfterTurn
         returnToStandbyAfterTurn = false
         liveSessionActive = false
+        liveConnected = false
         modelSpeaking = false
         if (goBackToStandby) {
             isStandby = true
@@ -1284,11 +1292,14 @@ class FloatingAssistantService : Service() {
         releaseDuckFocus()
         syncMediaSessionWithPlayback()
         if (!isSleeping) {
-            mainHandler.postDelayed({ listenForWakeWord() }, 300L)
+            val restartDelayMs = if (unexpectedClose) {
+                (1800L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(6000L)
+            } else {
+                500L
+            }
+            mainHandler.postDelayed({ listenForWakeWord() }, restartDelayMs)
         }
     }
-
-    // Lifecycle & notifications
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
