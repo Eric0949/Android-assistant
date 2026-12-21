@@ -1,6 +1,7 @@
 package com.example.myassistant
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -40,8 +41,10 @@ import android.speech.SpeechRecognizer
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +55,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 class FloatingAssistantService : Service() {
 
@@ -68,13 +73,17 @@ class FloatingAssistantService : Service() {
         private const val NOTIF_ID = 1001
         private const val PREFS_STATE = "maple_service_state"
         private const val KEY_IS_STANDBY = "persisted_standby"
+        private const val KEY_BUBBLE_RIGHT = "floating_bubble_dock_right"
+        private const val KEY_BUBBLE_Y_DP = "floating_bubble_y_dp"
+        private const val BUBBLE_SIZE_DP = 96f
+        private const val BUBBLE_EDGE_MARGIN_DP = 8f
         private const val MIC_RATE = 16000
         private const val SPK_RATE = 24000
         private const val DOUBLE_PRESS_WINDOW_MS = 420L
         var isRunning = false
     }
 
-    private enum class HudMode { HIDDEN, LISTENING, RESPONDING }
+    private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING }
 
     private class UltronTopHudView(context: Context) : View(context) {
         private data class Vec3(val x: Float, val y: Float, val z: Float)
@@ -93,9 +102,6 @@ class FloatingAssistantService : Service() {
         private val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
-        private val solidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
         private val beamPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val coreGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ovalRect = RectF()
@@ -111,6 +117,10 @@ class FloatingAssistantService : Service() {
         private var pulsePhase = 0f
         private var mode = HudMode.HIDDEN
         private var compactMode = false
+
+        @Volatile
+        private var liveAudioLevel = 0f
+        private var smoothedAudioLevel = 0f
 
         init {
             val count = 64
@@ -150,6 +160,10 @@ class FloatingAssistantService : Service() {
             compactMode = compact
             visibility = if (newMode == HudMode.HIDDEN) View.GONE else View.VISIBLE
             invalidate()
+        }
+
+        fun setAudioLevel(level: Float) {
+            liveAudioLevel = level.coerceIn(0f, 1f)
         }
 
         private fun project3D(
@@ -218,46 +232,100 @@ class FloatingAssistantService : Service() {
             super.onDraw(canvas)
             if (mode == HudMode.HIDDEN) return
 
+            smoothedAudioLevel += (liveAudioLevel - smoothedAudioLevel) * 0.28f
+            liveAudioLevel *= 0.90f
+
             val responding = mode == HudMode.RESPONDING
+            val thinking = mode == HudMode.THINKING
             val cx = width / 2f
 
             if (compactMode) {
                 val cy = height / 2f
-                val r = (minOf(width, height) * 0.38f) *
-                    (1f + Math.sin(pulsePhase.toDouble()).toFloat() * (if (responding) 0.08f else 0.04f))
+                val audioBounce = if (responding) smoothedAudioLevel * 0.09f else 0f
+                val bubbleRadius = minOf(width, height) * (0.34f + audioBounce)
                 val compactAvatar = MaplePersonaStore.getAvatar(context)
-                if (compactAvatar != MapleAvatarStyle.HOLO) {
-                    MaplePersonaStore.drawAvatar(
-                        canvas = canvas,
-                        style = compactAvatar,
-                        cx = cx,
-                        cy = cy,
-                        radius = r * 1.15f,
-                        responding = responding,
-                        phase = pulsePhase,
-                        primaryColor = Color.parseColor("#DC2626"),
-                        accentColor = Color.parseColor("#F59E0B")
-                    )
-                } else {
-                    solidPaint.color = if (responding) Color.parseColor("#F59E0B") else Color.parseColor("#DC2626")
-                    canvas.drawCircle(cx, cy, r, solidPaint)
-                    arcPaint.strokeWidth = 3f
-                    arcPaint.color = if (responding) Color.parseColor("#FEF3C7") else Color.parseColor("#FCA5A5")
-                    ovalRect.set(cx - r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy + r * 0.62f)
-                    canvas.drawArc(ovalRect, ringAngle, 110f, false, arcPaint)
-                    canvas.drawArc(ovalRect, ringAngle + 180f, 110f, false, arcPaint)
+
+                val primaryCol = when {
+                    compactAvatar == MapleAvatarStyle.DATA_MESH && thinking -> Color.parseColor("#A292FF")
+                    compactAvatar == MapleAvatarStyle.DATA_MESH && responding -> Color.parseColor("#78E1FF")
+                    compactAvatar == MapleAvatarStyle.DATA_MESH -> Color.parseColor("#58E8FF")
+                    responding -> Color.parseColor("#F59E0B")
+                    else -> Color.parseColor("#DC2626")
                 }
-                ringAngle = (ringAngle + if (responding) 7f else 3.5f) % 360f
-                pulsePhase += if (responding) 0.16f else 0.08f
+                val accentCol = when {
+                    compactAvatar == MapleAvatarStyle.DATA_MESH -> Color.parseColor("#FFFFFF")
+                    responding -> Color.parseColor("#FEF3C7")
+                    else -> Color.parseColor("#FCA5A5")
+                }
+
+                MaplePersonaStore.drawFloatingBubble(
+                    canvas = canvas,
+                    style = compactAvatar,
+                    cx = cx,
+                    cy = cy,
+                    bubbleRadius = bubbleRadius,
+                    responding = responding,
+                    phase = pulsePhase,
+                    primaryColor = primaryCol,
+                    accentColor = accentCol
+                )
+
+                ringAngle = (ringAngle + if (responding) 7f else if (thinking) 5.2f else 3.5f) % 360f
+                pulsePhase += when {
+                    responding -> 0.14f + smoothedAudioLevel * 0.08f
+                    thinking -> 0.11f
+                    else -> 0.07f
+                }
                 postInvalidateOnAnimation()
                 return
             }
 
-            canvas.drawColor(Color.argb(232, 5, 2, 1))
+            val avatarStyle = MaplePersonaStore.getAvatar(context)
+            val isDataMesh = avatarStyle == MapleAvatarStyle.DATA_MESH
+
+            if (isDataMesh) {
+                canvas.drawColor(Color.argb(236, 2, 5, 14))
+            } else {
+                canvas.drawColor(Color.argb(232, 5, 2, 1))
+            }
 
             val cy = height * 0.43f
-            val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * (if (responding) 0.055f else 0.028f)
-            val baseRadius = (minOf(width, height) * 0.31f) * breathe
+            val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() *
+                (if (responding) 0.045f + smoothedAudioLevel * 0.04f else 0.025f)
+            val baseRadius = (minOf(width, height) * (if (isDataMesh) 0.36f else 0.31f)) * breathe
+
+            if (avatarStyle != MapleAvatarStyle.HOLO) {
+                val primaryColor = if (isDataMesh) {
+                    if (thinking) Color.argb(245, 162, 146, 255) else Color.argb(245, 132, 206, 255)
+                } else {
+                    Color.argb(245, 255, if (responding) 186 else 128, if (responding) 42 else 22)
+                }
+                val accentColor = if (isDataMesh) {
+                    Color.argb(255, 232, 248, 255)
+                } else {
+                    Color.argb(255, 255, 224, 130)
+                }
+                MaplePersonaStore.drawAvatar(
+                    canvas = canvas,
+                    style = avatarStyle,
+                    cx = cx,
+                    cy = cy,
+                    radius = baseRadius,
+                    responding = responding,
+                    phase = pulsePhase,
+                    primaryColor = primaryColor,
+                    accentColor = accentColor
+                )
+                yaw += if (responding) 0.042f else 0.019f
+                ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
+                pulsePhase += when {
+                    responding -> 0.14f + smoothedAudioLevel * 0.06f
+                    thinking -> 0.10f
+                    else -> 0.06f
+                }
+                postInvalidateOnAnimation()
+                return
+            }
 
             val goldR = 255
             val goldG = if (responding) 186 else 128
@@ -279,26 +347,6 @@ class FloatingAssistantService : Service() {
                 Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, baseRadius * 1.55f, auraPaint)
-
-            val avatarStyle = MaplePersonaStore.getAvatar(context)
-            if (avatarStyle != MapleAvatarStyle.HOLO) {
-                MaplePersonaStore.drawAvatar(
-                    canvas = canvas,
-                    style = avatarStyle,
-                    cx = cx,
-                    cy = cy,
-                    radius = baseRadius,
-                    responding = responding,
-                    phase = pulsePhase,
-                    primaryColor = Color.argb(245, goldR, goldG, goldB),
-                    accentColor = Color.argb(255, 255, 224, 130)
-                )
-                yaw += if (responding) 0.042f else 0.019f
-                ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
-                pulsePhase += if (responding) 0.15f else 0.06f
-                postInvalidateOnAnimation()
-                return
-            }
 
             val baseCenterY = (cy + baseRadius * 1.38f).coerceAtMost(height * 0.87f)
             val baseRx = baseRadius * 0.94f
@@ -434,6 +482,8 @@ class FloatingAssistantService : Service() {
     private lateinit var windowManager: WindowManager
     private var hudOverlayView: UltronTopHudView? = null
     private var hudLayoutParams: WindowManager.LayoutParams? = null
+    private var snapAnimator: ValueAnimator? = null
+    private var isCompactOverlay = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var focusRequest: AudioFocusRequest? = null
@@ -444,6 +494,8 @@ class FloatingAssistantService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    @Volatile
+    private var isDestroying = false
     @Volatile
     private var liveSessionActive = false
     @Volatile
@@ -469,6 +521,28 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var pendingSinglePressRunnable: Runnable? = null
 
+    private fun dpToPx(dp: Float): Int {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics).toInt()
+    }
+
+    private fun computePcmRmsLevel(pcm: ByteArray): Float {
+        if (pcm.size < 2) return 0f
+        var sumSq = 0.0
+        var count = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort() / 32768.0
+            sumSq += sample * sample
+            count++
+            i += 4
+        }
+        if (count == 0) return 0f
+        val rms = sqrt(sumSq / count).toFloat()
+        return (rms * 4.2f).coerceIn(0f, 1f)
+    }
+
     private fun saveStandbyState(enabled: Boolean) {
         getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
             .edit()
@@ -482,6 +556,7 @@ class FloatingAssistantService : Service() {
             stopSelf()
             return
         }
+        isDestroying = false
         isRunning = true
         isStandby = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
             .getBoolean(KEY_IS_STANDBY, false)
@@ -720,6 +795,7 @@ class FloatingAssistantService : Service() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun setupTopHudOverlay() {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -742,6 +818,77 @@ class FloatingAssistantService : Service() {
         val view = UltronTopHudView(this).apply {
             visibility = View.GONE
         }
+
+        var initX = 0
+        var initY = 0
+        var touchX = 0f
+        var touchY = 0f
+        var moved = false
+        val touchSlop = dpToPx(8f)
+
+        view.setOnTouchListener { _, event ->
+            if (!isCompactOverlay) return@setOnTouchListener false
+            val lp = hudLayoutParams ?: return@setOnTouchListener false
+            val dm = resources.displayMetrics
+            val bubblePx = dpToPx(BUBBLE_SIZE_DP)
+            val marginPx = dpToPx(BUBBLE_EDGE_MARGIN_DP)
+            val minY = dpToPx(44f)
+            val maxY = (dm.heightPixels - bubblePx - dpToPx(72f)).coerceAtLeast(minY)
+
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    initX = lp.x
+                    initY = lp.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        moved = true
+                    }
+                    if (moved) {
+                        lp.x = (initX + dx).coerceIn(0, (dm.widthPixels - bubblePx).coerceAtLeast(0))
+                        lp.y = (initY + dy).coerceIn(minY, maxY)
+                        try {
+                            windowManager.updateViewLayout(view, lp)
+                        } catch (ignored: Exception) {
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved) {
+                        val dockRight = (lp.x + bubblePx / 2) >= dm.widthPixels / 2
+                        val targetX = if (dockRight) {
+                            (dm.widthPixels - bubblePx - marginPx).coerceAtLeast(marginPx)
+                        } else {
+                            marginPx
+                        }
+                        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+                            .edit()
+                            .putBoolean(KEY_BUBBLE_RIGHT, dockRight)
+                            .putFloat(KEY_BUBBLE_Y_DP, lp.y / dm.density)
+                            .apply()
+                        snapBubbleToX(view, lp, targetX)
+                    } else {
+                        if (liveSessionActive) {
+                            stopLiveSession()
+                        } else {
+                            startLiveSession("")
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> true
+                else -> false
+            }
+        }
+
         try {
             windowManager.addView(view, params)
             hudOverlayView = view
@@ -750,39 +897,89 @@ class FloatingAssistantService : Service() {
         }
     }
 
+    private fun snapBubbleToX(view: View, lp: WindowManager.LayoutParams, targetX: Int) {
+        snapAnimator?.cancel()
+        snapAnimator = ValueAnimator.ofInt(lp.x, targetX).apply {
+            duration = 260L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                lp.x = anim.animatedValue as Int
+                try {
+                    if (view.isAttachedToWindow) {
+                        windowManager.updateViewLayout(view, lp)
+                    }
+                } catch (ignored: Exception) {
+                }
+            }
+            start()
+        }
+    }
+
     private fun setHudMode(mode: HudMode, detail: String = "") {
-        val effectiveMode = if (isStandby || isSleeping) HudMode.HIDDEN else mode
+        val effectiveMode = if (isStandby || isSleeping || isDestroying) HudMode.HIDDEN else mode
         ChatUiBridge.setResponding(effectiveMode != HudMode.HIDDEN)
         mainHandler.post {
+            if (isDestroying) return@post
             val view = hudOverlayView ?: return@post
             val params = hudLayoutParams
             val compact = isOtherAppOpen()
+
             if (effectiveMode != HudMode.HIDDEN && params != null) {
-                val targetW = if (compact) {
-                    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 56f, resources.displayMetrics).toInt()
-                } else {
-                    WindowManager.LayoutParams.MATCH_PARENT
-                }
-                val targetH = if (compact) {
-                    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 56f, resources.displayMetrics).toInt()
-                } else {
-                    WindowManager.LayoutParams.MATCH_PARENT
-                }
-                val targetY = if (compact) {
-                    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 10f, resources.displayMetrics).toInt()
-                } else {
-                    0
-                }
-                if (params.width != targetW || params.height != targetH || params.y != targetY) {
-                    params.width = targetW
-                    params.height = targetH
-                    params.y = targetY
+                val switchingLayout = (isCompactOverlay != compact) ||
+                    (compact && params.gravity != (Gravity.TOP or Gravity.START)) ||
+                    (!compact && params.width != WindowManager.LayoutParams.MATCH_PARENT)
+
+                if (switchingLayout) {
+                    snapAnimator?.cancel()
+                    isCompactOverlay = compact
+                    if (compact) {
+                        val dm = resources.displayMetrics
+                        val bubblePx = dpToPx(BUBBLE_SIZE_DP)
+                        val marginPx = dpToPx(BUBBLE_EDGE_MARGIN_DP)
+                        val prefs = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+                        val dockRight = prefs.getBoolean(KEY_BUBBLE_RIGHT, true)
+                        val savedYDp = prefs.getFloat(KEY_BUBBLE_Y_DP, 130f)
+                        val minY = dpToPx(44f)
+                        val maxY = (dm.heightPixels - bubblePx - dpToPx(72f)).coerceAtLeast(minY)
+
+                        params.width = bubblePx
+                        params.height = bubblePx
+                        params.gravity = Gravity.TOP or Gravity.START
+                        params.x = if (dockRight) {
+                            (dm.widthPixels - bubblePx - marginPx).coerceAtLeast(marginPx)
+                        } else {
+                            marginPx
+                        }
+                        params.y = dpToPx(savedYDp).coerceIn(minY, maxY)
+                        params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                    } else {
+                        params.width = WindowManager.LayoutParams.MATCH_PARENT
+                        params.height = WindowManager.LayoutParams.MATCH_PARENT
+                        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                        params.x = 0
+                        params.y = 0
+                        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    }
                     try {
-                        windowManager.updateViewLayout(view, params)
+                        if (view.isAttachedToWindow) {
+                            windowManager.updateViewLayout(view, params)
+                        }
+                    } catch (ignored: Exception) {
+                    }
+                }
+            } else if (effectiveMode == HudMode.HIDDEN && params != null) {
+                isCompactOverlay = false
+                if ((params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                    params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    try {
+                        if (view.isAttachedToWindow) {
+                            windowManager.updateViewLayout(view, params)
+                        }
                     } catch (ignored: Exception) {
                     }
                 }
             }
+
             view.setState(effectiveMode, compact)
         }
     }
@@ -975,7 +1172,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun listenForWakeWord() {
-        if (!isRunning || liveSessionActive || isSleeping) return
+        if (!isRunning || isDestroying || liveSessionActive || isSleeping) return
         syncMediaSessionWithPlayback()
         setHudMode(HudMode.HIDDEN)
         if (!LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) {
@@ -988,7 +1185,7 @@ class FloatingAssistantService : Service() {
             return
         }
         mainHandler.post {
-            if (liveSessionActive || isSleeping || isMediaPlaying()) return@post
+            if (isDestroying || liveSessionActive || isSleeping || isMediaPlaying()) return@post
             try {
                 if (speechRecognizer == null) recreateSpeechRecognizer()
                 val locale = ConversationManager.getLocale(this@FloatingAssistantService)
@@ -1028,7 +1225,7 @@ class FloatingAssistantService : Service() {
                     }
 
                     override fun onError(e: Int) {
-                        if (liveSessionActive || isSleeping) return
+                        if (isDestroying || liveSessionActive || isSleeping) return
                         setHudMode(HudMode.HIDDEN)
                         if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || e == SpeechRecognizer.ERROR_CLIENT) {
                             recreateSpeechRecognizer()
@@ -1050,7 +1247,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun handleWakeCandidates(candidates: List<String>) {
-        if (liveSessionActive) return
+        if (isDestroying || liveSessionActive) return
         if (candidates.isEmpty()) {
             listenForWakeWord()
             return
@@ -1126,7 +1323,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun startLiveSession(initialPrompt: String) {
-        if (liveSessionActive) return
+        if (isDestroying || liveSessionActive) return
         isSleeping = false
         isStandby = false
         val apiKey = resolveGeminiApiKey()
@@ -1141,7 +1338,7 @@ class FloatingAssistantService : Service() {
         modelSpeaking = false
         syncMediaSessionWithPlayback()
         releaseSpeechRecognizer()
-        setHudMode(HudMode.LISTENING, "CONNECTING")
+        setHudMode(HudMode.THINKING, "CONNECTING")
         requestDuckFocus()
         routeBluetoothMic(true)
         initAudioTrack()
@@ -1153,6 +1350,7 @@ class FloatingAssistantService : Service() {
                 modelSpeaking = true
                 liveClient?.setAudioPriority(true)
                 lastAudioChunkAt = System.currentTimeMillis()
+                hudOverlayView?.setAudioLevel(computePcmRmsLevel(pcm))
                 setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
                 try {
                     val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
@@ -1166,6 +1364,7 @@ class FloatingAssistantService : Service() {
                     delay(250L)
                     if (System.currentTimeMillis() - lastAudioChunkAt >= 200L) {
                         modelSpeaking = false
+                        hudOverlayView?.setAudioLevel(0f)
                         liveClient?.setAudioPriority(false)
                         if (returnToStandbyAfterTurn) {
                             returnToStandbyAfterTurn = false
@@ -1194,6 +1393,7 @@ class FloatingAssistantService : Service() {
             },
             onStatus = { status ->
                 mainHandler.post {
+                    if (isDestroying) return@post
                     if (status == "connected") {
                         liveConnected = true
                         consecutiveCloseCount = 0
@@ -1202,7 +1402,7 @@ class FloatingAssistantService : Service() {
                             if (micJob == null) startMicStreamLoop(active)
                         }
                     } else {
-                        val wasUnexpected = !liveConnected
+                        val wasUnexpected = !liveConnected && liveSessionActive && !isSleeping && !isStandby
                         if (wasUnexpected) {
                             consecutiveCloseCount = (consecutiveCloseCount + 1).coerceAtMost(4)
                         }
@@ -1287,13 +1487,13 @@ class FloatingAssistantService : Service() {
             val buf = ByteArray(3200)
             try {
                 recorder.startRecording()
-                while (isActive && liveSessionActive) {
+                while (isActive && liveSessionActive && !isDestroying) {
                     if (!LlmClient.isOnline(this@FloatingAssistantService)) {
                         mainHandler.post { stopLiveSession() }
                         break
                     }
                     val read = recorder.read(buf, 0, buf.size)
-                    if (read > 0 && !modelSpeaking && client.isConnected()) {
+                    if (read > 0 && !modelSpeaking && client.isConnected() && isActive) {
                         client.sendPcm16kChunk(buf.copyOf(read))
                     }
                 }
@@ -1317,6 +1517,7 @@ class FloatingAssistantService : Service() {
         liveSessionActive = false
         liveConnected = false
         modelSpeaking = false
+        hudOverlayView?.setAudioLevel(0f)
         if (goBackToStandby) {
             isStandby = true
             saveStandbyState(true)
@@ -1331,7 +1532,7 @@ class FloatingAssistantService : Service() {
         routeBluetoothMic(false)
         releaseDuckFocus()
         syncMediaSessionWithPlayback()
-        if (!isSleeping) {
+        if (!isSleeping && !isDestroying && isRunning) {
             val restartDelayMs = if (unexpectedClose) {
                 (1800L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(6000L)
             } else {
@@ -1430,10 +1631,14 @@ class FloatingAssistantService : Service() {
     }
 
     override fun onDestroy() {
+        isDestroying = true
         isRunning = false
+        snapAnimator?.cancel()
+        snapAnimator = null
         pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSinglePressRunnable = null
         pendingSinglePressAt = 0L
+        mainHandler.removeCallbacksAndMessages(null)
         setHudMode(HudMode.HIDDEN)
         stopLiveSession()
         routeBluetoothMic(false)
@@ -1451,6 +1656,7 @@ class FloatingAssistantService : Service() {
         } catch (ignored: Exception) {
         }
         hudOverlayView = null
+        hudLayoutParams = null
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (ignored: Exception) {
