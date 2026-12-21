@@ -225,13 +225,28 @@ class FloatingAssistantService : Service() {
                 val cy = height / 2f
                 val r = (minOf(width, height) * 0.38f) *
                     (1f + Math.sin(pulsePhase.toDouble()).toFloat() * (if (responding) 0.08f else 0.04f))
-                solidPaint.color = if (responding) Color.parseColor("#F59E0B") else Color.parseColor("#DC2626")
-                canvas.drawCircle(cx, cy, r, solidPaint)
-                arcPaint.strokeWidth = 3f
-                arcPaint.color = if (responding) Color.parseColor("#FEF3C7") else Color.parseColor("#FCA5A5")
-                ovalRect.set(cx - r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy + r * 0.62f)
-                canvas.drawArc(ovalRect, ringAngle, 110f, false, arcPaint)
-                canvas.drawArc(ovalRect, ringAngle + 180f, 110f, false, arcPaint)
+                val compactAvatar = MaplePersonaStore.getAvatar(context)
+                if (compactAvatar != MapleAvatarStyle.HOLO) {
+                    MaplePersonaStore.drawAvatar(
+                        canvas = canvas,
+                        style = compactAvatar,
+                        cx = cx,
+                        cy = cy,
+                        radius = r * 1.15f,
+                        responding = responding,
+                        phase = pulsePhase,
+                        primaryColor = Color.parseColor("#DC2626"),
+                        accentColor = Color.parseColor("#F59E0B")
+                    )
+                } else {
+                    solidPaint.color = if (responding) Color.parseColor("#F59E0B") else Color.parseColor("#DC2626")
+                    canvas.drawCircle(cx, cy, r, solidPaint)
+                    arcPaint.strokeWidth = 3f
+                    arcPaint.color = if (responding) Color.parseColor("#FEF3C7") else Color.parseColor("#FCA5A5")
+                    ovalRect.set(cx - r * 0.62f, cy - r * 0.62f, cx + r * 0.62f, cy + r * 0.62f)
+                    canvas.drawArc(ovalRect, ringAngle, 110f, false, arcPaint)
+                    canvas.drawArc(ovalRect, ringAngle + 180f, 110f, false, arcPaint)
+                }
                 ringAngle = (ringAngle + if (responding) 7f else 3.5f) % 360f
                 pulsePhase += if (responding) 0.16f else 0.08f
                 postInvalidateOnAnimation()
@@ -264,6 +279,26 @@ class FloatingAssistantService : Service() {
                 Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, baseRadius * 1.55f, auraPaint)
+
+            val avatarStyle = MaplePersonaStore.getAvatar(context)
+            if (avatarStyle != MapleAvatarStyle.HOLO) {
+                MaplePersonaStore.drawAvatar(
+                    canvas = canvas,
+                    style = avatarStyle,
+                    cx = cx,
+                    cy = cy,
+                    radius = baseRadius,
+                    responding = responding,
+                    phase = pulsePhase,
+                    primaryColor = Color.argb(245, goldR, goldG, goldB),
+                    accentColor = Color.argb(255, 255, 224, 130)
+                )
+                yaw += if (responding) 0.042f else 0.019f
+                ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
+                pulsePhase += if (responding) 0.15f else 0.06f
+                postInvalidateOnAnimation()
+                return
+            }
 
             val baseCenterY = (cy + baseRadius * 1.38f).coerceAtMost(height * 0.87f)
             val baseRx = baseRadius * 0.94f
@@ -1120,7 +1155,9 @@ class FloatingAssistantService : Service() {
                 lastAudioChunkAt = System.currentTimeMillis()
                 setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
                 try {
-                    audioTrack?.write(pcm, 0, pcm.size)
+                    val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
+                    val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
+                    audioTrack?.write(processed, 0, processed.size)
                 } catch (ignored: Exception) {
                 }
             },
@@ -1211,7 +1248,10 @@ class FloatingAssistantService : Service() {
             .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-            .apply { play() }
+            .apply {
+                MaplePersonaStore.applyVoiceToAudioTrack(this, MaplePersonaStore.getVoice(this@FloatingAssistantService))
+                play()
+            }
     }
 
     private fun releaseAudioTrack() {
