@@ -8,6 +8,7 @@ import android.graphics.RectF
 import android.media.AudioTrack
 import android.media.PlaybackParams
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 
 enum class MapleAvatarStyle(val id: String, val label: String) {
@@ -129,48 +130,104 @@ object MaplePersonaStore {
             color = if (responding) accentColor else primaryColor
         }
         val mouthOpen = if (responding) {
-            radius * (0.06f + 0.10f * kotlin.math.abs(sin(phase.toDouble())).toFloat())
+            radius * (0.06f + 0.10f * abs(sin(phase.toDouble())).toFloat())
         } else {
             radius * 0.025f
         }
 
         when (style) {
             MapleAvatarStyle.ROBOT -> {
-                val box = RectF(cx - radius * 0.72f, cy - radius * 0.68f, cx + radius * 0.72f, cy + radius * 0.68f)
+                val box = RectF(
+                    cx - radius * 0.72f,
+                    cy - radius * 0.68f,
+                    cx + radius * 0.72f,
+                    cy + radius * 0.68f
+                )
                 canvas.drawRoundRect(box, radius * 0.22f, radius * 0.22f, fill)
                 canvas.drawRoundRect(box, radius * 0.22f, radius * 0.22f, stroke)
                 canvas.drawLine(cx, box.top, cx, box.top - radius * 0.24f, stroke)
                 canvas.drawCircle(cx, box.top - radius * 0.28f, radius * 0.07f, glow)
-                val visor = RectF(cx - radius * 0.50f, cy - radius * 0.26f, cx + radius * 0.50f, cy + radius * 0.02f)
+                val visor = RectF(
+                    cx - radius * 0.50f,
+                    cy - radius * 0.26f,
+                    cx + radius * 0.50f,
+                    cy + radius * 0.02f
+                )
                 canvas.drawRoundRect(visor, radius * 0.10f, radius * 0.10f, glow)
-                val grille = RectF(cx - radius * 0.36f, cy + radius * 0.24f - mouthOpen, cx + radius * 0.36f, cy + radius * 0.24f + mouthOpen)
+                val grille = RectF(
+                    cx - radius * 0.36f,
+                    cy + radius * 0.24f - mouthOpen,
+                    cx + radius * 0.36f,
+                    cy + radius * 0.24f + mouthOpen
+                )
                 canvas.drawRoundRect(grille, 6f, 6f, stroke)
             }
             MapleAvatarStyle.MAN -> {
                 canvas.drawCircle(cx, cy, radius * 0.72f, fill)
                 canvas.drawCircle(cx, cy, radius * 0.72f, stroke)
-                // Broad brow line and eyes
-                canvas.drawLine(cx - radius * 0.36f, cy - radius * 0.18f, cx - radius * 0.12f, cy - radius * 0.16f, stroke)
-                canvas.drawLine(cx + radius * 0.12f, cy - radius * 0.16f, cx + radius * 0.36f, cy - radius * 0.18f, stroke)
+                canvas.drawLine(
+                    cx - radius * 0.36f,
+                    cy - radius * 0.18f,
+                    cx - radius * 0.12f,
+                    cy - radius * 0.16f,
+                    stroke
+                )
+                canvas.drawLine(
+                    cx + radius * 0.12f,
+                    cy - radius * 0.16f,
+                    cx + radius * 0.36f,
+                    cy - radius * 0.18f,
+                    stroke
+                )
                 canvas.drawCircle(cx - radius * 0.24f, cy - radius * 0.06f, radius * 0.06f, glow)
                 canvas.drawCircle(cx + radius * 0.24f, cy - radius * 0.06f, radius * 0.06f, glow)
-                // Angular jawline accent
-                canvas.drawLine(cx - radius * 0.34f, cy + radius * 0.48f, cx + radius * 0.34f, cy + radius * 0.48f, stroke)
-                val mouth = RectF(cx - radius * 0.22f, cy + radius * 0.24f - mouthOpen, cx + radius * 0.22f, cy + radius * 0.24f + mouthOpen)
+                canvas.drawLine(
+                    cx - radius * 0.34f,
+                    cy + radius * 0.48f,
+                    cx + radius * 0.34f,
+                    cy + radius * 0.48f,
+                    stroke
+                )
+                val mouth = RectF(
+                    cx - radius * 0.22f,
+                    cy + radius * 0.24f - mouthOpen,
+                    cx + radius * 0.22f,
+                    cy + radius * 0.24f + mouthOpen
+                )
                 canvas.drawRoundRect(mouth, 10f, 10f, glow)
             }
             MapleAvatarStyle.SIREN -> {
-                // Flowing outer hair halo
-                val halo = RectF(cx - radius * 0.84f, cy - radius * 0.78f, cx + radius * 0.84f, cy + radius * 0.86f)
+                val halo = RectF(
+                    cx - radius * 0.84f,
+                    cy - radius * 0.78f,
+                    cx + radius * 0.84f,
+                    cy + radius * 0.86f
+                )
                 canvas.drawOval(halo, stroke)
                 canvas.drawCircle(cx, cy, radius * 0.66f, fill)
                 canvas.drawCircle(cx, cy, radius * 0.66f, stroke)
-                // Winged eyes
                 canvas.drawCircle(cx - radius * 0.23f, cy - radius * 0.08f, radius * 0.065f, glow)
                 canvas.drawCircle(cx + radius * 0.23f, cy - radius * 0.08f, radius * 0.065f, glow)
-                canvas.drawLine(cx - radius * 0.30f, cy - radius * 0.12f, cx - radius * 0.42f, cy - radius * 0.19f, stroke)
-                canvas.drawLine(cx + radius * 0.30f, cy - radius * 0.12f, cx + radius * 0.42f, cy - radius * 0.19f, stroke)
-                val lips = RectF(cx - radius * 0.20f, cy + radius * 0.24f - mouthOpen, cx + radius * 0.20f, cy + radius * 0.24f + mouthOpen)
+                canvas.drawLine(
+                    cx - radius * 0.30f,
+                    cy - radius * 0.12f,
+                    cx - radius * 0.42f,
+                    cy - radius * 0.19f,
+                    stroke
+                )
+                canvas.drawLine(
+                    cx + radius * 0.30f,
+                    cy - radius * 0.12f,
+                    cx + radius * 0.42f,
+                    cy - radius * 0.19f,
+                    stroke
+                )
+                val lips = RectF(
+                    cx - radius * 0.20f,
+                    cy + radius * 0.24f - mouthOpen,
+                    cx + radius * 0.20f,
+                    cy + radius * 0.24f + mouthOpen
+                )
                 canvas.drawOval(lips, glow)
             }
             MapleAvatarStyle.HOLO -> Unit
