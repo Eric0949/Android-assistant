@@ -3,10 +3,14 @@ package com.example.myassistant
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -37,27 +41,36 @@ object WebAiBridge {
     private var sharedWebView: WebView? = null
     @Volatile
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    @Volatile
+    var lastLoadError: String = ""
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun normalizeUrl(rawInput: String): String {
+        val cleaned = rawInput.trim().replace("\\s+".toRegex(), "")
+        return when {
+            cleaned.isEmpty() -> DEFAULT_URL
+            cleaned.startsWith("http://", ignoreCase = true) ||
+                cleaned.startsWith("https://", ignoreCase = true) -> cleaned
+            else -> "https://$cleaned"
+        }
+    }
 
     fun loadConfig(context: Context): WebAiConfig {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val stored = prefs.getString(KEY_URL, DEFAULT_URL).orEmpty()
         return WebAiConfig(
             enabled = prefs.getBoolean(KEY_ENABLED, false),
-            siteUrl = prefs.getString(KEY_URL, DEFAULT_URL).orEmpty().ifBlank { DEFAULT_URL },
+            siteUrl = normalizeUrl(stored),
             summarizeReply = prefs.getBoolean(KEY_SUMMARIZE, true)
         )
     }
 
     fun saveConfig(context: Context, config: WebAiConfig) {
-        val trimmed = config.siteUrl.trim()
-        val cleanUrl = when {
-            trimmed.isEmpty() -> DEFAULT_URL
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-            else -> "https://$trimmed"
-        }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENABLED, config.enabled)
-            .putString(KEY_URL, cleanUrl)
+            .putString(KEY_URL, normalizeUrl(config.siteUrl))
             .putBoolean(KEY_SUMMARIZE, config.summarizeReply)
             .apply()
     }
@@ -79,7 +92,31 @@ object WebAiBridge {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                    if (scheme != "http" && scheme != "https") {
+                        return true
+                    }
+                    lastLoadError = ""
+                    return false
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        val desc = error?.description?.toString().orEmpty()
+                        val failing = request.url?.toString().orEmpty()
+                        lastLoadError = "$desc ($failing)"
+                    }
+                }
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onShowFileChooser(
                     webView: WebView?,
@@ -99,8 +136,11 @@ object WebAiBridge {
     }
 
     fun reloadConfiguredUrl(context: Context) {
+        lastLoadError = ""
         val cfg = loadConfig(context)
-        getOrCreateWebView(context).loadUrl(cfg.siteUrl)
+        mainHandler.post {
+            getOrCreateWebView(context).loadUrl(cfg.siteUrl)
+        }
     }
 
     private suspend fun evalJs(webView: WebView, script: String): String =
@@ -137,6 +177,9 @@ object WebAiBridge {
         }
 
         delay(900L)
+        if (lastLoadError.isNotBlank()) {
+            return false to "Page load failed: $lastLoadError"
+        }
         val beforeText = evalJs(wv, scrapeLatestResponseJs())
 
         if (jpegBytes != null && jpegBytes.isNotEmpty()) {
@@ -222,7 +265,6 @@ object WebAiBridge {
                 }
             }
         }
-
         if (lastSeen.isNotEmpty()) {
             val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
             return true to finalAnswer
@@ -252,10 +294,10 @@ object WebAiBridge {
     """.trimIndent()
 
     private fun compileLocally(raw: String): String {
-        val cleaned = raw.replace(Regex("\\n{3,}"), "\n\n").trim()
+        val cleaned = raw.replace(Regex("""\n{3,}"""), "\n\n").trim()
         if (cleaned.length <= 650) return cleaned
         val sentences = cleaned
-            .split(Regex("(?<=[.!?])\\s+|\\n+"))
+            .split(Regex("""(?<=[.!?])\s+|\n+"""))
             .map { it.trim() }
             .filter { it.length >= 20 }
         if (sentences.size <= 5) return cleaned
