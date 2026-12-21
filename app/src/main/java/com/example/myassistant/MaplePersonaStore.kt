@@ -3,6 +3,7 @@ package com.example.myassistant
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -14,7 +15,10 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 enum class MapleAvatarStyle(val id: String, val label: String) {
     HOLO("HOLO", "Holo Core"),
@@ -76,7 +80,116 @@ object MaplePersonaStore {
     private const val COMB_MAX_SAMPLES = 256
     private const val DECIMATE_FACTOR = 3
 
-    private data class Projected3D(val sx: Float, val sy: Float, val zCam: Float, val depth: Float)
+    // Sculptural 3D anatomical quad-mesh resolution (tuned for smooth 60 FPS on Android)
+    private const val MESH_COLS = 36
+    private const val MESH_ROWS = 30
+    private const val VERT_COUNT = MESH_COLS * MESH_ROWS
+    private const val QUAD_COUNT = (MESH_COLS - 1) * (MESH_ROWS - 1)
+
+    // Precomputed rest vertex buffers (zero per-frame GC allocations!)
+    private class RestVert(
+        val x: Float,
+        val y: Float, // Canonical Android Y: negative = UP (crown), positive = DOWN (shoulders)
+        val z: Float, // Positive = toward viewer
+        val headMask: Float,
+        val bodyBlend: Float,
+        val jawW: Float,
+        val lowerLipW: Float,
+        val upperLipW: Float,
+        val cornerLW: Float,
+        val cornerRW: Float,
+        val browLW: Float,
+        val browRW: Float,
+        val browInnerW: Float,
+        val cheekW: Float,
+        val chestW: Float,
+        val eyeCut: Float
+    )
+
+    private class MeshQuad(
+        val a: Int,
+        val b: Int,
+        val c: Int,
+        val d: Int,
+        val avgEyeCut: Float
+    )
+
+    private class QuadSortItem(
+        var idx: Int = 0,
+        var z: Float = 0f,
+        var nx: Float = 0f,
+        var ny: Float = 0f,
+        var nz: Float = 0f
+    )
+
+    private class Palette(
+        val accent: IntArray,
+        val line: IntArray,
+        val rim: IntArray,
+        val deep: IntArray,
+        val eye: IntArray,
+        val bar: IntArray
+    )
+
+    private val PAL_IDLE = Palette(
+        accent = intArrayOf(132, 206, 255),
+        line = intArrayOf(148, 202, 255),
+        rim = intArrayOf(244, 250, 255),
+        deep = intArrayOf(54, 92, 176),
+        eye = intArrayOf(228, 248, 255),
+        bar = intArrayOf(58, 102, 190)
+    )
+    private val PAL_LISTENING = Palette(
+        accent = intArrayOf(88, 232, 255),
+        line = intArrayOf(108, 224, 255),
+        rim = intArrayOf(232, 252, 255),
+        deep = intArrayOf(32, 114, 188),
+        eye = intArrayOf(212, 252, 255),
+        bar = intArrayOf(36, 148, 210)
+    )
+    private val PAL_THINKING = Palette(
+        accent = intArrayOf(162, 146, 255),
+        line = intArrayOf(152, 170, 255),
+        rim = intArrayOf(240, 236, 255),
+        deep = intArrayOf(72, 66, 188),
+        eye = intArrayOf(226, 220, 255),
+        bar = intArrayOf(86, 72, 204)
+    )
+    private val PAL_RESPONDING = Palette(
+        accent = intArrayOf(120, 225, 255),
+        line = intArrayOf(174, 224, 255),
+        rim = intArrayOf(255, 255, 255),
+        deep = intArrayOf(58, 118, 215),
+        eye = intArrayOf(245, 252, 255),
+        bar = intArrayOf(70, 136, 228)
+    )
+
+    // Reusable working buffers to avoid allocations inside Canvas.onDraw()
+    private val wx = FloatArray(VERT_COUNT)
+    private val wy = FloatArray(VERT_COUNT)
+    private val wz = FloatArray(VERT_COUNT)
+    private val sx = FloatArray(VERT_COUNT)
+    private val sy = FloatArray(VERT_COUNT)
+    private val sz = FloatArray(VERT_COUNT)
+
+    private val restVerts: Array<RestVert> by lazy { buildRestVerts() }
+    private val meshQuads: Array<MeshQuad> by lazy { buildMeshQuads(restVerts) }
+    private val quadOrder: Array<QuadSortItem> by lazy { Array(QUAD_COUNT) { QuadSortItem(it) } }
+    private val tmpPath = Path()
+    private val clipPath = Path()
+    private val tmpRect = RectF()
+    private val wirePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
 
     private var carrierPhaseA = 0.0
     private var carrierPhaseB = 0.0
@@ -177,6 +290,10 @@ object MaplePersonaStore {
         return out
     }
 
+    /**
+     * Full avatar renderer (used in main assistant screen).
+     * Syncs automatically with AIAvatar.state, AIAvatar.emotion, and AIAvatar.resolvedVisemes().
+     */
     fun drawAvatar(
         canvas: Canvas,
         style: MapleAvatarStyle,
@@ -190,7 +307,15 @@ object MaplePersonaStore {
     ) {
         if (style == MapleAvatarStyle.HOLO) return
         if (style == MapleAvatarStyle.DATA_MESH) {
-            drawDataMeshAvatar(canvas, cx, cy, radius, responding, phase)
+            drawDataMeshAvatar(
+                canvas = canvas,
+                cx = cx,
+                cy = cy,
+                radius = radius,
+                responding = responding,
+                phase = phase,
+                compactBubble = false
+            )
             return
         }
 
@@ -318,10 +443,412 @@ object MaplePersonaStore {
         }
     }
 
+    /**
+     * Compact Floating Bubble renderer for Android overlay / chat-head Views.
+     */
+    fun drawFloatingBubble(
+        canvas: Canvas,
+        style: MapleAvatarStyle,
+        cx: Float,
+        cy: Float,
+        bubbleRadius: Float,
+        responding: Boolean,
+        phase: Float,
+        primaryColor: Int,
+        accentColor: Int
+    ) {
+        val state = AIAvatar.state
+        val vis = AIAvatar.resolvedVisemes(phase, responding)
+        val isSpeaking = responding || state == AvatarState.RESPONDING || vis.open > 0.05f
+        val isThinking = state == AvatarState.THINKING
+        val isListening = state == AvatarState.LISTENING
+        val pal = paletteFor(state, isSpeaking)
+        val energy = if (isSpeaking) vis.open.coerceIn(0f, 1f) else 0f
+
+        if (isListening || isSpeaking) {
+            val speed = if (isSpeaking) 0.9f else 0.55f
+            val t = (phase * speed) % 1f
+            val ringR = bubbleRadius * (0.98f + t * 0.42f)
+            val ringA = ((1f - t) * (if (isSpeaking) 190f else 155f)).toInt().coerceIn(0, 220)
+            ringPaint.pathEffect = null
+            ringPaint.strokeWidth = (bubbleRadius * 0.032f).coerceAtLeast(1.8f)
+            ringPaint.color = rgb(pal.accent, ringA)
+            canvas.drawCircle(cx, cy, ringR, ringPaint)
+        }
+
+        fillPaint.shader = RadialGradient(
+            cx, cy, bubbleRadius * 1.38f,
+            intArrayOf(
+                rgb(pal.accent, (95 + energy * 95f).toInt().coerceIn(60, 195)),
+                rgb(pal.deep, 38),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0.58f, 0.80f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, bubbleRadius * 1.38f, fillPaint)
+        fillPaint.shader = null
+
+        canvas.save()
+        clipPath.reset()
+        clipPath.addCircle(cx, cy, bubbleRadius, Path.Direction.CW)
+        canvas.clipPath(clipPath)
+
+        fillPaint.shader = RadialGradient(
+            cx, cy - bubbleRadius * 0.12f, bubbleRadius * 1.08f,
+            intArrayOf(
+                Color.rgb(
+                    (12 + pal.accent[0] * 0.12f).toInt(),
+                    (22 + pal.accent[1] * 0.12f).toInt(),
+                    (46 + pal.accent[2] * 0.16f).toInt()
+                ),
+                Color.rgb(4, 9, 24),
+                Color.rgb(1, 3, 10)
+            ),
+            floatArrayOf(0f, 0.68f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, bubbleRadius, fillPaint)
+        fillPaint.shader = null
+
+        if (style == MapleAvatarStyle.DATA_MESH || style == MapleAvatarStyle.HOLO) {
+            drawDataMeshAvatar(
+                canvas = canvas,
+                cx = cx,
+                cy = cy,
+                radius = bubbleRadius * 1.06f,
+                responding = responding,
+                phase = phase,
+                compactBubble = true
+            )
+        } else {
+            drawAvatar(
+                canvas = canvas,
+                style = style,
+                cx = cx,
+                cy = cy,
+                radius = bubbleRadius * 0.92f,
+                responding = responding,
+                phase = phase,
+                primaryColor = primaryColor,
+                accentColor = accentColor
+            )
+        }
+
+        fillPaint.shader = RadialGradient(
+            cx - bubbleRadius * 0.28f,
+            cy - bubbleRadius * 0.56f,
+            bubbleRadius * 0.85f,
+            intArrayOf(Color.argb(46, 255, 255, 255), Color.TRANSPARENT),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, bubbleRadius, fillPaint)
+        fillPaint.shader = null
+        canvas.restore()
+
+        ringPaint.pathEffect = null
+        ringPaint.strokeWidth = (bubbleRadius * (0.042f + energy * 0.015f)).coerceAtLeast(2.2f)
+        ringPaint.color = rgb(pal.accent, (185 + energy * 60f).toInt().coerceIn(160, 245))
+        canvas.drawCircle(cx, cy, bubbleRadius, ringPaint)
+
+        if (isThinking || isListening || isSpeaking) {
+            val arcR = bubbleRadius * 1.12f
+            tmpRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
+            val spinDeg = (phase * (if (isThinking) 190f else if (isSpeaking) -115f else 52f)) % 360f
+            ringPaint.strokeWidth = (bubbleRadius * 0.045f).coerceAtLeast(2.4f)
+            ringPaint.color = rgb(pal.rim, if (isThinking) 235 else 185)
+            ringPaint.pathEffect = if (isListening) DashPathEffect(floatArrayOf(18f, 20f), 0f) else null
+            val sweep = when {
+                isThinking -> 88f
+                isSpeaking -> 135f
+                else -> 360f
+            }
+            canvas.drawArc(tmpRect, spinDeg, sweep, false, ringPaint)
+            ringPaint.pathEffect = null
+        }
+
+        val badgeR = bubbleRadius * 0.17f
+        val bx = cx + bubbleRadius * 0.72f
+        val by = cy + bubbleRadius * 0.72f
+        fillPaint.color = Color.argb(235, 5, 11, 26)
+        canvas.drawCircle(bx, by, badgeR, fillPaint)
+        ringPaint.strokeWidth = (badgeR * 0.18f).coerceAtLeast(1.4f)
+        ringPaint.color = rgb(pal.accent, 230)
+        canvas.drawCircle(bx, by, badgeR, ringPaint)
+        fillPaint.color = rgb(pal.rim, 245)
+        canvas.drawCircle(bx, by, badgeR * (0.34f + energy * 0.18f), fillPaint)
+    }
+
+    // =========================================================================
+    // SCULPTURAL 3D WIREFRAME BUST ENGINE (NO EXTERNAL DEPS, ZERO GC ALLOCS)
+    // =========================================================================
+
+    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+    private fun clamp(v: Float, lo: Float, hi: Float): Float = if (v < lo) lo else if (v > hi) hi else v
+
+    private fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+        val t = clamp((x - e0) / (e1 - e0), 0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun gauss(d: Float, s: Float): Float {
+        val u = d / s
+        return exp((-0.5f * u * u).toDouble()).toFloat()
+    }
+
     private fun gauss2D(dx: Float, dy: Float, sx: Float, sy: Float): Float {
         val ux = dx / sx
         val uy = dy / sy
         return exp((-0.5f * (ux * ux + uy * uy)).toDouble()).toFloat()
+    }
+
+    private fun rgb(c: IntArray, alpha: Int): Int {
+        return Color.argb(alpha.coerceIn(0, 255), c[0].coerceIn(0, 255), c[1].coerceIn(0, 255), c[2].coerceIn(0, 255))
+    }
+
+    private fun mixRgb(a: IntArray, b: IntArray, t: Float, alpha: Int): Int {
+        val k = clamp(t, 0f, 1f)
+        return Color.argb(
+            alpha.coerceIn(0, 255),
+            lerp(a[0].toFloat(), b[0].toFloat(), k).toInt().coerceIn(0, 255),
+            lerp(a[1].toFloat(), b[1].toFloat(), k).toInt().coerceIn(0, 255),
+            lerp(a[2].toFloat(), b[2].toFloat(), k).toInt().coerceIn(0, 255)
+        )
+    }
+
+    private fun paletteFor(state: AvatarState, isSpeaking: Boolean): Palette = when {
+        state == AvatarState.THINKING -> PAL_THINKING
+        state == AvatarState.LISTENING -> PAL_LISTENING
+        isSpeaking || state == AvatarState.RESPONDING -> PAL_RESPONDING
+        else -> PAL_IDLE
+    }
+
+    private fun mapU(i: Int): Float {
+        val s = (i.toFloat() / (MESH_COLS - 1).toFloat()) * 2f - 1f
+        return s * (0.58f + 0.42f * s * s)
+    }
+
+    private fun mapYUp(j: Int): Float {
+        val t = j.toFloat() / (MESH_ROWS - 1).toFloat()
+        return if (t < 0.70f) {
+            lerp(1.26f, -1.04f, t / 0.70f)
+        } else {
+            lerp(-1.04f, -2.30f, (t - 0.70f) / 0.30f)
+        }
+    }
+
+    private fun buildRestVerts(): Array<RestVert> {
+        val out = arrayOfNulls<RestVert>(VERT_COUNT)
+        for (j in 0 until MESH_ROWS) {
+            val yUp = mapYUp(j)
+            for (i in 0 until MESH_COLS) {
+                val u = mapU(i)
+                out[j * MESH_COLS + i] = computeBaseVertex(u, yUp)
+            }
+        }
+        @Suppress("UNCHECKED_CAST")
+        return out as Array<RestVert>
+    }
+
+    private fun computeBaseVertex(u: Float, yUpIn: Float): RestVert {
+        var y = yUpIn
+        val headMask = 1f - smoothstep(-0.88f, -1.26f, y)
+        val bodyMask = smoothstep(-0.92f, -1.32f, y)
+        val shoulderT = clamp((-1.02f - y) / 1.28f, 0f, 1f)
+
+        val maxTheta = lerp(PI.toFloat() * 0.74f, PI.toFloat() * 0.46f, smoothstep(-1.10f, -1.85f, y))
+        val theta = u * maxTheta
+        val sinT = sin(theta.toDouble()).toFloat()
+        val cosT = cos(theta.toDouble()).toFloat()
+        val absSin = abs(sinT)
+
+        var rxHead = 0.76f
+        var rzHead = 0.88f
+        var zShift = 0f
+
+        when {
+            y >= 0.36f -> {
+                val ft = clamp((y - 0.36f) / 0.90f, 0f, 1f)
+                val dome = sqrt((1f - ft * ft * 0.985f).coerceAtLeast(0.008f))
+                rxHead = 0.75f * dome
+                rzHead = 0.88f * dome
+                zShift = -0.04f * ft
+            }
+            y >= -0.08f -> {
+                val ct = smoothstep(0.36f, -0.02f, y)
+                rxHead = lerp(0.75f, 0.78f, ct)
+                rzHead = lerp(0.88f, 0.86f, ct)
+            }
+            y >= -0.66f -> {
+                val jt = smoothstep(-0.08f, -0.66f, y)
+                rxHead = lerp(0.78f, 0.59f, jt)
+                rzHead = lerp(0.86f, 0.84f, jt)
+                rxHead += gauss(y + 0.55f, 0.14f) * absSin.pow(2.0f) * 0.055f
+            }
+            else -> {
+                val ch = clamp((-0.66f - y) / 0.44f, 0f, 1f)
+                val curve = (1f - ch * 0.88f).pow(0.62f)
+                rxHead = lerp(0.59f * curve, 0.38f, smoothstep(0.55f, 1f, ch) * (1f - maxOf(0f, cosT) * 0.5f))
+                rzHead = lerp(0.84f, 0.74f, ch)
+                zShift = -smoothstep(-0.88f, -1.16f, y) * 0.24f
+            }
+        }
+
+        val frontFlat = maxOf(0f, cosT).pow(4f) * headMask
+        var x = rxHead * sinT
+        var z = rzHead * cosT + zShift - frontFlat * 0.025f
+
+        if (y in -1.08f..-0.35f) {
+            z += gauss2D(sinT, y + 0.90f, 0.32f, 0.13f) * 0.10f
+        }
+
+        val frontMask = smoothstep(0.02f, 0.62f, cosT) * headMask
+        if (frontMask > 0.001f) {
+            val ax = abs(x)
+            val browY = 0.42f + 0.048f * gauss(ax - 0.31f, 0.18f) - 0.018f * gauss(ax, 0.11f)
+            z += gauss(y - browY, 0.082f) * smoothstep(0.66f, 0.24f, ax) * 0.072f * frontMask
+            z -= gauss2D(x, y - 0.34f, 0.095f, 0.075f) * 0.038f * frontMask
+
+            val eyeDX = ax - 0.31f
+            z -= gauss2D(eyeDX, y - 0.215f, 0.17f, 0.118f) * 0.165f * frontMask
+            z += gauss2D(eyeDX, y - 0.118f, 0.155f, 0.042f) * 0.036f * frontMask
+
+            z += gauss2D(ax - 0.46f, y, 0.21f, 0.155f) * 0.095f * frontMask
+            z -= gauss2D(ax - 0.44f, y + 0.36f, 0.16f, 0.185f) * 0.046f * frontMask
+
+            val bridgeVert = smoothstep(0.38f, 0.18f, y) * smoothstep(-0.34f, -0.14f, y)
+            val bridgeRamp = smoothstep(0.36f, -0.14f, y)
+            z += bridgeVert * gauss(ax, lerp(0.082f, 0.102f, bridgeRamp)) * lerp(0.035f, 0.138f, bridgeRamp) * frontMask
+            z += gauss2D(x, y + 0.165f, 0.115f, 0.105f) * 0.105f * frontMask
+            z += gauss2D(x, y + 0.255f, 0.125f, 0.052f) * 0.045f * frontMask
+            z += gauss2D(ax - 0.132f, y + 0.232f, 0.072f, 0.058f) * 0.092f * frontMask
+            z -= gauss2D(ax - 0.082f, y + 0.285f, 0.036f, 0.025f) * 0.058f * frontMask
+
+            z -= gauss2D(x, y + 0.395f, 0.042f, 0.065f) * 0.022f * frontMask
+            val cupid = 1f - 0.26f * gauss(ax, 0.035f)
+            val uLipY = -0.495f - 0.026f * (ax / 0.30f) * (ax / 0.30f)
+            z += gauss(y - uLipY, 0.046f) * gauss(ax, 0.22f) * cupid * 0.068f * frontMask
+            val lLipY = -0.608f + 0.024f * (ax / 0.30f) * (ax / 0.30f)
+            z += gauss(y - lLipY, 0.055f) * gauss(ax, 0.195f) * 0.082f * frontMask
+            val seamY = -0.552f + 0.056f * (ax / 0.32f).pow(2f)
+            z -= gauss(y - seamY, 0.022f) * gauss(ax, 0.265f) * 0.044f * frontMask
+
+            z -= gauss2D(x, y + 0.742f, 0.155f, 0.055f) * 0.042f * frontMask
+            z -= gauss2D(ax - 0.62f, y - 0.34f, 0.14f, 0.16f) * 0.045f * frontMask
+
+            val ear = gauss2D(ax - 0.75f, y - 0.02f, 0.08f, 0.22f) * smoothstep(0.30f, 0f, cosT)
+            if (x != 0f) x += (if (x > 0f) 1f else -1f) * ear * 0.06f
+        }
+
+        if (bodyMask > 0.001f) {
+            val rxBody = 0.44f + shoulderT.pow(1.48f) * 2.15f
+            val rzBody = lerp(0.46f, 0.78f, shoulderT.pow(0.85f))
+            val zBodyOff = lerp(-0.18f, -0.02f, shoulderT.pow(0.9f))
+            val bx = rxBody * sin((theta * (1f + shoulderT * 0.18f)).toDouble()).toFloat()
+            var bz = rzBody * cosT + zBodyOff
+            val by = y - absSin.pow(1.85f) * smoothstep(0.18f, 0.95f, shoulderT) * 0.22f
+
+            val scmX = 0.06f + smoothstep(-1.58f, -1.04f, y) * 0.34f
+            bz += gauss(abs(bx) - scmX, 0.072f) *
+                smoothstep(-1.02f, -1.24f, y) *
+                smoothstep(-1.66f, -1.46f, y) * 0.048f * smoothstep(0.05f, 0.65f, cosT)
+            bz -= gauss2D(bx, by + 1.62f, 0.11f, 0.062f) * 0.042f
+            val clavY = -1.62f - abs(bx) * 0.04f + 0.038f * sin(minOf(abs(bx), 1.3f).toDouble() * 1.9).toFloat()
+            bz += gauss(by - clavY, 0.062f) *
+                smoothstep(0.08f, 0.28f, abs(bx)) *
+                smoothstep(1.5f, 0.95f, abs(bx)) * 0.056f * smoothstep(0.1f, 0.65f, cosT)
+
+            x = lerp(x, bx, bodyMask)
+            z = lerp(z, bz, bodyMask)
+            y = lerp(y, by, bodyMask)
+        }
+
+        val ax = abs(x)
+        val frontW = smoothstep(0f, 0.55f, cosT) * headMask
+        val jawW = smoothstep(-0.48f, -0.62f, y) * (1f - smoothstep(-0.98f, -1.22f, y)) * smoothstep(0.72f, 0.18f, ax)
+        val eyeCut = maxOf(
+            gauss2D(x + 0.31f, y - 0.215f, 0.128f, 0.056f) * frontW,
+            gauss2D(x - 0.31f, y - 0.215f, 0.128f, 0.056f) * frontW
+        )
+
+        return RestVert(
+            x = x,
+            y = -y,
+            z = z,
+            headMask = headMask,
+            bodyBlend = smoothstep(-0.88f, -1.32f, y),
+            jawW = jawW,
+            lowerLipW = gauss2D(x, y + 0.61f, 0.24f, 0.085f) * frontW,
+            upperLipW = gauss2D(x, y + 0.50f, 0.24f, 0.075f) * frontW,
+            cornerLW = gauss2D(x + 0.27f, y + 0.55f, 0.14f, 0.12f) * frontW,
+            cornerRW = gauss2D(x - 0.27f, y + 0.55f, 0.14f, 0.12f) * frontW,
+            browLW = gauss2D(x + 0.30f, y - 0.45f, 0.24f, 0.14f) * frontW,
+            browRW = gauss2D(x - 0.30f, y - 0.45f, 0.24f, 0.14f) * frontW,
+            browInnerW = gauss2D(x, y - 0.43f, 0.16f, 0.13f) * frontW,
+            cheekW = gauss2D(ax - 0.42f, y - 0.02f, 0.22f, 0.16f) * frontW,
+            chestW = smoothstep(-1.35f, -2.08f, y),
+            eyeCut = eyeCut
+        )
+    }
+
+    private fun buildMeshQuads(verts: Array<RestVert>): Array<MeshQuad> {
+        val quads = arrayOfNulls<MeshQuad>(QUAD_COUNT)
+        var idx = 0
+        for (j in 0 until MESH_ROWS - 1) {
+            for (i in 0 until MESH_COLS - 1) {
+                val a = j * MESH_COLS + i
+                val b = a + 1
+                val c = (j + 1) * MESH_COLS + i + 1
+                val d = c - 1
+                val avgEye = (verts[a].eyeCut + verts[b].eyeCut + verts[c].eyeCut + verts[d].eyeCut) * 0.25f
+                quads[idx++] = MeshQuad(a, b, c, d, avgEye)
+            }
+        }
+        @Suppress("UNCHECKED_CAST")
+        return quads as Array<MeshQuad>
+    }
+
+    private class CameraFrame(
+        val cx: Float,
+        val cy: Float,
+        val scale: Float,
+        val camZ: Float,
+        val hm: FloatArray
+    )
+
+    private fun buildRotMat(yaw: Float, pitch: Float, roll: Float): FloatArray {
+        val cy = cos(yaw.toDouble()).toFloat()
+        val sy = sin(yaw.toDouble()).toFloat()
+        val cp = cos(pitch.toDouble()).toFloat()
+        val sp = sin(pitch.toDouble()).toFloat()
+        val cr = cos(roll.toDouble()).toFloat()
+        val sr = sin(roll.toDouble()).toFloat()
+        return floatArrayOf(
+            cy * cr + sy * sp * sr, -cy * sr + sy * sp * cr, sy * cp,
+            cp * sr, cp * cr, -sp,
+            -sy * cr + cy * sp * sr, sy * sr + cy * sp * cr, cy * cp
+        )
+    }
+
+    private fun projectHeadPoint(
+        lx: Float,
+        lyUp: Float,
+        lz: Float,
+        cam: CameraFrame,
+        out: FloatArray
+    ) {
+        val hpY = 0.55f
+        val ly = -lyUp - hpY
+        val m = cam.hm
+        val fx = m[0] * lx + m[1] * ly + m[2] * lz
+        val fy = m[3] * lx + m[4] * ly + m[5] * lz + hpY - 0.34f
+        val fz = m[6] * lx + m[7] * ly + m[8] * lz
+        val dz = (cam.camZ - fz).coerceAtLeast(0.6f)
+        val p = cam.scale / dz
+        out[0] = cam.cx + fx * p
+        out[1] = cam.cy + fy * p
+        out[2] = fz
     }
 
     private fun drawDataMeshAvatar(
@@ -330,239 +857,447 @@ object MaplePersonaStore {
         cy: Float,
         radius: Float,
         responding: Boolean,
-        phase: Float
+        phase: Float,
+        compactBubble: Boolean
     ) {
-        val avatarState = AIAvatar.state
+        val state = AIAvatar.state
         val emo = AIAvatar.emotion
         val vis = AIAvatar.resolvedVisemes(phase, responding)
-        val isSpeaking = responding || avatarState == AvatarState.RESPONDING || vis.open > 0.05f
-        val isThinking = avatarState == AvatarState.THINKING
+        val isSpeaking = responding || state == AvatarState.RESPONDING || vis.open > 0.05f
+        val isThinking = state == AvatarState.THINKING
+        val isListening = state == AvatarState.LISTENING
+        val pal = paletteFor(state, isSpeaking)
+        val verts = restVerts
+        val quads = meshQuads
 
-        val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        val barCount = 14
-        val spanW = radius * 1.95f
-        for (i in 0 until barCount) {
-            val t = i.toFloat() / (barCount - 1).toFloat()
-            val bx = cx - spanW * 0.5f + t * spanW
-            val speedScale = if (isThinking) 0.36f else 0.20f
-            val scroll = (phase * speedScale + i * 0.37f) % 1f
-            val barH = radius * (0.28f + 0.34f * abs(sin((phase * 0.7f + i).toDouble())).toFloat())
-            val topY = cy - radius * 0.92f + scroll * radius * 1.15f
-            val alpha = if (isSpeaking || isThinking) 94 else 54
-            barPaint.color = if (i % 3 == 0) {
-                Color.argb(alpha, 130, 195, 255)
-            } else {
-                Color.argb(alpha - 16, 62, 118, 215)
+        if (!compactBubble) {
+            val barCount = 24
+            val spanW = radius * 2.25f
+            val speedScale = if (isThinking) 0.44f else if (isSpeaking) 0.30f else 0.16f
+            for (i in 0 until barCount) {
+                val t = i.toFloat() / (barCount - 1).toFloat()
+                val bx = cx - spanW * 0.5f + t * spanW
+                val scroll = (phase * speedScale + i * 0.37f) % 1f
+                val pulse = 0.45f + 0.55f * abs(sin((phase * 0.65f + i * 0.9f).toDouble())).toFloat()
+                val barW = radius * (0.018f + (i % 3) * 0.012f)
+                val barH = radius * (0.62f + 0.55f * pulse)
+                val topY = cy - radius * 1.15f + scroll * radius * 0.72f
+                val alpha = (if (isSpeaking || isThinking) 58f else 36f) * pulse
+                fillPaint.color = rgb(if (i % 3 == 0) pal.accent else pal.bar, alpha.toInt())
+                canvas.drawRect(bx - barW, topY, bx + barW, topY + barH, fillPaint)
             }
-            canvas.drawRect(bx - 2.5f, topY, bx + 2.5f, topY + barH, barPaint)
         }
-        val headCy = cy - radius * 0.12f
-        val aura = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = RadialGradient(
-                cx,
-                headCy,
-                radius * 0.98f,
+
+        val auraR = radius * (if (compactBubble) 0.92f else 1.05f)
+        val auraCy = cy - radius * (if (compactBubble) 0.06f else 0.14f)
+        fillPaint.shader = RadialGradient(
+            cx, auraCy, auraR,
+            intArrayOf(
+                rgb(pal.accent, if (isSpeaking) 115 else 78),
+                rgb(pal.deep, 32),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0f, 0.58f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, auraCy, auraR, fillPaint)
+        fillPaint.shader = null
+
+        if (!compactBubble && isThinking) {
+            ringPaint.strokeWidth = (radius * 0.009f).coerceAtLeast(1.4f)
+            ringPaint.color = rgb(pal.accent, 115)
+            ringPaint.pathEffect = DashPathEffect(floatArrayOf(radius * 0.12f, radius * 0.10f), -phase * radius * 0.25f)
+            canvas.save()
+            canvas.translate(cx, auraCy)
+            canvas.rotate(sin((phase * 0.35f).toDouble()).toFloat() * 14f - 10f)
+            tmpRect.set(-radius * 0.88f, -radius * 0.26f, radius * 0.88f, radius * 0.26f)
+            canvas.drawOval(tmpRect, ringPaint)
+            canvas.restore()
+            ringPaint.pathEffect = null
+        } else if (!compactBubble && isListening) {
+            val t = (phase * 0.55f) % 1f
+            ringPaint.strokeWidth = (radius * 0.008f).coerceAtLeast(1.2f)
+            ringPaint.color = rgb(pal.accent, ((1f - t) * 110f).toInt())
+            canvas.drawCircle(cx, auraCy, radius * (0.58f + t * 0.52f), ringPaint)
+        }
+
+        val jawOpen = vis.open.coerceIn(0f, 1f)
+        val lipWide = vis.wide.coerceIn(0f, 1f)
+        val lipRound = vis.round.coerceIn(0f, 1f)
+        val smile = clamp(emo.smileCurve * 6.5f + 0.22f, -0.2f, 1f)
+        val browUp = clamp(emo.browLift * 6f + (if (isListening) 0.22f else 0f) + jawOpen * 0.18f, -0.35f, 1f)
+        val browFurrow = clamp(
+            emo.browSlant * 7f + (if (isThinking) 0.58f else 0f),
+            -0.25f, 1f
+        )
+        val browAsym = if (isThinking) 0.48f + sin((phase * 0.7f).toDouble()).toFloat() * 0.18f else 0f
+        val eyeOpen = clamp(emo.eyeScaleY + (if (isListening) 0.14f else 0f) - (if (isThinking) 0.08f else 0f), 0.12f, 1.35f)
+        val gazeX = if (isThinking) 0.35f * sin((phase * 0.9f).toDouble()).toFloat() else 0f
+        val gazeY = if (isThinking) 0.24f else 0f
+
+        val yaw = when {
+            isThinking -> 0.12f + sin((phase * 0.72f).toDouble()).toFloat() * 0.18f
+            isListening -> sin((phase * 0.36f).toDouble()).toFloat() * 0.12f
+            isSpeaking -> sin((phase * 1.15f).toDouble()).toFloat() * 0.14f
+            else -> sin((phase * 0.42f).toDouble()).toFloat() * 0.18f
+        }
+        val pitch = -0.10f + when {
+            isSpeaking -> sin((phase * 2.1f).toDouble()).toFloat() * (0.03f + jawOpen * 0.03f)
+            isThinking -> 0.05f
+            isListening -> 0.03f
+            else -> sin((phase * 0.30f).toDouble()).toFloat() * 0.02f
+        }
+        val roll = emo.headRollRad + (if (isThinking) -0.07f else if (isListening) 0.045f else 0f)
+
+        val headMat = buildRotMat(yaw, pitch, roll)
+        val bodyMat = buildRotMat(yaw * 0.34f, -0.05f, roll * 0.25f)
+
+        val scale = if (compactBubble) radius * 3.12f else radius * 2.28f
+        val camZ = if (compactBubble) 4.15f else 4.45f
+        val headOriginY = if (compactBubble) cy + radius * 0.16f else cy + radius * 0.08f
+        val cam = CameraFrame(cx, headOriginY, scale, camZ, headMat)
+
+        val breathY = sin((phase * 1.1f).toDouble()).toFloat() * 0.016f
+        val breathZ = sin((phase * 1.1f).toDouble()).toFloat() * 0.012f
+        val jawPivotY = 0.36f
+
+        for (i in 0 until VERT_COUNT) {
+            val v = verts[i]
+            var x = v.x
+            var y = v.y
+            var z = v.z
+
+            if (v.headMask > 0.001f) {
+                if (v.browLW > 0.001f || v.browRW > 0.001f) {
+                    val asymL = browAsym * 0.04f
+                    val asymR = -browAsym * 0.035f
+                    y -= v.browLW * (browUp * 0.07f - browFurrow * 0.048f - asymL)
+                    y -= v.browRW * (browUp * 0.07f - browFurrow * 0.048f - asymR)
+                    x += (v.browLW - v.browRW) * browFurrow * 0.03f
+                    z += v.browInnerW * browFurrow * 0.022f
+                }
+
+                y -= v.cheekW * smile * 0.032f
+                z += v.cheekW * smile * 0.02f
+
+                val cW = v.cornerLW + v.cornerRW
+                if (cW > 0.001f) {
+                    val sign = if (v.cornerRW > v.cornerLW) 1f else -1f
+                    y -= cW * smile * 0.062f
+                    x += sign * cW * (smile * 0.04f + lipWide * 0.04f - lipRound * 0.045f)
+                    z -= cW * smile * 0.028f
+                }
+
+                if (v.upperLipW > 0.001f) {
+                    y -= v.upperLipW * (jawOpen * 0.036f + lipWide * 0.01f)
+                    z += v.upperLipW * (lipRound * 0.052f + jawOpen * 0.014f)
+                }
+                if (v.lowerLipW > 0.001f) {
+                    y += v.lowerLipW * jawOpen * 0.044f
+                    z += v.lowerLipW * lipRound * 0.055f
+                }
+                if (v.jawW > 0.001f && jawOpen > 0.001f) {
+                    val ang = jawOpen * 0.24f * v.jawW
+                    val dy = y - jawPivotY
+                    val ca = cos(ang.toDouble()).toFloat()
+                    val sa = sin(ang.toDouble()).toFloat()
+                    y = jawPivotY + dy * ca + z * sa
+                    z = -dy * sa + z * ca
+                }
+            }
+
+            if (v.chestW > 0.001f) {
+                y -= breathY * v.chestW
+                z += breathZ * v.chestW
+            }
+
+            val hpY = 0.55f
+            val hy = y - hpY
+            val hrx = headMat[0] * x + headMat[1] * hy + headMat[2] * z
+            val hry = headMat[3] * x + headMat[4] * hy + headMat[5] * z + hpY
+            val hrz = headMat[6] * x + headMat[7] * hy + headMat[8] * z
+
+            val brx = bodyMat[0] * x + bodyMat[1] * hy + bodyMat[2] * z
+            val bry = bodyMat[3] * x + bodyMat[4] * hy + bodyMat[5] * z + hpY
+            val brz = bodyMat[6] * x + bodyMat[7] * hy + bodyMat[8] * z
+
+            val b = v.bodyBlend
+            val fx = lerp(hrx, brx, b)
+            val fy = lerp(hry, bry, b) - 0.34f
+            val fz = lerp(hrz, brz, b)
+
+            wx[i] = fx
+            wy[i] = fy
+            wz[i] = fz
+            val dz = (camZ - fz).coerceAtLeast(0.6f)
+            val p = scale / dz
+            sx[i] = cx + fx * p
+            sy[i] = headOriginY + fy * p
+            sz[i] = dz
+        }
+
+        for (k in 0 until QUAD_COUNT) {
+            val q = quads[k]
+            val a = q.a; val b = q.b; val c = q.c; val d = q.d
+            val ux = wx[c] - wx[a]; val uy = wy[c] - wy[a]; val uz = wz[c] - wz[a]
+            val vx = wx[d] - wx[b]; val vy = wy[d] - wy[b]; val vz = wz[d] - wz[b]
+            var nx = uy * vz - uz * vy
+            var ny = uz * vx - ux * vz
+            var nz = ux * vy - uy * vx
+            val nLen = hypot(hypot(nx, ny), nz).coerceAtLeast(1e-5f)
+            nx /= nLen; ny /= nLen; nz /= nLen
+
+            val item = quadOrder[k]
+            item.idx = k
+            item.z = (sz[a] + sz[b] + sz[c] + sz[d]) * 0.25f
+            item.nx = nx
+            item.ny = ny
+            item.nz = nz
+        }
+
+        quadOrder.sortByDescending { it.z }
+
+        val waveYUp = if (isThinking) -1.25f + ((phase * 1.45f) % 2.65f) else -99f
+        val speakWave = if (isSpeaking) (phase * 1.55f) % 1.65f else -99f
+        val baseStroke = (radius * (if (compactBubble) 0.008f else 0.0045f)).coerceAtLeast(0.75f)
+
+        for (k in 0 until QUAD_COUNT) {
+            val item = quadOrder[k]
+            val nz = item.nz
+            if (nz < -0.16f) continue
+
+            val q = quads[item.idx]
+            val a = q.a; val b = q.b; val c = q.c; val d = q.d
+            val qCyUp = -((wy[a] + wy[b] + wy[c] + wy[d]) * 0.25f)
+            if (compactBubble && qCyUp < -1.08f) continue
+
+            val qCx = (wx[a] + wx[b] + wx[c] + wx[d]) * 0.25f
+            val qCz = (wz[a] + wz[b] + wz[c] + wz[d]) * 0.25f
+            val facing = clamp(nz, 0f, 1f)
+
+            tmpPath.reset()
+            tmpPath.moveTo(sx[a], sy[a])
+            tmpPath.lineTo(sx[b], sy[b])
+            tmpPath.lineTo(sx[c], sy[c])
+            tmpPath.lineTo(sx[d], sy[d])
+            tmpPath.close()
+
+            val spec = clamp(-item.ny * 0.25f + item.nz * 0.88f, 0f, 1f).pow(2.6f)
+            val shellA = (smoothstep(-0.16f, 0.14f, nz) * 228f).toInt()
+            fillPaint.color = Color.argb(
+                shellA,
+                lerp(3f, 14f + pal.deep[0] * 0.12f, spec).toInt(),
+                lerp(7f, 22f + pal.deep[1] * 0.14f, spec).toInt(),
+                lerp(18f, 48f + pal.deep[2] * 0.18f, spec).toInt()
+            )
+            canvas.drawPath(tmpPath, fillPaint)
+
+            val eyeMask = 1f - smoothstep(0.32f, 0.72f, q.avgEyeCut)
+            if (eyeMask < 0.08f) continue
+
+            val fresnel = (1f - facing).pow(2.15f)
+            val noseHi = gauss2D(qCx, qCyUp - 0.19f, 0.14f, 0.22f) * smoothstep(0.65f, 1.0f, qCz) * 0.42f
+            val cheekHi = gauss2D(abs(qCx) - 0.42f, qCyUp - 0.30f, 0.22f, 0.18f) * 0.44f
+            val browHi = gauss(qCyUp - 0.72f, 0.15f) * smoothstep(0.48f, 0.88f, qCz) * 0.42f
+            val chinHi = gauss2D(qCx, qCyUp + 0.60f, 0.24f, 0.13f) * smoothstep(0.40f, 0.86f, qCz) * 0.48f
+            val shHi = smoothstep(-0.98f, -1.58f, qCyUp) * (fresnel * 1.1f + smoothstep(0.05f, 0.55f, -item.ny) * 0.55f)
+
+            var statePulse = 0f
+            if (isThinking) statePulse += gauss(qCyUp - waveYUp, 0.18f) * 1.05f
+            if (isSpeaking) {
+                val distMouth = hypot(qCx, qCyUp + 0.22f)
+                statePulse += gauss(distMouth - speakWave, 0.19f) * jawOpen * 0.88f
+            }
+
+            val bottomFade = if (compactBubble) 1f else smoothstep(-1.98f, -1.28f, qCyUp)
+            val intensity = clamp(
+                (0.25f + fresnel * 0.98f + noseHi + cheekHi + browHi + chinHi + shHi * 0.52f + statePulse * 0.92f) *
+                    bottomFade * eyeMask,
+                0.05f, 1f
+            )
+            val whiteMix = clamp(fresnel * 0.78f + noseHi * 0.52f + chinHi * 0.45f + statePulse * 0.65f, 0f, 1f)
+            val alpha = (intensity * (115f + whiteMix * 130f)).toInt().coerceIn(18, 245)
+
+            wirePaint.strokeWidth = baseStroke * lerp(0.85f, 1.85f, intensity)
+            wirePaint.color = mixRgb(pal.line, pal.rim, whiteMix, alpha)
+            canvas.drawPath(tmpPath, wirePaint)
+        }
+
+        val p0 = FloatArray(3)
+        val p1 = FloatArray(3)
+        for (side in floatArrayOf(-1f, 1f)) {
+            val asym = if (side < 0f) -browAsym * 0.05f else browAsym * 0.048f
+            val steps = 8
+            for (i in 0 until steps) {
+                val t0 = i.toFloat() / steps
+                val t1 = (i + 1).toFloat() / steps
+                val tm = (t0 + t1) * 0.5f
+                val taper = sin((tm * PI).toDouble()).toFloat()
+
+                val ax0 = lerp(0.125f, 0.49f, t0)
+                val ax1 = lerp(0.125f, 0.49f, t1)
+                val lx0 = side * (ax0 - browFurrow * 0.026f * (1f - t0))
+                val lx1 = side * (ax1 - browFurrow * 0.026f * (1f - t1))
+                val ly0 = 0.368f + sin((t0 * PI * 0.86).toDouble()).toFloat() * 0.044f +
+                    browUp * 0.068f - (1f - t0) * browFurrow * 0.068f + asym * (0.55f + 0.45f * t0)
+                val ly1 = 0.368f + sin((t1 * PI * 0.86).toDouble()).toFloat() * 0.044f +
+                    browUp * 0.068f - (1f - t1) * browFurrow * 0.068f + asym * (0.55f + 0.45f * t1)
+                val lz0 = 0.822f - ax0 * ax0 * 0.88f
+                val lz1 = 0.822f - ax1 * ax1 * 0.88f
+                projectHeadPoint(lx0, ly0, lz0, cam, p0)
+                projectHeadPoint(lx1, ly1, lz1, cam, p1)
+                wirePaint.strokeWidth = (scale * (0.0020f + 0.0024f * taper)).coerceAtLeast(1.1f)
+                wirePaint.color = rgb(pal.rim, (48f + 185f * taper).toInt())
+                canvas.drawLine(p0[0], p0[1], p1[0], p1[1], wirePaint)
+            }
+        }
+
+        for (side in floatArrayOf(-1f, 1f)) {
+            tmpPath.reset()
+            for (i in 0..6) {
+                val t = i / 6f
+                val ang = lerp(0.15f, PI.toFloat() * 0.92f, t)
+                val lx = side * (0.118f + cos(ang.toDouble()).toFloat() * 0.044f)
+                val ly = -0.242f + sin(ang.toDouble()).toFloat() * 0.028f
+                val lz = 0.928f + sin((t * PI).toDouble()).toFloat() * 0.022f
+                projectHeadPoint(lx, ly, lz, cam, p0)
+                if (i == 0) tmpPath.moveTo(p0[0], p0[1]) else tmpPath.lineTo(p0[0], p0[1])
+            }
+            wirePaint.strokeWidth = (scale * 0.0022f).coerceAtLeast(0.9f)
+            wirePaint.color = rgb(pal.rim, 128)
+            canvas.drawPath(tmpPath, wirePaint)
+        }
+
+        val closedFade = clamp(1f - jawOpen * 2.8f, 0f, 1f)
+        if (closedFade > 0.05f) {
+            val smileLift = smile * 0.068f
+            val wMod = 0.25f + smile * 0.03f
+            val steps = 10
+            for (i in 0 until steps) {
+                val t0 = (i.toFloat() / steps) * 2f - 1f
+                val t1 = ((i + 1).toFloat() / steps) * 2f - 1f
+                val tm = ((i + 0.5f) / steps)
+                val taper = sin((tm * PI).toDouble()).toFloat().pow(0.75f)
+                val lx0 = t0 * wMod
+                val lx1 = t1 * wMod
+                projectHeadPoint(lx0, -0.552f + smileLift * t0 * t0, 0.878f - t0 * t0 * 0.14f, cam, p0)
+                projectHeadPoint(lx1, -0.552f + smileLift * t1 * t1, 0.878f - t1 * t1 * 0.14f, cam, p1)
+                wirePaint.strokeWidth = (scale * (0.0018f + 0.0022f * taper)).coerceAtLeast(1.0f)
+                wirePaint.color = rgb(pal.rim, (220f * taper * closedFade).toInt())
+                canvas.drawLine(p0[0], p0[1], p1[0], p1[1], wirePaint)
+            }
+        }
+        if (jawOpen > 0.04f) {
+            val wMod = 0.215f + lipWide * 0.055f - lipRound * 0.06f
+            val hMod = 0.012f + jawOpen * 0.078f
+            val centerY = -0.556f + smile * 0.024f - jawOpen * 0.016f
+            val centerZ = 0.875f + lipRound * 0.042f
+            val smileLift = smile * 0.036f
+            val steps = 10
+
+            tmpPath.reset()
+            for (i in 0..steps) {
+                val t = (i.toFloat() / steps) * 2f - 1f
+                val arch = sqrt((1f - t * t).coerceAtLeast(0f))
+                val cupid = 1f - 0.16f * gauss(t, 0.22f)
+                val topY = centerY - hMod * arch * 0.72f * cupid - smileLift * t * t
+                projectHeadPoint(t * wMod, topY, centerZ - t * t * 0.115f, cam, p0)
+                if (i == 0) tmpPath.moveTo(p0[0], p0[1]) else tmpPath.lineTo(p0[0], p0[1])
+            }
+            for (i in steps downTo 0) {
+                val t = (i.toFloat() / steps) * 2f - 1f
+                val arch = sqrt((1f - t * t).coerceAtLeast(0f))
+                val botY = centerY + hMod * arch * 1.05f - smileLift * t * t * 0.75f
+                projectHeadPoint(t * wMod, botY, centerZ - t * t * 0.12f - jawOpen * 0.015f, cam, p0)
+                tmpPath.lineTo(p0[0], p0[1])
+            }
+            tmpPath.close()
+            fillPaint.color = Color.argb(235, 3, 7, 18)
+            canvas.drawPath(tmpPath, fillPaint)
+            wirePaint.strokeWidth = (scale * 0.0038f).coerceAtLeast(1.3f)
+            wirePaint.color = rgb(pal.rim, (165 + jawOpen * 85f).toInt())
+            canvas.drawPath(tmpPath, wirePaint)
+        }
+
+        val rxEye = 0.148f
+        val ryEye = 0.054f * eyeOpen
+        val eyeSteps = 10
+        val upperX = FloatArray(eyeSteps + 1)
+        val upperY = FloatArray(eyeSteps + 1)
+        val lowerX = FloatArray(eyeSteps + 1)
+        val lowerY = FloatArray(eyeSteps + 1)
+
+        for (side in floatArrayOf(-1f, 1f)) {
+            val ecx = side * 0.315f
+            val ecy = 0.215f
+            val ecz = 0.725f
+            val slant = side * 0.018f
+
+            for (i in 0..eyeSteps) {
+                val t = (i.toFloat() / eyeSteps) * 2f - 1f
+                val xOff = t * rxEye * side
+                val arch = sqrt((1f - t * t).coerceAtLeast(0f))
+                val zCurve = ecz - t * t * 0.068f
+                projectHeadPoint(ecx + xOff, ecy + ryEye * arch * 0.95f + slant * t, zCurve, cam, p0)
+                upperX[i] = p0[0]; upperY[i] = p0[1]
+                projectHeadPoint(ecx + xOff, ecy - ryEye * arch * 0.76f + slant * t, zCurve, cam, p1)
+                lowerX[i] = p1[0]; lowerY[i] = p1[1]
+            }
+
+            projectHeadPoint(ecx + gazeX * 0.045f, ecy + gazeY * 0.022f, ecz + 0.012f, cam, p0)
+            val gx = p0[0]; val gy = p0[1]
+            val haloR = scale * 0.115f * maxOf(0.55f, eyeOpen * 0.95f)
+            fillPaint.shader = RadialGradient(
+                gx, gy, haloR,
                 intArrayOf(
-                    Color.argb(if (isSpeaking) 152 else 108, 165, 215, 255),
-                    Color.argb(58, 70, 135, 240),
+                    rgb(pal.eye, if (isSpeaking) 145 else 112),
+                    rgb(pal.accent, 52),
                     Color.TRANSPARENT
                 ),
-                floatArrayOf(0f, 0.56f, 1f),
+                floatArrayOf(0f, 0.42f, 1f),
                 Shader.TileMode.CLAMP
             )
-        }
-        canvas.drawCircle(cx, headCy, radius * 0.98f, aura)
+            canvas.drawCircle(gx, gy, haloR, fillPaint)
+            fillPaint.shader = null
 
-        val yaw = when (avatarState) {
-            AvatarState.THINKING -> sin((phase * 0.65f).toDouble()).toFloat() * 0.52f
-            AvatarState.LISTENING -> sin((phase * 0.30f).toDouble()).toFloat() * 0.22f
-            else -> sin((phase * 0.42f).toDouble()).toFloat() * 0.42f
-        }
-        val pitch = 0.24f + if (isSpeaking) {
-            sin((phase * 1.35f).toDouble()).toFloat() * (0.04f + vis.open * 0.04f)
-        } else if (isThinking) {
-            -0.06f
-        } else {
-            sin((phase * 0.28f).toDouble()).toFloat() * 0.025f
-        }
-        val roll: Float = emo.headRollRad + if (isThinking) 0.08f else 0f
-        val cosY = cos(yaw.toDouble()).toFloat()
-        val sinY = sin(yaw.toDouble()).toFloat()
-        val cosX = cos(pitch.toDouble()).toFloat()
-        val sinX = sin(pitch.toDouble()).toFloat()
-        val cosZ = cos(roll.toDouble()).toFloat()
-        val sinZ = sin(roll.toDouble()).toFloat()
-        val camDist = 2.65f
-        val jawDrop = vis.open * 0.135f
-        val mouthHalfW = 0.17f + vis.wide * 0.075f - vis.round * 0.065f
-        val cornerLift = emo.smileCurve
+            clipPath.reset()
+            clipPath.moveTo(upperX[0], upperY[0])
+            for (i in 1..eyeSteps) clipPath.lineTo(upperX[i], upperY[i])
+            for (i in eyeSteps downTo 0) clipPath.lineTo(lowerX[i], lowerY[i])
+            clipPath.close()
 
-        fun project(x: Float, y: Float, z: Float, originY: Float = headCy): Projected3D {
-            val rx = x * cosZ - y * sinZ
-            val ry = x * sinZ + y * cosZ
-            val x1 = rx * cosY + z * sinY
-            val z1 = -rx * sinY + z * cosY
-            val y2 = ry * cosX - z1 * sinX
-            val z2 = ry * sinX + z1 * cosX
-            val persp = camDist / (camDist - z2)
-            val depth = ((z2 + 0.72f) / 1.44f).coerceIn(0f, 1f)
-            return Projected3D(
-                sx = cx + x1 * radius * persp,
-                sy = originY + y2 * radius * persp,
-                zCam = z2,
-                depth = depth
+            fillPaint.shader = RadialGradient(
+                gx, gy, (scale * 0.038f).coerceAtLeast(4f),
+                intArrayOf(Color.argb(245, 255, 255, 255), rgb(pal.eye, 212), rgb(pal.accent, 118)),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
             )
-        }
+            canvas.drawPath(clipPath, fillPaint)
+            fillPaint.shader = null
 
-        val wire = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-
-        val shRings = 5
-        val shCols = 14
-        val shGrid = Array(shRings) { r ->
-            val f = r.toFloat() / (shRings - 1).toFloat()
-            val y = 0.56f + f * 0.36f
-            val rx = 0.28f + f * 0.62f
-            val rz = 0.22f + f * 0.20f
-            Array(shCols) { c ->
-                val az = -PI * 0.85 + (c.toFloat() / (shCols - 1).toFloat()) * (PI * 1.70)
-                val sx = (sin(az) * rx).toFloat()
-                val sz = (cos(az) * rz).toFloat() - 0.06f
-                project(sx, y, sz, originY = headCy)
-            }
-        }
-        for (r in 0 until shRings) {
-            for (c in 0 until shCols - 1) {
-                val p1 = shGrid[r][c]
-                val p2 = shGrid[r][c + 1]
-                val d = (p1.depth + p2.depth) * 0.5f
-                wire.strokeWidth = (0.9f + d * 1.4f).coerceAtLeast(0.8f)
-                wire.color = Color.argb((30 + d * 145f).toInt().coerceIn(22, 195), 128, 188, 255)
-                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
-            }
-        }
-        for (c in 0 until shCols) {
-            for (r in 0 until shRings - 1) {
-                val p1 = shGrid[r][c]
-                val p2 = shGrid[r + 1][c]
-                val d = (p1.depth + p2.depth) * 0.5f
-                wire.strokeWidth = (0.9f + d * 1.3f).coerceAtLeast(0.8f)
-                wire.color = Color.argb((26 + d * 135f).toInt().coerceIn(20, 185), 128, 188, 255)
-                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
-            }
-        }
-
-        val latCount = 15
-        val lonCount = 24
-        val headGrid = Array(latCount) { r ->
-            val phi = -PI * 0.46 + (r.toFloat() / (latCount - 1).toFloat()) * (PI * 0.92)
-            val ny = sin(phi).toFloat()
-            val ringScale = cos(phi).toFloat()
-            Array(lonCount) { c ->
-                val theta = -PI + (c.toFloat() / lonCount.toFloat()) * (2.0 * PI)
-                val sinT = sin(theta).toFloat()
-                val cosT = cos(theta).toFloat()
-                val jawTaper = if (ny > 0.08f) 1f - (ny - 0.08f) * 0.36f else 1f
-                var x = sinT * ringScale * 0.54f * jawTaper
-                var y = ny * 0.65f
-                var z = cosT * ringScale * 0.58f
-                if (cosT > 0f) {
-                    val frontWeight = cosT
-                    val browY = ny + 0.16f + emo.browLift - abs(sinT) * emo.browSlant
-                    val brow = gauss2D(abs(sinT) - 0.32f, browY, 0.28f, 0.09f) * 0.055f
-                    val socket = gauss2D(abs(sinT) - 0.34f, ny + 0.02f, 0.17f, 0.095f) * 0.075f
-                    val cheek = gauss2D(abs(sinT) - 0.48f, ny - 0.14f, 0.22f, 0.14f) * (0.048f + cornerLift * 0.25f)
-                    val nose = gauss2D(sinT, ny - 0.11f, 0.11f, 0.17f) * 0.115f
-                    val chin = gauss2D(sinT, ny - 0.62f, 0.22f, 0.16f) * 0.055f
-                    z += (brow + cheek + nose + chin - socket) * frontWeight
-                    if (ny > 0.32f) {
-                        val jawMask = ((ny - 0.32f) / 0.58f).coerceIn(0f, 1f) *
-                            (1f - (abs(sinT) * 0.55f).coerceIn(0f, 1f))
-                        y += jawDrop * jawMask
-                        z -= jawDrop * 0.32f * jawMask
-                        x *= 1f + (vis.wide - vis.round) * 0.06f * jawMask
-                    }
+            if (eyeOpen > 0.22f) {
+                canvas.save()
+                canvas.clipPath(clipPath)
+                wirePaint.strokeWidth = (scale * 0.0020f).coerceAtLeast(0.75f)
+                wirePaint.color = rgb(pal.deep, 165)
+                for (i in 2 until eyeSteps - 1 step 2) {
+                    canvas.drawLine(upperX[i], upperY[i], lowerX[i], lowerY[i], wirePaint)
                 }
-                project(x, y, z)
+                val irisR = (scale * 0.0145f).coerceAtLeast(2.2f)
+                ringPaint.strokeWidth = (scale * 0.0026f).coerceAtLeast(0.9f)
+                ringPaint.color = rgb(pal.accent, 210)
+                canvas.drawCircle(gx, gy, irisR, ringPaint)
+                fillPaint.color = Color.argb(245, 255, 255, 255)
+                canvas.drawCircle(gx, gy, irisR * 0.44f, fillPaint)
+                canvas.restore()
             }
-        }
 
-        for (r in 0 until latCount) {
-            for (c in 0 until lonCount) {
-                val p1 = headGrid[r][c]
-                val p2 = headGrid[r][(c + 1) % lonCount]
-                val zMid = (p1.zCam + p2.zCam) * 0.5f
-                if (zMid < -0.22f) continue
-                val d = (p1.depth + p2.depth) * 0.5f
-                val alpha = (26 + d * d * 212f).toInt().coerceIn(20, 240)
-                wire.strokeWidth = (0.85f + d * 1.65f).coerceAtLeast(0.8f)
-                wire.color = Color.argb(alpha, 150, 210, 255)
-                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
-            }
-        }
-        for (c in 0 until lonCount) {
-            for (r in 0 until latCount - 1) {
-                val p1 = headGrid[r][c]
-                val p2 = headGrid[r + 1][c]
-                val zMid = (p1.zCam + p2.zCam) * 0.5f
-                if (zMid < -0.22f) continue
-                val d = (p1.depth + p2.depth) * 0.5f
-                val alpha = (24 + d * d * 208f).toInt().coerceIn(18, 238)
-                wire.strokeWidth = (0.85f + d * 1.6f).coerceAtLeast(0.8f)
-                wire.color = Color.argb(alpha, 160, 216, 255)
-                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, wire)
-            }
-        }
-
-        val eyeGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.argb(if (isSpeaking) 255 else 235, 226, 246, 255)
-        }
-        val eyeHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.argb(if (isSpeaking) 145 else 95, 110, 195, 255)
-        }
-        val halfEyeSpanY = 0.044f * emo.eyeScaleY
-        for (side in listOf(-1f, 1f)) {
-            val outer = project(side * 0.29f, -0.02f - emo.browLift * 0.25f, 0.45f)
-            val inner = project(side * 0.11f, 0.00f - emo.browLift * 0.25f, 0.49f)
-            val top = project(side * 0.20f, -0.01f - halfEyeSpanY, 0.485f)
-            val bot = project(side * 0.20f, -0.01f + halfEyeSpanY * 0.78f, 0.485f)
-            if (inner.zCam < 0.05f && outer.zCam < 0.05f) continue
-            val midX = (inner.sx + outer.sx) * 0.5f
-            val midY = (top.sy + bot.sy) * 0.5f
-            val eyeHalfW = abs(outer.sx - inner.sx) * 0.65f
-            val eyeHalfH = abs(bot.sy - top.sy) * 0.90f
-            canvas.drawOval(
-                RectF(midX - eyeHalfW, midY - eyeHalfH, midX + eyeHalfW, midY + eyeHalfH),
-                eyeHalo
-            )
-            val eyePath = Path().apply {
-                moveTo(inner.sx, inner.sy)
-                quadTo(top.sx, top.sy, outer.sx, outer.sy)
-                quadTo(bot.sx, bot.sy, inner.sx, inner.sy)
-                close()
-            }
-            canvas.drawPath(eyePath, eyeGlow)
-        }
-
-        val mLeft = project(-mouthHalfW, 0.36f - cornerLift, 0.46f)
-        val mRight = project(mouthHalfW, 0.36f - cornerLift, 0.46f)
-        val mUpper = project(0f, 0.345f - jawDrop * 0.18f, 0.50f + vis.round * 0.025f)
-        val mLower = project(0f, 0.385f + jawDrop * 0.85f, 0.49f - jawDrop * 0.25f + vis.round * 0.025f)
-        if (mUpper.zCam > 0.05f) {
-            val mouthPath = Path().apply {
-                moveTo(mLeft.sx, mLeft.sy)
-                quadTo(mUpper.sx, mUpper.sy, mRight.sx, mRight.sy)
-                quadTo(mLower.sx, mLower.sy, mLeft.sx, mLeft.sy)
-                close()
-            }
-            canvas.drawPath(mouthPath, eyeGlow)
+            tmpPath.reset()
+            tmpPath.moveTo(upperX[0], upperY[0])
+            for (i in 1..eyeSteps) tmpPath.lineTo(upperX[i], upperY[i])
+            wirePaint.strokeWidth = (scale * 0.0042f).coerceAtLeast(1.25f)
+            wirePaint.color = Color.argb(245, 255, 255, 255)
+            canvas.drawPath(tmpPath, wirePaint)
         }
     }
 }
