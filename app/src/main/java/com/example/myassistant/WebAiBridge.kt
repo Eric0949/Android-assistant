@@ -48,13 +48,16 @@ object WebAiBridge {
     }
 
     fun saveConfig(context: Context, config: WebAiConfig) {
-        val cleanUrl = config.siteUrl.trim().let { raw ->
-            if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
+        val trimmed = config.siteUrl.trim()
+        val cleanUrl = when {
+            trimmed.isEmpty() -> DEFAULT_URL
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            else -> "https://$trimmed"
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENABLED, config.enabled)
-            .putString(KEY_URL, cleanUrl.ifBlank { DEFAULT_URL })
+            .putString(KEY_URL, cleanUrl)
             .putBoolean(KEY_SUMMARIZE, config.summarizeReply)
             .apply()
     }
@@ -133,13 +136,9 @@ object WebAiBridge {
             view
         }
 
-        // Wait briefly if the page is still initializing
         delay(900L)
-
-        // Snapshot existing reply text before sending so we detect only the new answer
         val beforeText = evalJs(wv, scrapeLatestResponseJs())
 
-        // Attach optional photo bytes into the page's first <input type="file">
         if (jpegBytes != null && jpegBytes.isNotEmpty()) {
             val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
             val attachJs = """
@@ -202,10 +201,9 @@ object WebAiBridge {
 
         val status = evalJs(wv, submitJs)
         if (status != "SENT") {
-            return false to "Could not find the prompt box on ${cfg.siteUrl}. Open Web AI Browser in Settings and sign in first."
+            return false to "Could not find the prompt box on ${cfg.siteUrl}. Open Web AI URL Bridge in Settings and sign in first."
         }
 
-        // Poll until the website outputs new text and stays unchanged for 3 consecutive checks (~1.8s)
         var lastSeen = ""
         var stableTicks = 0
         repeat(55) {
@@ -229,7 +227,7 @@ object WebAiBridge {
             val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
             return true to finalAnswer
         }
-        return false to "Timed out waiting for a reply from ${cfg.siteUrl}. Check Web AI Browser for login or CAPTCHA."
+        return false to "Timed out waiting for a reply from ${cfg.siteUrl}. Check Web AI URL Bridge for login or CAPTCHA."
     }
 
     private fun scrapeLatestResponseJs(): String = """
