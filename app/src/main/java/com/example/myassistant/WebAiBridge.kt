@@ -2,8 +2,8 @@ package com.example.myassistant
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Message
 import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 data class WebAiConfig(
     val enabled: Boolean = true,
@@ -36,29 +37,49 @@ object WebAiBridge {
     private const val MOBILE_CHROME_UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
+    private data class JsEvalResult(val ok: Boolean, val value: String)
+    private data class AssistantSnapshot(val count: Int, val text: String, val busy: Boolean)
+
+    private val cookieExecutor = Executors.newSingleThreadExecutor()
+
     @Volatile
     private var sharedWebView: WebView? = null
     @Volatile
     private var lastLoadedConfigUrl: String = ""
     @Volatile
+    private var pageReady: Boolean = false
+    @Volatile
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    @Volatile
+    private var externalFilePicker: ((String) -> Boolean)? = null
     @Volatile
     var lastLoadError: String = ""
 
-    // --- Config & URL Helpers ---
+    // --- File Chooser & Config ---
+
+    fun registerFilePicker(launcher: ((mimeType: String) -> Boolean)?) {
+        externalFilePicker = launcher
+    }
+
+    fun deliverFileChooserResult(uris: Array<Uri>?) {
+        val cb = filePathCallback
+        filePathCallback = null
+        cb?.onReceiveValue(uris)
+    }
 
     fun normalizeUrl(rawInput: String): String {
         val cleaned = rawInput.trim().replace(Regex("\\s+"), "").trimEnd('/')
         val lower = cleaned.lowercase()
-        if (
-            lower.isEmpty() ||
-            lower == "google.com" ||
-            lower == "www.google.com" ||
-            lower == "http://google.com" ||
-            lower == "https://google.com" ||
-            lower == "http://google.com" ||
-            lower == "https://www.google.com"
-        ) {
+        val legacyGoogleHosts = setOf(
+            "",
+            "google.com",
+            "www.google.com",
+            "http://google.com",
+            "https://google.com",
+            "http://www.google.com",
+            "https://www.google.com"
+        )
+        if (lower in legacyGoogleHosts) {
             return DEFAULT_URL
         }
         return when {
@@ -95,8 +116,9 @@ object WebAiBridge {
             .apply()
         if (normalized != lastLoadedConfigUrl) {
             lastLoadedConfigUrl = normalized
+            pageReady = false
+            lastLoadError = ""
             sharedWebView?.post {
-                lastLoadError = ""
                 sharedWebView?.loadUrl(normalized)
             }
         }
@@ -111,6 +133,7 @@ object WebAiBridge {
         sharedWebView?.let { existing ->
             if (target != lastLoadedConfigUrl) {
                 lastLoadedConfigUrl = target
+                pageReady = false
                 lastLoadError = ""
                 existing.post { existing.loadUrl(target) }
             }
@@ -124,7 +147,6 @@ object WebAiBridge {
             settings.allowFileAccess = true
             settings.allowContentAccess = true
             settings.javaScriptCanOpenWindowsAutomatically = true
-            settings.setSupportMultipleWindows(true)
             settings.loadsImagesAutomatically = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mediaPlaybackRequiresUserGesture = false
@@ -150,8 +172,23 @@ object WebAiBridge {
                     return false
                 }
 
+                override fun onPageStarted(
+                    view: WebView?,
+                    url: String?,
+                    favicon: Bitmap?
+                ) {
+                    pageReady = false
+                    lastLoadError = ""
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    CookieManager.getInstance().flush()
+                    pageReady = true
+                    cookieExecutor.execute {
+                        try {
+                            CookieManager.getInstance().flush()
+                        } catch (ignored: Exception) {
+                        }
+                    }
                     if (view != null) {
                         AIAvatar.injectJsWrapper(view)
                     }
@@ -171,30 +208,29 @@ object WebAiBridge {
             }
 
             webChromeClient = object : WebChromeClient() {
-                override fun onCreateWindow(
-                    view: WebView?,
-                    isDialog: Boolean,
-                    isUserGesture: Boolean,
-                    resultMsg: Message?
-                ): Boolean {
-                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                    transport.webView = view
-                    resultMsg.sendToTarget()
-                    return true
-                }
-
                 override fun onShowFileChooser(
                     webView: WebView?,
                     callback: ValueCallback<Array<Uri>>?,
                     params: FileChooserParams?
                 ): Boolean {
                     filePathCallback?.onReceiveValue(null)
-                    filePathCallback = callback
-                    return true
+                    if (callback == null) return false
+                    val mime = params?.acceptTypes
+                        ?.firstOrNull { it.isNotBlank() }
+                        ?: "*/*"
+                    val launched = externalFilePicker?.invoke(mime) == true
+                    if (launched) {
+                        filePathCallback = callback
+                        return true
+                    }
+                    callback.onReceiveValue(null)
+                    filePathCallback = null
+                    return false
                 }
             }
         }
         lastLoadedConfigUrl = target
+        pageReady = false
         wv.loadUrl(target)
         sharedWebView = wv
         return wv
@@ -202,6 +238,7 @@ object WebAiBridge {
 
     fun reloadConfiguredUrl(context: Context) {
         lastLoadError = ""
+        pageReady = false
         val target = loadConfig(context).siteUrl
         lastLoadedConfigUrl = target
         val view = getOrCreateWebView(context)
@@ -219,10 +256,10 @@ object WebAiBridge {
         val wv = withContext(Dispatchers.Main) {
             val view = getOrCreateWebView(context)
             val current = view.url.orEmpty()
-            if (!current.startsWith("http://", ignoreCase = true) &&
-                !current.startsWith("https://", ignoreCase = true)
-            ) {
+            if (isUnexpectedUrl(current, cfg.siteUrl) || lastLoadError.isNotBlank()) {
                 lastLoadedConfigUrl = cfg.siteUrl
+                pageReady = false
+                lastLoadError = ""
                 view.loadUrl(cfg.siteUrl)
             }
             view.onResume()
@@ -230,12 +267,27 @@ object WebAiBridge {
             view
         }
 
-        delay(450L)
+        // Wait for the page load to finish (up to 25 seconds)
+        var loadWaited = 0
+        while (!pageReady && loadWaited < 50) {
+            if (lastLoadError.isNotBlank()) {
+                return false to "Page load failed: $lastLoadError"
+            }
+            delay(500L)
+            loadWaited++
+        }
         if (lastLoadError.isNotBlank()) {
             return false to "Page load failed: $lastLoadError"
         }
+        if (!pageReady) {
+            return false to "Timed out loading ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and check the connection."
+        }
+        val currentAfterLoad = withContext(Dispatchers.Main) { wv.url.orEmpty() }
+        if (isSignInUrl(currentAfterLoad)) {
+            return false to "Sign in required at $currentAfterLoad. Open Settings > Web AI URL Bridge to finish logging in."
+        }
 
-        val (beforeCount, beforeText) = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
+        val before = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
 
         if (jpegBytes != null && jpegBytes.isNotEmpty()) {
             val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
@@ -259,108 +311,63 @@ object WebAiBridge {
                     }
                 })();
             """.trimIndent()
-            evalJs(wv, attachJs)
-            delay(1100L)
+            // Retry the image attach while the page is still building its input area (up to 10 seconds)
+            var attached = false
+            val attachDeadline = System.currentTimeMillis() + 10_000L
+            while (!attached && System.currentTimeMillis() < attachDeadline) {
+                val attachRes = evalJs(wv, attachJs)
+                if (attachRes.ok && attachRes.value == "ATTACHED") {
+                    attached = true
+                    delay(900L)
+                    break
+                }
+                delay(500L)
+            }
         }
 
+        // Retry locating and filling the visible chat input box (up to 10 seconds)
         val escapedPrompt = JSONObject.quote(prompt)
-        val submitJs = """
-            (function() {
-                var candidates = document.querySelectorAll(
-                    'textarea:not([disabled]), [contenteditable="true"][role="textbox"], .ql-editor[contenteditable="true"], .ProseMirror[contenteditable="true"], [contenteditable="true"]'
-                );
-                var box = null;
-                for (var i = candidates.length - 1; i >= 0; i--) {
-                    var el = candidates[i];
-                    var rect = el.getBoundingClientRect();
-                    if (rect.width >= 0 && rect.height >= 0) {
-                        box = el;
-                        break;
-                    }
-                }
-                if (!box) return 'NO_INPUT';
-                box.click();
-                box.focus();
-                if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
-                    var proto = box.tagName === 'TEXTAREA'
-                        ? window.HTMLTextAreaElement.prototype
-                        : window.HTMLInputElement.prototype;
-                    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-                    if (setter && setter.set) {
-                        setter.set.call(box, $escapedPrompt);
-                    } else {
-                        box.value = $escapedPrompt;
-                    }
-                    box.dispatchEvent(new Event('input', { bubbles: true }));
-                    box.dispatchEvent(new Event('change', { bubbles: true }));
-                } else {
-                    try {
-                        var range = document.createRange();
-                        range.selectNodeContents(box);
-                        var sel = window.getSelection();
-                        sel.removeAllRanges();
-                        sel.addRange(range);
-                        document.execCommand('delete', false, null);
-                        document.execCommand('insertText', false, $escapedPrompt);
-                    } catch (e) {
-                        box.textContent = $escapedPrompt;
-                    }
-                    if ((box.innerText || '').trim().length === 0) {
-                        box.textContent = $escapedPrompt;
-                    }
-                    box.dispatchEvent(new InputEvent('input', { bubbles: true, data: $escapedPrompt, inputType: 'insertText' }));
-                }
-                setTimeout(function() {
-                    var btnSelectors = [
-                        'button[aria-label*="Send" i]',
-                        'button[aria-label*="Submit" i]',
-                        'button[data-testid*="send" i]',
-                        'button[type="submit"]',
-                        'button.send-button'
-                    ];
-                    var sendBtn = null;
-                    for (var s = 0; s < btnSelectors.length; s++) {
-                        var found = document.querySelectorAll(btnSelectors[s]);
-                        for (var k = found.length - 1; k >= 0; k--) {
-                            if (!found[k].disabled && found[k].getAttribute('aria-disabled') !== 'true') {
-                                sendBtn = found[k];
-                                break;
-                            }
-                        }
-                        if (sendBtn) break;
-                    }
-                    if (sendBtn) {
-                        sendBtn.click();
-                    } else {
-                        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                        box.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                    }
-                }, 320);
-                return 'SENT';
-            })();
-        """.trimIndent()
-        val status = evalJs(wv, submitJs)
-        if (status != "SENT") {
-            return false to "Could not find the active chat input on ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and sign in first."
+        val submitScript = buildSubmitScript(escapedPrompt)
+        var submitted = false
+        for (attempt in 0 until 20) {
+            if (lastLoadError.isNotBlank()) {
+                return false to "Page load failed: $lastLoadError"
+            }
+            val submitRes = evalJs(wv, submitScript)
+            if (submitRes.ok && submitRes.value == "SENT") {
+                submitted = true
+                break
+            }
+            delay(500L)
+        }
+        if (!submitted) {
+            return false to "Could not find a visible chat input on ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and sign in first."
         }
 
-        val cleanPrompt = prompt.trim()
+        val normalizedPrompt = normalizeCompare(prompt)
         var lastSeen = ""
+        var lastSeenNorm = ""
         var stableTicks = 0
-        repeat(65) {
-            delay(650L)
-            val (curCount, curText) = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
-            val isNewTurn = (curCount > beforeCount) || (curText.isNotEmpty() && curText != beforeText)
-            val isEchoOfUserPrompt = curText.equals(cleanPrompt, ignoreCase = true)
-            if (isNewTurn && curText.isNotEmpty() && !isEchoOfUserPrompt) {
-                if (curText == lastSeen) {
+        repeat(80) {
+            delay(700L)
+            if (lastLoadError.isNotBlank()) {
+                return false to "Page load failed: $lastLoadError"
+            }
+            val snap = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
+            val curNorm = normalizeCompare(snap.text)
+            val isNewTurn = (snap.count > before.count) ||
+                (snap.text.isNotEmpty() && curNorm != normalizeCompare(before.text))
+            val isEchoOfUserPrompt = curNorm.isNotEmpty() && curNorm == normalizedPrompt
+            if (isNewTurn && snap.text.isNotEmpty() && !isEchoOfUserPrompt) {
+                if (curNorm == lastSeenNorm && !snap.busy) {
                     stableTicks++
-                    if (stableTicks >= 3) {
-                        val finalAnswer = if (cfg.summarizeReply) compileLocally(curText) else curText
+                    if (stableTicks >= 6) {
+                        val finalAnswer = if (cfg.summarizeReply) compileLocally(snap.text) else snap.text
                         return true to finalAnswer
                     }
                 } else {
-                    lastSeen = curText
+                    lastSeen = snap.text
+                    lastSeenNorm = curNorm
                     stableTicks = 0
                 }
             }
@@ -369,41 +376,189 @@ object WebAiBridge {
             val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
             return true to finalAnswer
         }
-        return false to "Sent to ${cfg.siteUrl}, but timed out waiting for a new assistant message. Open Web AI URL Bridge to inspect the thread."
+        return false to "Sent to ${cfg.siteUrl}, but timed out waiting for a new assistant reply. Open Web AI URL Bridge to inspect the thread."
     }
 
-    // --- JS Evaluation & Parsing ---
+    // --- URL & Text Helpers ---
 
-    private suspend fun evalJs(webView: WebView, script: String): String =
+    private fun normalizeCompare(text: String): String =
+        text.trim().replace(Regex("\\s+"), " ").lowercase()
+
+    private fun isSignInUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("accounts.google.") ||
+            lower.contains("/signin") ||
+            lower.contains("/login") ||
+            lower.contains("oauth")
+    }
+
+    private fun isUnexpectedUrl(currentUrl: String, targetUrl: String): Boolean {
+        if (!currentUrl.startsWith("http://", ignoreCase = true) &&
+            !currentUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return true
+        }
+        if (isSignInUrl(currentUrl)) return false
+        val curHost = Uri.parse(currentUrl).host?.lowercase().orEmpty()
+        val tgtHost = Uri.parse(targetUrl).host?.lowercase().orEmpty()
+        if (curHost.isEmpty()) return true
+        return tgtHost.isNotEmpty() && curHost != tgtHost && !curHost.endsWith(".$tgtHost")
+    }
+
+    private fun compileLocally(raw: String): String {
+        val cleaned = raw.replace(Regex("\n{3,}"), "\n\n").trim()
+        if (cleaned.length <= 650) return cleaned
+        val sentences = cleaned
+            .split(Regex("(?<=[.!?])\\s+|\\n+"))
+            .map { it.trim() }
+            .filter { it.length >= 20 }
+        if (sentences.size <= 5) return cleaned
+        val digest = sentences.take(5).joinToString("\n• ", prefix = "• ")
+        return "Summary:\n$digest\n\nFull reply:\n$cleaned"
+    }
+
+    // --- JS Evaluation & Scripts ---
+
+    private suspend fun evalJs(webView: WebView, script: String): JsEvalResult =
         withContext(Dispatchers.Main) {
-            val deferred = CompletableDeferred<String>()
-            webView.evaluateJavascript(script) { raw ->
-                deferred.complete(decodeJsString(raw))
+            val deferred = CompletableDeferred<JsEvalResult>()
+            try {
+                webView.evaluateJavascript(script) { raw ->
+                    deferred.complete(decodeJsResult(raw))
+                }
+            } catch (e: Exception) {
+                deferred.complete(JsEvalResult(ok = false, value = e.message.orEmpty()))
             }
-            withTimeoutOrNull(8000L) { deferred.await() }.orEmpty()
+            withTimeoutOrNull(8000L) { deferred.await() }
+                ?: JsEvalResult(ok = false, value = "JS_TIMEOUT")
         }
 
-    private fun decodeJsString(raw: String?): String {
-        if (raw == null || raw == "null") return ""
+    private fun decodeJsResult(raw: String?): JsEvalResult {
+        if (raw == null || raw == "null" || raw == "undefined") {
+            return JsEvalResult(ok = false, value = "")
+        }
         return try {
-            JSONObject("{\"v\":$raw}").optString("v", "")
+            JsEvalResult(ok = true, value = JSONObject("{\"v\":$raw}").optString("v", ""))
         } catch (ignored: Exception) {
-            raw.trim('"')
+            JsEvalResult(ok = true, value = raw.trim('"'))
         }
     }
 
-    private fun parseSnapshot(rawJson: String): Pair<Int, String> {
-        if (rawJson.isBlank()) return 0 to ""
+    private fun parseSnapshot(eval: JsEvalResult): AssistantSnapshot {
+        if (!eval.ok || eval.value.isBlank()) {
+            return AssistantSnapshot(count = 0, text = "", busy = false)
+        }
         return try {
-            val obj = JSONObject(rawJson)
-            obj.optInt("count", 0) to obj.optString("text", "").trim()
+            val obj = JSONObject(eval.value)
+            AssistantSnapshot(
+                count = obj.optInt("count", 0),
+                text = obj.optString("text", "").trim(),
+                busy = obj.optBoolean("busy", false)
+            )
         } catch (ignored: Exception) {
-            0 to rawJson.trim()
+            AssistantSnapshot(count = 0, text = eval.value.trim(), busy = false)
         }
     }
+
+    private fun buildSubmitScript(escapedPrompt: String): String = """
+        (function() {
+            function isVisible(el) {
+                if (!el || el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+                var cs = window.getComputedStyle(el);
+                if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+                var rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            }
+            var candidates = document.querySelectorAll(
+                'textarea:not([disabled]), [contenteditable="true"][role="textbox"], .ql-editor[contenteditable="true"], .ProseMirror[contenteditable="true"], [contenteditable="true"]'
+            );
+            var box = null;
+            for (var i = candidates.length - 1; i >= 0; i--) {
+                if (isVisible(candidates[i])) {
+                    box = candidates[i];
+                    break;
+                }
+            }
+            if (!box) return 'NO_INPUT';
+            box.click();
+            box.focus();
+            if (box.tagName === 'TEXTAREA' || box.tagName === 'INPUT') {
+                var proto = box.tagName === 'TEXTAREA'
+                    ? window.HTMLTextAreaElement.prototype
+                    : window.HTMLInputElement.prototype;
+                var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (setter && setter.set) {
+                    setter.set.call(box, $escapedPrompt);
+                } else {
+                    box.value = $escapedPrompt;
+                }
+                box.dispatchEvent(new Event('input', { bubbles: true }));
+                box.dispatchEvent(new Event('change', { bubbles: true }));
+            } else {
+                try {
+                    var range = document.createRange();
+                    range.selectNodeContents(box);
+                    var sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    document.execCommand('delete', false, null);
+                    document.execCommand('insertText', false, $escapedPrompt);
+                } catch (e) {
+                    box.textContent = $escapedPrompt;
+                }
+                if ((box.innerText || '').trim().length === 0) {
+                    box.textContent = $escapedPrompt;
+                }
+                try {
+                    box.dispatchEvent(new InputEvent('input', { bubbles: true, data: $escapedPrompt, inputType: 'insertText' }));
+                } catch (e) {
+                    box.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+            }
+            var current = (box.value !== undefined && box.value !== null)
+                ? String(box.value)
+                : String(box.innerText || box.textContent || '');
+            if (current.trim().length === 0) return 'EMPTY';
+            setTimeout(function() {
+                var btnSelectors = [
+                    'button[aria-label*="Send" i]',
+                    'button[aria-label*="Submit" i]',
+                    'button[data-testid*="send" i]',
+                    'button[type="submit"]',
+                    'button.send-button'
+                ];
+                var sendBtn = null;
+                for (var s = 0; s < btnSelectors.length; s++) {
+                    var found = document.querySelectorAll(btnSelectors[s]);
+                    for (var k = found.length - 1; k >= 0; k--) {
+                        if (isVisible(found[k]) && !found[k].disabled && found[k].getAttribute('aria-disabled') !== 'true') {
+                            sendBtn = found[k];
+                            break;
+                        }
+                    }
+                    if (sendBtn) break;
+                }
+                if (sendBtn) {
+                    sendBtn.click();
+                } else {
+                    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                    box.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                }
+            }, 320);
+            return 'SENT';
+        })();
+    """.trimIndent()
 
     private fun snapshotAssistantJs(): String = """
         (function() {
+            function isUserNode(el) {
+                if (!el) return false;
+                if (el.closest('user-query, [data-message-author-role="user"], .user-query, .query-text')) {
+                    return true;
+                }
+                return false;
+            }
+            var busy = !!document.querySelector('button[aria-label*="Stop" i], [aria-busy="true"], .loading-indicator');
             var selectors = [
                 'message-content .markdown',
                 'message-content',
@@ -419,30 +574,20 @@ object WebAiBridge {
                 if (nodes && nodes.length > 0) {
                     var valid = [];
                     for (var i = 0; i < nodes.length; i++) {
+                        if (isUserNode(nodes[i])) continue;
                         var t = (nodes[i].innerText || nodes[i].textContent || '').trim();
                         if (t.length > 0) valid.push(t);
                     }
                     if (valid.length > 0) {
                         return JSON.stringify({
                             count: valid.length,
-                            text: valid[valid.length - 1]
+                            text: valid[valid.length - 1],
+                            busy: busy
                         });
                     }
                 }
             }
-            return JSON.stringify({ count: 0, text: '' });
+            return JSON.stringify({ count: 0, text: '', busy: busy });
         })();
     """.trimIndent()
-
-    private fun compileLocally(raw: String): String {
-        val cleaned = raw.replace(Regex("\n{3,}"), "\n\n").trim()
-        if (cleaned.length <= 650) return cleaned
-        val sentences = cleaned
-            .split(Regex("(?<=[.!?])\\s+|\\n+"))
-            .map { it.trim() }
-            .filter { it.length >= 20 }
-        if (sentences.size <= 5) return cleaned
-        val digest = sentences.take(5).joinToString("\n• ", prefix = "• ")
-        return "Summary:\n$digest\n\nFull reply:\n$cleaned"
-    }
 }
