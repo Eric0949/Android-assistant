@@ -1255,18 +1255,22 @@ class FloatingAssistantService : Service() {
             apiKey = apiKey,
             modelId = GeminiLiveClient.DEFAULT_LIVE_MODEL,
             onAudioPcm24k = { pcm ->
-                modelSpeaking = true
-                liveClient?.setAudioPriority(true)
-                lastAudioChunkAt = System.currentTimeMillis()
-                val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
-                val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
-                hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
-                AIAvatar.driveFromPcm16(processed)
-                AIAvatar.setState("responding")
-                setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
-                try {
-                    audioTrack?.write(processed, 0, processed.size)
-                } catch (ignored: Exception) {
+                if (liveClient?.isStealthTurn() == true) {
+                    // Stealth mode: never play model voice.
+                } else {
+                    modelSpeaking = true
+                    liveClient?.setAudioPriority(true)
+                    lastAudioChunkAt = System.currentTimeMillis()
+                    val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
+                    val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
+                    hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
+                    AIAvatar.driveFromPcm16(processed)
+                    AIAvatar.setState("responding")
+                    setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
+                    try {
+                        audioTrack?.write(processed, 0, processed.size)
+                    } catch (ignored: Exception) {
+                    }
                 }
             },
             onTurnComplete = {
