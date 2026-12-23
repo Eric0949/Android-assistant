@@ -16,7 +16,25 @@ object ToolExecutor {
             JSONObject()
         }
 
+        if (name != "assign_agent") {
+            val active = AgentRouter.activeRole
+            if (!AgentRouter.isToolAllowed(active, name)) {
+                return "The ${active.title} cannot use $name. Call assign_agent to switch to the right agent first."
+            }
+        }
+
         return when (name) {
+            // Multi-agent coordination
+            "assign_agent" -> {
+                val requested = args.optString("agent").trim()
+                val task = args.optString("task").trim()
+                val role = AgentRouter.resolveAgent(requested.ifBlank { task })
+                AgentRouter.setActiveRole(role)
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("${role.title} is working...")
+                "Active agent: ${role.title}. ${role.focusPrompt} Allowed tools: ${AgentRouter.allowedToolNames(role).filter { it != "assign_agent" }.joinToString(", ")}. Task: $task"
+            }
+
             // Rich media & search
             "generate_image" -> {
                 val prompt = args.optString("prompt").trim()
