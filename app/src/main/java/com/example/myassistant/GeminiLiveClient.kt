@@ -40,6 +40,8 @@ class GeminiLiveClient(
             activeInstance?.handleRotation()
         }
 
+        fun isStealthActive(): Boolean = activeInstance?.isStealthTurn() == true
+
         fun pushLiveChatUpdate(latestText: String) {
             val client = activeInstance ?: return
             if (!client.connected || latestText.isBlank()) return
@@ -66,7 +68,13 @@ class GeminiLiveClient(
     private var pauseFramesForAudio = false
     @Volatile
     private var stealthTurn = false
+    private val replyBuffer = StringBuilder()
+    private val replyLock = Any()
     private val writeLock = Any()
+    private val turnLock = Any()
+    private val pendingAudio = ByteArrayOutputStream()
+    private val pendingText = StringBuilder()
+    private var turnDecided = false
 
     // Connection & lifecycle
 
@@ -129,6 +137,7 @@ class GeminiLiveClient(
                     if (stealth) {
                         sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
                     } else {
+                        synchronized(turnLock) { turnDecided = true }
                         sendClientText(initialPrompt)
                     }
                 }
@@ -148,6 +157,11 @@ class GeminiLiveClient(
         lastFrameLen = 0
         frameInFlight = false
         pauseFramesForAudio = false
+        synchronized(turnLock) {
+            pendingAudio.reset()
+            pendingText.setLength(0)
+            turnDecided = false
+        }
         screenJob?.cancel()
         screenJob = null
         try {
@@ -195,6 +209,7 @@ class GeminiLiveClient(
 
     fun sendClientText(text: String) {
         if (!connected || text.isBlank()) return
+        if (!stealthTurn) synchronized(turnLock) { if (!turnDecided) turnDecided = true }
         val msg = JSONObject().put(
             "clientContent",
             JSONObject()
@@ -306,6 +321,8 @@ class GeminiLiveClient(
             JSONObject()
                 .put("model", normalizedModel)
                 .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
+                .put("inputAudioTranscription", JSONObject())
+                .put("outputAudioTranscription", JSONObject())
                 .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
                 .put("tools", JSONObject().put("functionDeclarations", buildDeclarations()))
         )
@@ -379,7 +396,25 @@ class GeminiLiveClient(
                     } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
                         stealthTurn = true
                     }
-                    if (!stealthTurn) {
+                    val buffered = synchronized(turnLock) {
+                        turnDecided = true
+                        val audio = pendingAudio.toByteArray()
+                        val text = pendingText.toString()
+                        pendingAudio.reset()
+                        pendingText.setLength(0)
+                        Pair(audio, text)
+                    }
+                    if (stealthTurn) {
+                        buffered.first.fill(0)
+                    } else {
+                        if (buffered.first.isNotEmpty()) onAudioPcm24k(buffered.first)
+                        if (buffered.second.isNotEmpty()) {
+                            ChatUiBridge.addAssistant(
+                                buffered.second,
+                                links = RichMediaHelper.extractLinksFromReply("", buffered.second)
+                            )
+                            onTranscript(buffered.second)
+                        }
                         ChatUiBridge.addUser(transcript)
                     }
                     onTranscript(transcript)
@@ -389,8 +424,18 @@ class GeminiLiveClient(
                 ?.let { parts ->
                     for (i in 0 until parts.length()) {
                         val part = parts.getJSONObject(i)
-                        if (!stealthTurn) {
-                            part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
+                        part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
+                            val show = synchronized(turnLock) {
+                                when {
+                                    stealthTurn -> false
+                                    turnDecided -> true
+                                    else -> {
+                                        pendingText.append(replyText)
+                                        false
+                                    }
+                                }
+                            }
+                            if (show) {
                                 ChatUiBridge.addAssistant(
                                     replyText,
                                     links = RichMediaHelper.extractLinksFromReply("", replyText)
@@ -401,13 +446,57 @@ class GeminiLiveClient(
                         val inline = part.optJSONObject("inlineData")
                         if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
                             pauseFramesForAudio = true
-                            if (!stealthTurn) {
-                                onAudioPcm24k(Base64.decode(inline.optString("data"), Base64.DEFAULT))
+                            val pcm = Base64.decode(inline.optString("data"), Base64.DEFAULT)
+                            val play = synchronized(turnLock) {
+                                when {
+                                    stealthTurn -> false
+                                    turnDecided -> true
+                                    else -> {
+                                        pendingAudio.write(pcm)
+                                        false
+                                    }
+                                }
                             }
+                            if (play) onAudioPcm24k(pcm)
                         }
                     }
                 }
+            serverContent.optJSONObject("outputTranscription")
+                ?.optString("text")
+                ?.takeIf { it.isNotBlank() }
+                ?.let { chunk ->
+                    synchronized(replyLock) { replyBuffer.append(chunk) }
+                }
             if (serverContent.optBoolean("turnComplete", false)) {
+                val flush = synchronized(turnLock) {
+                    val wasDecided = turnDecided
+                    val audio = if (!wasDecided && !stealthTurn) pendingAudio.toByteArray() else ByteArray(0)
+                    val text = if (!wasDecided && !stealthTurn) pendingText.toString() else ""
+                    pendingAudio.reset()
+                    pendingText.setLength(0)
+                    turnDecided = false
+                    Pair(audio, text)
+                }
+                if (flush.first.isNotEmpty()) onAudioPcm24k(flush.first)
+                if (flush.second.isNotEmpty()) {
+                    ChatUiBridge.addAssistant(
+                        flush.second,
+                        links = RichMediaHelper.extractLinksFromReply("", flush.second)
+                    )
+                    onTranscript(flush.second)
+                }
+                val fullReply = synchronized(replyLock) {
+                    val t = replyBuffer.toString().trim()
+                    replyBuffer.setLength(0)
+                    t
+                }
+                if (fullReply.isNotEmpty() && !stealthTurn) {
+                    ChatUiBridge.addAssistant(
+                        fullReply,
+                        links = RichMediaHelper.extractLinksFromReply("", fullReply)
+                    )
+                    onTranscript(fullReply)
+                }
                 pauseFramesForAudio = false
                 onTurnComplete()
             }
