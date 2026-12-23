@@ -285,6 +285,7 @@ class GeminiLiveClient(
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
             "Stealth mode: if the user starts a command with the wake word \"$wakeWord\" at the very start (for example \"$wakeWord open YouTube\"), run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
+            "If the user says \"stealth off\", \"cancel stealth\", or \"$wakeWord stealth off\", stealth mode is canceled: confirm with one short spoken sentence and continue normally. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
             "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
             "For live internet facts, current PHP prices, reviews, or product comparisons, call web_search_and_compare. " +
@@ -364,7 +365,9 @@ class GeminiLiveClient(
                 ?.takeIf { it.isNotBlank() }
                 ?.let { transcript ->
                     val wake = ConversationManager.getWakeWord(context)
-                    if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
+                    if (ConversationManager.isStealthOffCommand(transcript, wake)) {
+                        stealthTurn = false
+                    } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
                         stealthTurn = true
                     }
                     if (!stealthTurn) {
