@@ -1,0 +1,80 @@
+package com.example.myassistant
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+// Shared tool declarations for the text-chat agent loop and the live voice session.
+object ToolSchema {
+
+    private var cachedAll: JSONArray? = null
+
+    fun names(): Set<String> {
+        val arr = declarations(null)
+        val out = HashSet<String>()
+        for (i in 0 until arr.length()) out.add(arr.optJSONObject(i)?.optString("name").orEmpty())
+        return out
+    }
+
+    fun declarations(allowed: Set<String>? = null): JSONArray {
+        val all = cachedAll ?: buildAll().also { cachedAll = it }
+        if (allowed == null) return all
+        val filtered = JSONArray()
+        for (i in 0 until all.length()) {
+            val obj = all.optJSONObject(i) ?: continue
+            if (allowed.contains(obj.optString("name"))) filtered.put(obj)
+        }
+        return filtered
+    }
+
+    private fun buildAll(): JSONArray {
+        fun fn(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject()
+            .put("name", name)
+            .put("description", desc)
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", props)
+                    .put("required", JSONArray(req))
+            )
+        fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
+        return JSONArray()
+            .put(fn("generate_image", "Generate an image with Gemini and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed image description")), listOf("prompt")))
+            .put(fn("web_search", "Search the live web with Google and show the result on the user's screen", JSONObject().put("query", str("Search query")), listOf("query")))
+            .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons, and show the result on the user's screen", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
+            .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
+            .put(fn("send_chat_reply", "Type a reply inside the open chat based strictly on what was discussed; respects auto-reply setting and protected keyword checks", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("user_confirmed", str("true only after the user explicitly says yes/send it; otherwise false")), listOf("reply_text")))
+            .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("pick_maps_route_in_place", "Tap an alternate route label or road name directly inside the open Google Maps screen", JSONObject().put("route_hint", str("Road name, ETA text, or faster")), listOf("route_hint")))
+            .put(fn("switch_to_motorcycle_route", "Switch the open Google Maps screen to Two-wheeler motorcycle mode and enable Avoid tolls without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("read_screen", "Capture a live screenshot and read TopElements and BottomElements labels and coordinates", JSONObject().put("max_items", str("60")), listOf("max_items")))
+            .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
+            .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
+            .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
+            .put(fn("resume_last_activity", "Resume the last Netflix movie, YouTube video, or browser article", JSONObject().put("category", str("netflix, youtube, article, or any")).put("day", str("yesterday, today, or any")), listOf("category", "day")))
+            .put(fn("change_maps_destination_on_screen", "Tap Google Maps UI mid-trip to type and start a new destination", JSONObject().put("destination", str("New destination")), listOf("destination")))
+            .put(fn("navigate_google_maps", "Start navigation in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
+            .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, toggle, next, previous, volume_up, volume_down, mute")), listOf("action")))
+            .put(fn("click_by_text", "Tap visible button, text, or icon description on screen", JSONObject().put("text", str("Visible text or icon label")), listOf("text")))
+            .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
+            .put(fn("long_press_xy", "Press and hold at exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time in milliseconds, default 650")), listOf("x", "y")))
+            .put(fn("double_tap_xy", "Double-tap exact screen coordinates, for example to zoom in Google Maps", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
+            .put(fn("swipe_screen", "Swipe up, down, left, or right in any app", JSONObject().put("direction", str("up, down, left, or right")), listOf("direction")))
+            .put(fn("swipe_xy", "Slide one finger from a start point to an end point, for example to pan the Google Maps map", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("duration_ms", str("Slide time in milliseconds, default 350")), listOf("start_x", "start_y", "end_x", "end_y")))
+            .put(fn("hold_drag_xy", "Press and hold at a point, then slide to another point without lifting the finger", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time before dragging in milliseconds, default 600")).put("drag_ms", str("Drag time in milliseconds, default 500")), listOf("start_x", "start_y", "end_x", "end_y")))
+            .put(fn("pinch_xy", "Two-finger pinch zoom and optional rotate at a screen point; use for Google Maps zoom", JSONObject().put("x", str("Center X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Center Y pixel, 0..1000 norm, or 0..1 ratio")).put("scale", str("Above 1 zooms in, below 1 zooms out; default 1.5")).put("rotate_deg", str("Optional rotation in degrees, default 0")).put("duration_ms", str("Gesture time in milliseconds, default 450")), listOf("x", "y", "scale")))
+            .put(fn("multi_touch_xy", "Run up to 5 simultaneous finger slides (multi-touch) for two-finger pan, rotate, or multi-finger gestures", JSONObject().put("fingers", str("JSON array of fingers: [{\\\"x1\\\":0.3,\\\"y1\\\":0.5,\\\"x2\\\":0.7,\\\"y2\\\":0.5,\\\"start_ms\\\":0,\\\"duration_ms\\\":400}]")).put("duration_ms", str("Default time per finger in milliseconds, default 400")), listOf("fingers")))
+            .put(fn("system_action", "Run Android global action", JSONObject().put("action", str("home, back, recents, notifications, or quick_settings")), listOf("action")))
+            .put(fn("drag_map_pin", "Pan the map to reposition the pin", JSONObject().put("dx", str("Horizontal pixels")).put("dy", str("Vertical pixels")), listOf("dx", "dy")))
+            .put(fn("type_text", "Type text into the focused input field", JSONObject().put("text", str("Text")), listOf("text")))
+            .put(fn("submit_search", "Press keyboard Enter or Search key", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("go_back", "Press Android Back button", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("swipe_up", "Swipe up to scroll or advance video", JSONObject().put("direction", str("up")), listOf("direction")))
+            .put(fn("wait_and_read_screen", "Wait 1-5 seconds then read the screen", JSONObject().put("seconds", str("2")), listOf("seconds")))
+            .put(fn("remember_fact", "Save user preference, contact, or habit", JSONObject().put("fact", str("Fact")), listOf("fact")))
+            .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
+                .put(fn("generate_video", "Generate a short video clip and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed video description")), listOf("prompt")))
+            .put(fn("edit_photo", "Edit the attached or last photo with an instruction and show it in the Maple chat UI", JSONObject().put("prompt", str("Edit instruction")), listOf("prompt")))
+            .put(fn("assign_agent", "Assign the best specialist agent for the user request. Call this first, then use only that agent tools.", JSONObject().put("agent", str("Agent name: Navigation, Shopping, Web Search, Creative, Media Control, Messaging, System, or Coordinator")).put("task", str("Short task summary")), listOf("agent", "task")))
+}
+}
