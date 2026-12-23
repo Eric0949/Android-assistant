@@ -21,9 +21,10 @@ object ToolExecutor {
             "generate_image" -> {
                 val prompt = args.optString("prompt").trim()
                 if (prompt.isEmpty()) return "No image prompt provided."
-                ChatUiBridge.addUser("Generate image: $prompt")
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.addUser("Generate image: $prompt")
                 val (bmp, caption) = RichMediaHelper.generateImageBitmap(context, prompt)
-                ChatUiBridge.addAssistant(caption, bitmap = bmp)
+                if (!quiet) ChatUiBridge.addAssistant(caption, bitmap = bmp)
                 if (bmp != null) {
                     withContext(Dispatchers.Main) {
                         val intent = Intent(context, MainActivity::class.java).apply {
@@ -40,9 +41,10 @@ object ToolExecutor {
             "edit_photo" -> {
                 val prompt = args.optString("prompt").trim()
                 if (prompt.isEmpty()) return "No edit instruction provided."
-                ChatUiBridge.addUser("Edit photo: $prompt")
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.addUser("Edit photo: $prompt")
                 val (bmp, caption) = RichMediaHelper.editPhotoBitmap(context, prompt)
-                ChatUiBridge.addAssistant(caption, bitmap = bmp)
+                if (!quiet) ChatUiBridge.addAssistant(caption, bitmap = bmp)
                 if (bmp != null) {
                     withContext(Dispatchers.Main) {
                         val intent = Intent(context, MainActivity::class.java).apply {
@@ -59,14 +61,15 @@ object ToolExecutor {
             "generate_video" -> {
                 val prompt = args.optString("prompt").trim()
                 if (prompt.isEmpty()) return "No video prompt provided."
-                ChatUiBridge.addUser("Generate video: $prompt")
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.addUser("Generate video: $prompt")
                 val (videoUri, caption) = RichMediaHelper.generateShortVideo(context, prompt)
                 val cards = if (videoUri != null) {
                     listOf(WebLinkCard(title = "Play generated clip", url = videoUri, isVideo = true))
                 } else {
                     emptyList()
                 }
-                ChatUiBridge.addAssistant(caption, links = cards)
+                if (!quiet) ChatUiBridge.addAssistant(caption, links = cards)
                 if (videoUri != null) {
                     withContext(Dispatchers.Main) {
                         val intent = Intent(context, MainActivity::class.java).apply {
@@ -84,11 +87,13 @@ object ToolExecutor {
                 val (ok, output) = withContext(Dispatchers.IO) {
                     LlmClient.runMultiAgentCompare(context, query)
                 }
-                ChatUiBridge.addUser(query)
-                ChatUiBridge.addAssistant(
-                    output,
-                    links = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
-                )
+                if (!GeminiLiveClient.isStealthActive()) {
+                    ChatUiBridge.addUser(query)
+                    ChatUiBridge.addAssistant(
+                        output,
+                        links = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
+                    )
+                }
                 output
             }
 
