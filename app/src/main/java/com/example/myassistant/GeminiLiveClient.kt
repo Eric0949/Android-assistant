@@ -50,6 +50,12 @@ class GeminiLiveClient(
             client.lastFrameLen = 0
             client.sendClientText("Latest visible chat messages (bottom = newest):\n$latestText")
         }
+
+        fun pushSelfUpgrade(text: String) {
+            val client = activeInstance ?: return
+            if (!client.connected || text.isBlank()) return
+            client.sendClientText("Maple self-upgrade: $text")
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,6 +73,8 @@ class GeminiLiveClient(
     private var frameInFlight = false
     @Volatile
     private var pauseFramesForAudio = false
+    @Volatile
+    private var lastObserveWhileSpeakAt = 0L
     @Volatile
     private var stealthTurn = false
     private val replyBuffer = StringBuilder()
@@ -281,8 +289,15 @@ class GeminiLiveClient(
         screenJob?.cancel()
         screenJob = scope.launch {
             while (connected) {
-                delay(1050L)
-                if (frameInFlight || pauseFramesForAudio) continue
+                val observeOn = MaplePersonaStore.isLiveObserveEnabled(context)
+                delay(if (observeOn) 650L else 1050L)
+                if (frameInFlight) continue
+                val speaking = pauseFramesForAudio
+                if (speaking) {
+                    if (!observeOn) continue
+                    val now = System.currentTimeMillis()
+                    if (now - lastObserveWhileSpeakAt < 2200L) continue
+                }
                 val svc = AssistantAccessibilityService.instance ?: continue
                 frameInFlight = true
                 svc.captureScreenJpegBase64 { b64 ->
@@ -293,6 +308,7 @@ class GeminiLiveClient(
                             lastFrameSig = sig
                             lastFrameLen = b64.length
                             sendScreenJpegBase64(b64)
+                            if (speaking) lastObserveWhileSpeakAt = System.currentTimeMillis()
                         }
                     }
                     frameInFlight = false
@@ -314,6 +330,14 @@ class GeminiLiveClient(
         val wakeWord = ConversationManager.getWakeWord(context)
         val voice = MaplePersonaStore.getVoice(context)
         val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
+        val upgradeBlock = SelfUpgradeStore.buildPromptBlock(context)
+        val observeOn = MaplePersonaStore.isLiveObserveEnabled(context)
+        val observeRule = if (observeOn) {
+            "Live screen observe is ON: you keep getting fresh screenshots while listening. " +
+                "If you notice something important or urgent on screen, such as a new message, an error, arrival at the destination, or a finished download, say one short sentence about it. Otherwise stay quiet. "
+        } else {
+            ""
+        }
         val replyRule = if (autoReplyOn) {
             "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, wait for the user's confirmation. "
         } else {
@@ -338,7 +362,9 @@ class GeminiLiveClient(
             "To explore the map, slide the map with swipe_xy or drag_map_pin, long_press_xy on the map to drop a pin, tap the pin card for details, pinch_xy with scale above 1.3 to zoom in and below 0.7 to zoom out, double_tap_xy on the map to zoom in, and multi_touch_xy with two fingers to pan or rotate the map. " +
             "After every Maps action, check the fresh screenshot or read_screen before the next step. " +
             "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread (bottom = newest). " +
-            replyRule +
+            "When the user asks you to improve yourself, learn a new behavior rule, or change your own voice, avatar, or HUD, call self_upgrade. " +
+            "Call screen_observe to turn live screen observing on or off. " +
+            replyRule + observeRule + upgradeBlock +
             "$mem Installed apps: $apps. Current screen: $screen"
         val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         return JSONObject().put(
