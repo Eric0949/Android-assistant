@@ -53,6 +53,31 @@ object ConversationManager {
             .trim()
     }
 
+    private fun leadingWakeRegex(wakeWord: String): Regex {
+        val cleanWake = Regex.escape(wakeWord.lowercase().trim())
+        return Regex(
+            "^\\s*(?:hey\\s+|ok\\s+|okay\\s+)?$cleanWake\\b[\\s,.:;!?-]*",
+            RegexOption.IGNORE_CASE
+        )
+    }
+
+    fun hasLeadingWakeWord(spoken: String, wakeWord: String): Boolean {
+        if (wakeWord.trim().isEmpty()) return false
+        return leadingWakeRegex(wakeWord).containsMatchIn(spoken.trim())
+    }
+
+    fun stripLeadingWakeWord(spoken: String, wakeWord: String): String? {
+        if (wakeWord.trim().isEmpty()) return null
+        val trimmed = spoken.trim()
+        val match = leadingWakeRegex(wakeWord).find(trimmed) ?: return null
+        return trimmed.substring(match.range.last + 1).trim()
+    }
+
+    fun isStealthCommand(spoken: String, wakeWord: String): Boolean {
+        val rest = stripLeadingWakeWord(spoken, wakeWord) ?: return false
+        return rest.isNotBlank()
+    }
+
     fun extractTrainedWakeWord(spoken: String): String? {
         val lower = spoken.lowercase().trim()
         val prefixes = listOf(
