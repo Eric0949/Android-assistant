@@ -86,6 +86,13 @@ class FloatingAssistantService : Service() {
         private const val SPK_RATE = 24000
         private const val DOUBLE_PRESS_WINDOW_MS = 420L
         var isRunning = false
+
+        @Volatile
+        private var activeInstance: FloatingAssistantService? = null
+
+        fun onForegroundAppChanged() {
+            activeInstance?.handleForegroundAppChanged()
+        }
     }
 
     private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING, STEALTH }
@@ -569,6 +576,9 @@ class FloatingAssistantService : Service() {
     private var lastLiveCardText = ""
     private var snapAnimator: ValueAnimator? = null
     private var isCompactOverlay = false
+    @Volatile
+    private var currentHudMode = HudMode.HIDDEN
+    private var hudLayoutRefresh: Runnable? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var mediaSession: MediaSession? = null
@@ -619,6 +629,7 @@ class FloatingAssistantService : Service() {
         }
         isDestroying = false
         isRunning = true
+        activeInstance = this
         isStandby = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
             .getBoolean(KEY_IS_STANDBY, false)
         continuousConversation = false
@@ -704,8 +715,11 @@ class FloatingAssistantService : Service() {
     override fun onDestroy() {
         isDestroying = true
         isRunning = false
+        if (activeInstance === this) activeInstance = null
         snapAnimator?.cancel()
         snapAnimator = null
+        hudLayoutRefresh?.let { mainHandler.removeCallbacks(it) }
+        hudLayoutRefresh = null
         pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSinglePressRunnable = null
         pendingSinglePressAt = 0L
@@ -819,15 +833,30 @@ class FloatingAssistantService : Service() {
     }
 
     private fun isOtherAppOpen(): Boolean {
-        val activePkg = AssistantAccessibilityService.instance
-            ?.rootInActiveWindow
-            ?.packageName
-            ?.toString()
-            .orEmpty()
+        val activePkg = AssistantAccessibilityService.lastForegroundPackage.ifEmpty {
+            AssistantAccessibilityService.instance
+                ?.rootInActiveWindow
+                ?.packageName
+                ?.toString()
+                .orEmpty()
+        }
         if (activePkg.isEmpty() || activePkg == packageName || activePkg == getHomeLauncherPackage()) {
             return false
         }
         return true
+    }
+
+    private fun handleForegroundAppChanged() {
+        if (isDestroying || currentHudMode == HudMode.HIDDEN) return
+        hudLayoutRefresh?.let { mainHandler.removeCallbacks(it) }
+        val refresh = Runnable {
+            hudLayoutRefresh = null
+            if (!isDestroying && currentHudMode != HudMode.HIDDEN) {
+                applyHudState(currentHudMode)
+            }
+        }
+        hudLayoutRefresh = refresh
+        mainHandler.postDelayed(refresh, 350L)
     }
 
     private fun resolveGeminiApiKey(): String {
@@ -981,10 +1010,16 @@ class FloatingAssistantService : Service() {
 
     private fun setHudMode(mode: HudMode, detail: String = "") {
         val effectiveMode = if (isStandby || isSleeping || isDestroying) HudMode.HIDDEN else mode
+        currentHudMode = effectiveMode
         ChatUiBridge.setResponding(effectiveMode != HudMode.HIDDEN && effectiveMode != HudMode.STEALTH)
         mainHandler.post {
             if (isDestroying) return@post
-            val view = hudOverlayView ?: return@post
+            applyHudState(effectiveMode)
+        }
+    }
+
+    private fun applyHudState(effectiveMode: HudMode) {
+            val view = hudOverlayView ?: return
             val params = hudLayoutParams
             val compact = isOtherAppOpen()
             if (effectiveMode != HudMode.HIDDEN && params != null) {
@@ -1041,7 +1076,6 @@ class FloatingAssistantService : Service() {
                 }
             }
             view.setState(effectiveMode, compact)
-        }
     }
 
     // --- Modes (Standby & Sleep) ---
