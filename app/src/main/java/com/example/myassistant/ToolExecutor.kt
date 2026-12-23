@@ -324,10 +324,95 @@ object ToolExecutor {
             "long_press_xy" -> {
                 val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
                 val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
-                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.longPressAt(x, y) == true }
-                delay(850)
+                val holdMs = longArg(args, "hold_ms", 650L)
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.longPressAt(x, y, holdMs) == true }
+                delay(holdMs + 250L)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Long-pressed ($x, $y). $screen" else "Long-press failed."
+            }
+
+            "double_tap_xy" -> {
+                val x = numArg(args, "x", 0f)
+                val y = numArg(args, "y", 0f)
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.doubleTapAt(x, y) == true }
+                delay(800)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Double-tapped ($x, $y). $screen" else "Double-tap failed."
+            }
+
+            "swipe_xy" -> {
+                val sx = numArg(args, "start_x", 0f)
+                val sy = numArg(args, "start_y", 0f)
+                val ex = numArg(args, "end_x", 0f)
+                val ey = numArg(args, "end_y", 0f)
+                val dur = longArg(args, "duration_ms", 350L).coerceIn(80L, 10000L)
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeBetween(sx, sy, ex, ey, dur) == true }
+                delay(dur + 300L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Slid finger from ($sx, $sy) to ($ex, $ey) in ${dur}ms. $screen" else "Slide failed."
+            }
+
+            "hold_drag_xy" -> {
+                val sx = numArg(args, "start_x", 0f)
+                val sy = numArg(args, "start_y", 0f)
+                val ex = numArg(args, "end_x", 0f)
+                val ey = numArg(args, "end_y", 0f)
+                val holdMs = longArg(args, "hold_ms", 600L).coerceIn(100L, 5000L)
+                val dragMs = longArg(args, "drag_ms", 500L).coerceIn(80L, 10000L)
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.holdAndDrag(sx, sy, ex, ey, holdMs, dragMs) == true
+                }
+                delay(holdMs + dragMs + 300L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Held at ($sx, $sy) for ${holdMs}ms then slid to ($ex, $ey). $screen" else "Hold and drag failed."
+            }
+
+            "pinch_xy" -> {
+                val x = numArg(args, "x", 0.5f)
+                val y = numArg(args, "y", 0.5f)
+                val scale = numArg(args, "scale", 1.5f)
+                val rotate = numArg(args, "rotate_deg", 0f)
+                val dur = longArg(args, "duration_ms", 450L).coerceIn(100L, 5000L)
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.pinchAt(x, y, scale, rotate, dur) == true
+                }
+                delay(dur + 350L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Pinched at ($x, $y) with scale $scale and rotation ${rotate}deg. $screen" else "Pinch failed."
+            }
+
+            "multi_touch_xy" -> {
+                val defaultDur = longArg(args, "duration_ms", 400L).coerceIn(40L, 10000L)
+                val raw = args.optString("fingers").trim()
+                val array = try {
+                    org.json.JSONArray(raw)
+                } catch (ignored: Exception) {
+                    null
+                }
+                if (array == null || array.length() == 0) {
+                    return "Invalid fingers JSON. Example: [{\"x1\":0.3,\"y1\":0.5,\"x2\":0.7,\"y2\":0.5,\"duration_ms\":400}]"
+                }
+                val strokes = mutableListOf<AssistantAccessibilityService.MultiFingerStroke>()
+                for (i in 0 until array.length()) {
+                    val o = array.optJSONObject(i) ?: continue
+                    val x1 = numArg(o, "x1", Float.NaN)
+                    val y1 = numArg(o, "y1", Float.NaN)
+                    val x2 = numArg(o, "x2", Float.NaN)
+                    val y2 = numArg(o, "y2", Float.NaN)
+                    if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) continue
+                    strokes.add(
+                        AssistantAccessibilityService.MultiFingerStroke(
+                            x1, y1, x2, y2,
+                            longArg(o, "start_ms", 0L).coerceAtLeast(0L),
+                            longArg(o, "duration_ms", defaultDur).coerceIn(40L, 10000L)
+                        )
+                    )
+                }
+                if (strokes.isEmpty()) return "No valid finger strokes found in fingers JSON."
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.multiTouch(strokes) == true }
+                delay(defaultDur + 350L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Ran multi-touch gesture with ${strokes.size} fingers. $screen" else "Multi-touch gesture failed."
             }
 
             "swipe_screen" -> {
@@ -403,5 +488,17 @@ object ToolExecutor {
 
             else -> "Unknown tool: $name"
         }
+    }
+
+    private fun numArg(args: JSONObject, key: String, fallback: Float): Float {
+        args.optString(key).toFloatOrNull()?.let { if (it.isFinite()) return it }
+        val d = args.optDouble(key, fallback.toDouble()).toFloat()
+        return if (d.isFinite()) d else fallback
+    }
+
+    private fun longArg(args: JSONObject, key: String, fallback: Long): Long {
+        args.optString(key).toLongOrNull()?.let { return it }
+        args.optString(key).toDoubleOrNull()?.let { if (it.isFinite()) return it.toLong() }
+        return args.optLong(key, fallback)
     }
 }
