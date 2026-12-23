@@ -61,7 +61,7 @@ class LlmClient(
                 if (agentResult.first) agentResult
                 else runGroundedSearch(context, userText, screenContext, includeHistory = true, extraSystem = AgentRouter.systemExtra(agentRole))
             } else {
-                callOpenAiCompatible(epUrl, key, cleanModel, userText, screenContext, agentRole)
+                callOpenAiCompatible(context, epUrl, key, cleanModel, userText, screenContext, agentRole)
             }
             if (result.first) {
                 recordHistory(userText, result.second)
@@ -75,6 +75,7 @@ class LlmClient(
     // Provider calls
 
     private fun callOpenAiCompatible(
+        context: Context,
         rawBaseUrl: String,
         key: String,
         cleanModel: String,
@@ -85,7 +86,7 @@ class LlmClient(
         val trimmed = rawBaseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
         val endpoint = "$trimmed/chat/completions"
         val msgs = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", "You are Maple. ${AgentRouter.systemExtra(role)} Screen: $screenContext"))
+            .put(JSONObject().put("role", "system").put("content", "You are Maple. ${AgentRouter.systemExtra(role)} ${SelfUpgradeStore.buildPromptBlock(context)}Screen: $screenContext"))
             .put(JSONObject().put("role", "user").put("content", userText))
         val body = JSONObject()
             .put("model", cleanModel)
@@ -211,8 +212,10 @@ class LlmClient(
 
         // Multi-agent tool loop (text chat)
 
-        private fun buildAgentSystemPrompt(role: AgentRole, screenContext: String): String = buildString {
+        private fun buildAgentSystemPrompt(context: Context, role: AgentRole, screenContext: String): String = buildString {
             append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
+            val upgrades = SelfUpgradeStore.buildPromptBlock(context)
+            if (upgrades.isNotBlank()) append(upgrades)
             append("Maple is a team of specialist agents. Active agent: ${role.title}. ${role.focusPrompt} ")
             append("Use the tools of this agent. For multi-step tasks, call tools one after another until the task is done. ")
             if (role == AgentRole.WEB_SEARCH || role == AgentRole.SHOPPING) {
@@ -241,7 +244,7 @@ class LlmClient(
 
             val declarations = ToolSchema.declarations(AgentRouter.exposedTools(role) - "assign_agent")
             val tools = JSONArray().put(JSONObject().put("functionDeclarations", declarations))
-            val systemText = buildAgentSystemPrompt(role, screenContext)
+            val systemText = buildAgentSystemPrompt(context, role, screenContext)
             val history = chatHistory.takeLast(6)
             val tried = HashSet<String>()
             var lastErr = "Agent request failed."
@@ -424,6 +427,8 @@ class LlmClient(
 
             val sysText = buildString {
                 append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
+                val upgrades = SelfUpgradeStore.buildPromptBlock(context)
+                if (upgrades.isNotBlank()) append(upgrades).append(" ")
                 append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish. ")
                 if (extraSystem.isNotBlank()) {
                     append(extraSystem).append(" ")
