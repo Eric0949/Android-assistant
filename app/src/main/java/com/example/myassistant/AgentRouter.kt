@@ -91,7 +91,9 @@ object AgentRouter {
         "submit_search",
         "go_back",
         "swipe_up",
-        "remember_fact"
+        "remember_fact",
+        "self_upgrade",
+        "screen_observe"
     )
 
     // Agent that is active in the live voice session (set by assign_agent).
