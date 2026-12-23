@@ -16,6 +16,12 @@ object ChatUiBridge {
     var status by mutableStateOf("")
         private set
 
+    // Optional live overlay hooks (set by FloatingAssistantService during a live session).
+    @Volatile
+    var liveAssistantListener: ((String, List<WebLinkCard>) -> Unit)? = null
+    @Volatile
+    var liveStatusListener: ((String) -> Unit)? = null
+
     private val idGen = AtomicLong(1L)
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -25,7 +31,10 @@ object ChatUiBridge {
     }
 
     fun updateStatus(text: String) {
-        mainHandler.post { status = text }
+        mainHandler.post {
+            status = text
+            if (text.isNotBlank()) liveStatusListener?.invoke(text)
+        }
     }
 
     fun addUser(text: String) {
@@ -62,6 +71,7 @@ object ChatUiBridge {
                     extraImages = images
                 )
             )
+            if (clean.isNotEmpty()) liveAssistantListener?.invoke(clean, links)
         }
     }
 
