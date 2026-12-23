@@ -315,7 +315,7 @@ class GeminiLiveClient(
             "If the user says \"stealth off\", \"cancel stealth\", or \"$wakeWord stealth off\", stealth mode is canceled: confirm with one short spoken sentence and continue normally. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
             "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
-            "For live internet facts, current PHP prices, reviews, or product comparisons, call web_search_and_compare. " +
+            "For any web search, live internet facts, news, weather, current PHP prices, reviews, or product comparisons, always call web_search (or web_search_and_compare for two or more products) right away. The search result is shown on the user's screen; then give a 1-2 sentence spoken summary. " +
             "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
             "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +
@@ -354,7 +354,8 @@ class GeminiLiveClient(
         fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
         return JSONArray()
             .put(fn("generate_image", "Generate an image with Gemini and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed image description")), listOf("prompt")))
-            .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
+            .put(fn("web_search", "Search the live web with Google and show the result on the user's screen", JSONObject().put("query", str("Search query")), listOf("query")))
+            .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons, and show the result on the user's screen", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
             .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
             .put(fn("send_chat_reply", "Type a reply inside the open chat based strictly on what was discussed; respects auto-reply setting and protected keyword checks", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("user_confirmed", str("true only after the user explicitly says yes/send it; otherwise false")), listOf("reply_text")))
             .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
