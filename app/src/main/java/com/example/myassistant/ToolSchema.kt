@@ -75,6 +75,6 @@ object ToolSchema {
             .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
                 .put(fn("generate_video", "Generate a short video clip and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed video description")), listOf("prompt")))
             .put(fn("edit_photo", "Edit the attached or last photo with an instruction and show it in the Maple chat UI", JSONObject().put("prompt", str("Edit instruction")), listOf("prompt")))
-            .put(fn("assign_agent", "Assign the best specialist agent for the user request. Call this first, then use only that agent tools.", JSONObject().put("agent", str("Agent name: Navigation, Shopping, Web Search, Creative, Media Control, Messaging, System, or Coordinator")).put("task", str("Short task summary")), listOf("agent", "task")))
+            .put(fn("assign_agent", "Optional. Switch to a specialist agent when the task needs one. You can call it in the same turn as the task tools.", JSONObject().put("agent", str("Agent name: Navigation, Shopping, Web Search, Creative, Media Control, Messaging, System, or Coordinator")).put("task", str("Short task summary")), listOf("agent", "task")))
 }
 }
