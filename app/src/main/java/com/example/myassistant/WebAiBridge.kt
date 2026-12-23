@@ -1,10 +1,15 @@
 package com.example.myassistant
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -18,13 +23,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 
 data class WebAiConfig(
     val enabled: Boolean = true,
     val siteUrl: String = WebAiBridge.DEFAULT_URL,
     val summarizeReply: Boolean = true
+)
+
+data class WebAiResult(
+    val ok: Boolean,
+    val reply: String,
+    val images: List<Bitmap> = emptyList(),
+    val videos: List<String> = emptyList()
 )
 
 object WebAiBridge {
@@ -38,7 +54,12 @@ object WebAiBridge {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     private data class JsEvalResult(val ok: Boolean, val value: String)
-    private data class AssistantSnapshot(val count: Int, val text: String, val busy: Boolean)
+    private data class AssistantSnapshot(
+        val count: Int,
+        val text: String,
+        val busy: Boolean,
+        val body: String = ""
+    )
 
     private val cookieExecutor = Executors.newSingleThreadExecutor()
 
@@ -236,6 +257,38 @@ object WebAiBridge {
         return wv
     }
 
+    // Attach the WebView to the real activity window so layout, innerText and
+    // input events work even when the Web AI settings dialog is closed.
+    private fun attachToActivityWindow(context: Context, wv: WebView) {
+        if (wv.isAttachedToWindow) return
+        var ctx: Context? = context
+        while (ctx is ContextWrapper && ctx !is Activity) {
+            ctx = ctx.baseContext
+        }
+        val activity = ctx as? Activity ?: return
+        val decor = activity.window?.decorView as? ViewGroup ?: return
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        wv.alpha = 0f
+        wv.isClickable = false
+        wv.isFocusable = false
+        wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        decor.addView(wv, 0, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+    }
+
+    fun restoreWebViewForDialog(wv: WebView) {
+        wv.alpha = 1f
+        wv.isClickable = true
+        wv.isFocusable = true
+        wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+    }
+
+    private fun detachFromWindow(wv: WebView) {
+        (wv.parent as? ViewGroup)?.removeView(wv)
+    }
+
     fun reloadConfiguredUrl(context: Context) {
         lastLoadError = ""
         pageReady = false
@@ -250,11 +303,17 @@ object WebAiBridge {
     suspend fun askWebsiteAgent(
         context: Context,
         prompt: String,
-        jpegBytes: ByteArray? = null
-    ): Pair<Boolean, String> {
+        jpegBytes: ByteArray? = null,
+        onProgress: (String) -> Unit = {}
+    ): WebAiResult {
         val cfg = loadConfig(context)
+        var attachedByBridge = false
         val wv = withContext(Dispatchers.Main) {
             val view = getOrCreateWebView(context)
+            if (!view.isAttachedToWindow) {
+                attachToActivityWindow(context, view)
+                attachedByBridge = true
+            }
             val current = view.url.orEmpty()
             if (isUnexpectedUrl(current, cfg.siteUrl) || lastLoadError.isNotBlank()) {
                 lastLoadedConfigUrl = cfg.siteUrl
@@ -266,25 +325,47 @@ object WebAiBridge {
             view.resumeTimers()
             view
         }
+        suspend fun release() {
+            if (attachedByBridge) {
+                withContext(Dispatchers.Main) { detachFromWindow(wv) }
+            }
+        }
+        if (attachedByBridge) delay(600L)
+        try {
+            return askWebsiteAgentInner(context, prompt, jpegBytes, cfg, wv, onProgress)
+        } finally {
+            release()
+        }
+    }
+
+    private suspend fun askWebsiteAgentInner(
+        context: Context,
+        prompt: String,
+        jpegBytes: ByteArray?,
+        cfg: WebAiConfig,
+        wv: WebView,
+        onProgress: (String) -> Unit
+    ): WebAiResult {
+        onProgress("Opening Web AI...")
 
         // Wait for the page load to finish (up to 25 seconds)
         var loadWaited = 0
         while (!pageReady && loadWaited < 50) {
             if (lastLoadError.isNotBlank()) {
-                return false to "Page load failed: $lastLoadError"
+                return WebAiResult(false, "Page load failed: $lastLoadError")
             }
             delay(500L)
             loadWaited++
         }
         if (lastLoadError.isNotBlank()) {
-            return false to "Page load failed: $lastLoadError"
+            return WebAiResult(false, "Page load failed: $lastLoadError")
         }
         if (!pageReady) {
-            return false to "Timed out loading ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and check the connection."
+            return WebAiResult(false, "Timed out loading ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and check the connection.")
         }
         val currentAfterLoad = withContext(Dispatchers.Main) { wv.url.orEmpty() }
         if (isSignInUrl(currentAfterLoad)) {
-            return false to "Sign in required at $currentAfterLoad. Open Settings > Web AI URL Bridge to finish logging in."
+            return WebAiResult(false, "Sign in required at $currentAfterLoad. Open Settings > Web AI URL Bridge to finish logging in.")
         }
 
         val before = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
@@ -331,7 +412,7 @@ object WebAiBridge {
         var submitted = false
         for (attempt in 0 until 20) {
             if (lastLoadError.isNotBlank()) {
-                return false to "Page load failed: $lastLoadError"
+                return WebAiResult(false, "Page load failed: $lastLoadError")
             }
             val submitRes = evalJs(wv, submitScript)
             if (submitRes.ok && submitRes.value == "SENT") {
@@ -341,48 +422,326 @@ object WebAiBridge {
             delay(500L)
         }
         if (!submitted) {
-            return false to "Could not find a visible chat input on ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and sign in first."
+            return WebAiResult(false, "Could not find a visible chat input on ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and sign in first.")
         }
+        onProgress("Waiting for Web AI reply...")
 
         val normalizedPrompt = normalizeCompare(prompt)
+        val beforeNorm = normalizeCompare(before.text)
+        val beforeBodyNorm = normalizeCompare(before.body)
         var lastSeen = ""
         var lastSeenNorm = ""
         var stableTicks = 0
-        repeat(80) {
-            delay(700L)
+        suspend fun finish(): WebAiResult {
+            onProgress("Reading reply...")
+            val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
+            val (images, videos) = collectMedia(context, wv)
+            return WebAiResult(true, finalAnswer, images, videos)
+        }
+        repeat(100) {
+            delay(600L)
             if (lastLoadError.isNotBlank()) {
-                return false to "Page load failed: $lastLoadError"
+                return WebAiResult(false, "Page load failed: $lastLoadError")
             }
             val snap = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
-            val curNorm = normalizeCompare(snap.text)
+            // If no known chat selector matched, fall back to the visible page text.
+            val effectiveText = when {
+                snap.text.isNotEmpty() -> snap.text
+                snap.body.isNotBlank() -> extractPageDifference(snap.body, beforeBodyNorm, prompt)
+                else -> ""
+            }
+            val curNorm = normalizeCompare(effectiveText)
             val isNewTurn = (snap.count > before.count) ||
-                (snap.text.isNotEmpty() && curNorm != normalizeCompare(before.text))
+                (effectiveText.isNotEmpty() && curNorm != beforeNorm)
             val isEchoOfUserPrompt = curNorm.isNotEmpty() && curNorm == normalizedPrompt
-            if (isNewTurn && snap.text.isNotEmpty() && !isEchoOfUserPrompt) {
-                if (curNorm == lastSeenNorm && !snap.busy) {
+            if (isNewTurn && effectiveText.isNotEmpty() && !isEchoOfUserPrompt) {
+                val newText = effectiveText
+                if (curNorm == lastSeenNorm) {
                     stableTicks++
-                    if (stableTicks >= 6) {
-                        val finalAnswer = if (cfg.summarizeReply) compileLocally(snap.text) else snap.text
-                        return true to finalAnswer
-                    }
                 } else {
-                    lastSeen = snap.text
+                    lastSeen = newText
                     lastSeenNorm = curNorm
                     stableTicks = 0
+                    onProgress("Web AI is responding...")
+                }
+                // Do not trust busy flags alone (they can stick on some pages).
+                // Use a longer quiet window while the page says it is busy.
+                val needTicks = if (snap.busy) 10 else 4
+                if (stableTicks >= needTicks) {
+                    return finish()
                 }
             }
         }
         if (lastSeen.isNotEmpty()) {
-            val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
-            return true to finalAnswer
+            return finish()
         }
-        return false to "Sent to ${cfg.siteUrl}, but timed out waiting for a new assistant reply. Open Web AI URL Bridge to inspect the thread."
+        return WebAiResult(false, "Sent to ${cfg.siteUrl}, but timed out waiting for a new assistant reply. Open Web AI URL Bridge to inspect the thread.")
     }
+
+    // --- Media Capture ---
+
+    private suspend fun collectMedia(context: Context, wv: WebView): Pair<List<Bitmap>, List<String>> {
+        val images = ArrayList<Bitmap>()
+        val videos = ArrayList<String>()
+        try {
+            evalJs(wv, startMediaCollectJs())
+            var raw = ""
+            for (i in 0 until 25) {
+                delay(400L)
+                val res = evalJs(wv, "window.__mapleMediaResult || ''")
+                if (res.ok && res.value.isNotBlank() && res.value != "null") {
+                    raw = res.value
+                    break
+                }
+            }
+            if (raw.isBlank()) return images to videos
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val type = obj.optString("type")
+                val data = obj.optString("data")
+                val url = obj.optString("url")
+                val bytes = withContext(Dispatchers.IO) {
+                    if (data.isNotBlank()) dataUrlBytes(data)
+                    else if (url.startsWith("http", ignoreCase = true)) downloadMediaBytes(context, url)
+                    else null
+                } ?: continue
+                if (type == "image") {
+                    if (images.size >= 4) continue
+                    decodeScaledBitmap(bytes)?.let { images.add(it) }
+                } else if (type == "video") {
+                    if (videos.size >= 2) continue
+                    if (data.isNotBlank()) {
+                        val file = File(context.cacheDir, "maple_web_clip_${System.currentTimeMillis()}_$i.mp4")
+                        val saved = withContext(Dispatchers.IO) {
+                            try {
+                                file.outputStream().use { it.write(bytes) }
+                                true
+                            } catch (ignored: Exception) {
+                                false
+                            }
+                        }
+                        if (saved) videos.add("file://${file.absolutePath}")
+                    } else if (url.startsWith("http", ignoreCase = true)) {
+                        videos.add(url)
+                    }
+                }
+            }
+        } catch (ignored: Exception) {
+        }
+        return images to videos
+    }
+
+    private fun dataUrlBytes(dataUrl: String): ByteArray? {
+        val comma = dataUrl.indexOf(',')
+        if (comma < 0) return null
+        val meta = dataUrl.substring(0, comma)
+        val payload = dataUrl.substring(comma + 1)
+        return try {
+            if (meta.contains(";base64", ignoreCase = true)) {
+                Base64.decode(payload, Base64.DEFAULT)
+            } else {
+                java.net.URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+            }
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    private fun downloadMediaBytes(context: Context, url: String): ByteArray? {
+        return try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 10000
+                readTimeout = 20000
+                setRequestProperty("User-Agent", MOBILE_CHROME_UA)
+                try {
+                    val cookie = CookieManager.getInstance().getCookie(url)
+                    if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                } catch (ignored: Exception) {
+                }
+            }
+            val bytes = conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                val limit = 12 * 1024 * 1024
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > limit) break
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            conn.disconnect()
+            bytes
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    private fun decodeScaledBitmap(bytes: ByteArray): Bitmap? {
+        return try {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            val longest = maxOf(bmp.width, bmp.height)
+            if (longest <= 1280) {
+                bmp
+            } else {
+                val scale = 1280f / longest.toFloat()
+                val scaled = Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+                if (scaled !== bmp) bmp.recycle()
+                scaled
+            }
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    private fun startMediaCollectJs(): String = """
+        (function() {
+            window.__mapleMediaResult = '';
+            try {
+                function isUserNode(el) {
+                    if (!el || !el.closest) return false;
+                    return !!el.closest('user-query, user-query-content, [data-message-author-role="user"], .user-query, .query-text, .query-text-line');
+                }
+                var selectors = [
+                    'model-response',
+                    'message-content',
+                    'response-container',
+                    '[data-message-author-role="assistant"]',
+                    '.model-response-text'
+                ];
+                var container = null;
+                for (var s = 0; s < selectors.length && !container; s++) {
+                    var nodes = document.querySelectorAll(selectors[s]);
+                    for (var i = nodes.length - 1; i >= 0; i--) {
+                        if (!isUserNode(nodes[i]) && nodes[i].querySelector) {
+                            container = nodes[i];
+                            break;
+                        }
+                    }
+                }
+                if (!container) {
+                    window.__mapleMediaResult = '[]';
+                    return;
+                }
+                var out = [];
+                var imgs = container.querySelectorAll('img');
+                for (var a = 0; a < imgs.length; a++) {
+                    var img = imgs[a];
+                    var rect = img.getBoundingClientRect();
+                    var w = img.naturalWidth || Math.round(rect.width) || 0;
+                    var h = img.naturalHeight || Math.round(rect.height) || 0;
+                    if (Math.max(w, h) < 120) continue;
+                    var src = img.currentSrc || img.src || '';
+                    if (!src) continue;
+                    out.push({ type: 'image', src: src });
+                }
+                var vids = container.querySelectorAll('video');
+                for (var v = 0; v < vids.length; v++) {
+                    var vid = vids[v];
+                    var vsrc = vid.currentSrc || vid.src || '';
+                    if (!vsrc) {
+                        var so = vid.querySelector('source');
+                        if (so) vsrc = so.src || '';
+                    }
+                    if (!vsrc) continue;
+                    out.push({ type: 'video', src: vsrc });
+                }
+                out = out.slice(0, 8);
+                function dataUrlFromBlob(blob) {
+                    return new Promise(function(resolve) {
+                        try {
+                            var fr = new FileReader();
+                            fr.onload = function() { resolve(String(fr.result || '')); };
+                            fr.onerror = function() { resolve(''); };
+                            fr.readAsDataURL(blob);
+                        } catch (e) {
+                            resolve('');
+                        }
+                    });
+                }
+                function resolveItem(item) {
+                    var src = item.src || '';
+                    if (item.type === 'image') {
+                        if (src.indexOf('data:image') === 0) return Promise.resolve({ type: 'image', data: src });
+                        if (src.indexOf('blob:') === 0) {
+                            return fetch(src)
+                                .then(function(r) { return r.blob(); })
+                                .then(function(b) { return dataUrlFromBlob(b); })
+                                .then(function(d) { return d ? { type: 'image', data: d } : { type: 'image', url: src }; })
+                                .catch(function() { return { type: 'image', url: src }; });
+                        }
+                        if (src.indexOf('http') === 0) return Promise.resolve({ type: 'image', url: src });
+                        return Promise.resolve(null);
+                    }
+                    if (src.indexOf('data:video') === 0) return Promise.resolve({ type: 'video', data: src });
+                    if (src.indexOf('blob:') === 0) {
+                        return fetch(src)
+                            .then(function(r) { return r.blob(); })
+                            .then(function(b) {
+                                if (b.size > 6 * 1024 * 1024) return { type: 'video', url: src };
+                                return dataUrlFromBlob(b).then(function(d) {
+                                    return d ? { type: 'video', data: d } : { type: 'video', url: src };
+                                });
+                            })
+                            .catch(function() { return { type: 'video', url: src }; });
+                    }
+                    if (src.indexOf('http') === 0) return Promise.resolve({ type: 'video', url: src });
+                    return Promise.resolve(null);
+                }
+                var results = [];
+                var chain = Promise.resolve();
+                out.forEach(function(item) {
+                    chain = chain.then(function() {
+                        return resolveItem(item).then(function(r) {
+                            if (r) results.push(r);
+                        });
+                    });
+                });
+                chain
+                    .then(function() { window.__mapleMediaResult = JSON.stringify(results); })
+                    .catch(function() { window.__mapleMediaResult = '[]'; });
+            } catch (e) {
+                window.__mapleMediaResult = '[]';
+            }
+        })();
+    """.trimIndent()
 
     // --- URL & Text Helpers ---
 
     private fun normalizeCompare(text: String): String =
         text.trim().replace(Regex("\\s+"), " ").lowercase()
+
+    // Fallback reply reader for pages without known chat selectors.
+    private fun extractPageDifference(body: String, beforeNorm: String, prompt: String): String {
+        val normBody = body.trim().replace(Regex("\\s+"), " ")
+        if (normBody.isEmpty()) return ""
+        val normPrompt = prompt.trim().replace(Regex("\\s+"), " ")
+        if (normPrompt.isNotEmpty()) {
+            val idx = normBody.lowercase().lastIndexOf(normPrompt.lowercase())
+            if (idx >= 0) {
+                val after = normBody.substring(idx + normPrompt.length).trim()
+                if (after.length >= 2) return after
+            }
+        }
+        // Whole page changed (for example a search results page). Use the new suffix.
+        val lowerBody = normBody.lowercase()
+        var common = 0
+        val limit = minOf(beforeNorm.length, lowerBody.length)
+        while (common < limit && beforeNorm[common] == lowerBody[common]) common++
+        val suffix = normBody.substring(common).trim()
+        return if (suffix.length >= 2) suffix else ""
+    }
 
     private fun isSignInUrl(url: String): Boolean {
         val lower = url.lowercase()
@@ -453,7 +812,8 @@ object WebAiBridge {
             AssistantSnapshot(
                 count = obj.optInt("count", 0),
                 text = obj.optString("text", "").trim(),
-                busy = obj.optBoolean("busy", false)
+                busy = obj.optBoolean("busy", false),
+                body = obj.optString("body", "").trim()
             )
         } catch (ignored: Exception) {
             AssistantSnapshot(count = 0, text = eval.value.trim(), busy = false)
@@ -478,6 +838,9 @@ object WebAiBridge {
                     box = candidates[i];
                     break;
                 }
+            }
+            if (!box && candidates.length > 0) {
+                box = candidates[candidates.length - 1];
             }
             if (!box) return 'NO_INPUT';
             box.click();
@@ -552,18 +915,25 @@ object WebAiBridge {
     private fun snapshotAssistantJs(): String = """
         (function() {
             function isUserNode(el) {
-                if (!el) return false;
-                if (el.closest('user-query, [data-message-author-role="user"], .user-query, .query-text')) {
-                    return true;
-                }
-                return false;
+                if (!el || !el.closest) return false;
+                return !!el.closest('user-query, user-query-content, [data-message-author-role="user"], .user-query, .query-text, .query-text-line');
             }
-            var busy = !!document.querySelector('button[aria-label*="Stop" i], [aria-busy="true"], .loading-indicator');
+            function readText(el) {
+                if (!el) return '';
+                return String(el.innerText || el.textContent || '').trim();
+            }
+            var busy = !!document.querySelector(
+                'button[aria-label*="Stop" i], button[data-test-id*="stop" i], button[data-test-id="stop-button"], button.stop-button, [data-test-id="thinking-overlay-content"]'
+            );
             var selectors = [
+                'model-response .markdown',
+                'model-response message-content',
+                '.model-response-text',
+                'model-response',
                 'message-content .markdown',
                 'message-content',
-                'model-response .markdown',
-                'model-response',
+                'response-container .markdown',
+                'response-container',
                 '[data-message-author-role="assistant"] .markdown',
                 '[data-message-author-role="assistant"]',
                 '.prose',
@@ -575,7 +945,7 @@ object WebAiBridge {
                     var valid = [];
                     for (var i = 0; i < nodes.length; i++) {
                         if (isUserNode(nodes[i])) continue;
-                        var t = (nodes[i].innerText || nodes[i].textContent || '').trim();
+                        var t = readText(nodes[i]);
                         if (t.length > 0) valid.push(t);
                     }
                     if (valid.length > 0) {
@@ -587,7 +957,22 @@ object WebAiBridge {
                     }
                 }
             }
-            return JSON.stringify({ count: 0, text: '', busy: busy });
+            // Generic fallback for other AI sites and changed page layouts.
+            var all = document.querySelectorAll('model-response, message-content, [class*="markdown"], [class*="response-content"], [class*="message-content"]');
+            var lastText = '';
+            for (var j = 0; j < all.length; j++) {
+                if (isUserNode(all[j])) continue;
+                var tx = readText(all[j]);
+                if (tx.length > 0) lastText = tx;
+            }
+            if (lastText.length > 0) {
+                return JSON.stringify({ count: 1, text: lastText, busy: busy });
+            }
+            var bodyText = '';
+            try {
+                bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || '');
+            } catch (e) {}
+            return JSON.stringify({ count: 0, text: '', busy: busy, body: bodyText });
         })();
     """.trimIndent()
 }
