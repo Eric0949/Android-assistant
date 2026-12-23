@@ -69,13 +69,67 @@ enum class MapleVoiceStyle(
         playbackPitch = 0.95f,
         robotEffect = false,
         speakingStyleInstruction = "Speak in a smooth, poised, unhurried, warm tone."
+    ),
+    WOMAN(
+        id = "WOMAN",
+        label = "Woman (Firm)",
+        geminiVoiceName = "Kore",
+        playbackSpeed = 1.00f,
+        playbackPitch = 1.04f,
+        robotEffect = false,
+        speakingStyleInstruction = "Speak in a clear, confident, friendly tone."
+    ),
+    BRIGHT(
+        id = "BRIGHT",
+        label = "Woman (Bright)",
+        geminiVoiceName = "Zephyr",
+        playbackSpeed = 1.02f,
+        playbackPitch = 1.08f,
+        robotEffect = false,
+        speakingStyleInstruction = "Speak in a bright, upbeat, lively tone."
+    ),
+    SOFT(
+        id = "SOFT",
+        label = "Woman (Soft)",
+        geminiVoiceName = "Leda",
+        playbackSpeed = 0.96f,
+        playbackPitch = 1.00f,
+        robotEffect = false,
+        speakingStyleInstruction = "Speak in a gentle, soft, relaxed tone."
+    ),
+    BOLD(
+        id = "BOLD",
+        label = "Man (Bold)",
+        geminiVoiceName = "Fenrir",
+        playbackSpeed = 1.00f,
+        playbackPitch = 0.98f,
+        robotEffect = false,
+        speakingStyleInstruction = "Speak in a bold, energetic, upbeat tone."
+    ),
+    CALM(
+        id = "CALM",
+        label = "Man (Calm)",
+        geminiVoiceName = "Orus",
+        playbackSpeed = 0.97f,
+        playbackPitch = 0.96f,
+        robotEffect = false,
+        speakingStyleInstruction = "Speak in a calm, steady, reassuring tone."
     )
+}
+
+enum class MapleLiveHudStyle(val id: String, val label: String) {
+    ORB("orb", "Siri Orb"),
+    AVATAR("avatar", "Maple Avatar"),
+    RINGS("rings", "Neon Rings"),
+    DOT("dot", "Pulse Dot"),
+    WAVE("wave", "Voice Wave")
 }
 
 object MaplePersonaStore {
     private const val PREFS = "maple_persona_prefs"
     private const val KEY_AVATAR = "maple_avatar_style"
     private const val KEY_VOICE = "maple_voice_style"
+    private const val KEY_LIVE_HUD = "maple_live_hud_style"
 
     private const val COMB_MAX_SAMPLES = 256
     private const val DECIMATE_FACTOR = 3
@@ -227,6 +281,20 @@ object MaplePersonaStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_VOICE, style.id)
+            .apply()
+    }
+
+    fun getLiveHud(context: Context): MapleLiveHudStyle {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_LIVE_HUD, MapleLiveHudStyle.ORB.id)
+            .orEmpty()
+        return MapleLiveHudStyle.entries.firstOrNull { it.id == raw } ?: MapleLiveHudStyle.ORB
+    }
+
+    fun setLiveHud(context: Context, style: MapleLiveHudStyle) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LIVE_HUD, style.id)
             .apply()
     }
 
