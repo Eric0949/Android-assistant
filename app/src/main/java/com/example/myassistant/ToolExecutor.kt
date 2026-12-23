@@ -536,6 +536,59 @@ object ToolExecutor {
                 "Saved routine $trig -> $steps."
             }
 
+            // Self upgrade & live screen observe
+            "self_upgrade" -> {
+                val action = args.optString("action", "list").lowercase().trim()
+                when (action) {
+                    "add", "update", "save" -> {
+                        val title = args.optString("title").trim()
+                        val instruction = args.optString("instruction").trim()
+                        if (title.isEmpty() || instruction.isEmpty()) {
+                            "self_upgrade add needs a title and an instruction."
+                        } else {
+                            SelfUpgradeStore.upsert(context, title, instruction)
+                            GeminiLiveClient.pushSelfUpgrade("[$title] $instruction")
+                            "Self-upgrade saved and active now: [$title] $instruction"
+                        }
+                    }
+                    "remove", "delete" -> {
+                        val title = args.optString("title").trim()
+                        if (SelfUpgradeStore.remove(context, title)) {
+                            "Removed self-upgrade: $title"
+                        } else {
+                            "No self-upgrade matched: $title"
+                        }
+                    }
+                    "persona", "setting", "set" -> {
+                        val result = SelfUpgradeStore.applyPersonaSetting(
+                            context,
+                            args.optString("setting").ifBlank { args.optString("title") },
+                            args.optString("value").ifBlank { args.optString("instruction") }
+                        )
+                        GeminiLiveClient.pushSelfUpgrade(result)
+                        result
+                    }
+                    else -> {
+                        val items = SelfUpgradeStore.list(context)
+                        if (items.isEmpty()) "No self-upgrades yet."
+                        else "Self-upgrades: " + items.joinToString("; ") { "[${it.title}] ${it.instruction}" }
+                    }
+                }
+            }
+
+            "screen_observe" -> {
+                val raw = args.optString("enabled", "on").lowercase().trim()
+                val on = raw == "on" || raw == "true" || raw == "yes" || raw == "1"
+                MaplePersonaStore.setLiveObserveEnabled(context, on)
+                val msg = if (on) {
+                    "Live screen observing is ON. Fresh screenshots keep coming during the live session. Speak up only about important changes."
+                } else {
+                    "Live screen observing is OFF. Screenshots still come only when the screen changes for a tool task."
+                }
+                GeminiLiveClient.pushSelfUpgrade(msg)
+                msg
+            }
+
             else -> "Unknown tool: $name"
         }
     }
