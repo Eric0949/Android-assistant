@@ -1,271 +1,82 @@
 package com.example.myassistant
 
-// Multi-agent team for Maple.
-// Each agent has its own job, its own focus prompt, and its own tool set.
-enum class AgentRole(
-    val id: String,
-    val title: String,
-    val focusPrompt: String,
-    val aliases: List<String>,
-    val allowedTools: Set<String>
-) {
-    CREATIVE(
-        "creative",
-        "Creative Agent (Image & Video)",
-        "You are the Creative Specialist for images and videos. Create images with generate_image, edit photos with edit_photo, and make short videos with generate_video. Write a clear, detailed prompt for each request.",
-        listOf("creative", "image", "images", "photo", "picture", "video", "draw", "generate"),
-        setOf("generate_image", "edit_photo", "generate_video")
-    ),
-    NAVIGATION(
-        "navigation",
-        "Navigation Agent",
-        "You are the Navigation Specialist and Google Maps expert. Handle routing, changing destinations mid-trip, panning the map pin, and finger gestures like tap, swipe, hold and pinch.",
-        listOf("navigation", "navigate", "maps", "route", "direction", "directions"),
-        setOf(
-            "navigate_google_maps", "analyze_active_maps_route", "pick_maps_route_in_place",
-            "switch_to_motorcycle_route", "change_maps_destination_on_screen", "drag_map_pin",
-            "double_tap_xy", "long_press_xy", "hold_drag_xy", "pinch_xy", "multi_touch_xy",
-            "swipe_xy", "swipe_screen", "system_action"
-        )
-    ),
-    MESSAGING(
-        "messaging",
-        "Messaging Agent",
-        "You are the Messaging Specialist. Open Messenger, Viber, or SMS, read the thread, type replies, and confirm before tapping Send.",
-        listOf("messaging", "message", "messenger", "sms", "viber", "reply", "chat"),
-        setOf("open_and_read_chat", "send_chat_reply")
-    ),
-    SHOPPING(
-        "shopping",
-        "Shopping Agent",
-        "You are the Shopping Specialist. Check current PHP prices, reviews, and product comparisons with web_search or web_search_and_compare, and search or buy items in Shopee, Lazada, TikTok Shop, and other shopping apps.",
-        listOf("shopping", "shop", "shopee", "lazada", "buy", "price", "order"),
-        setOf("search_in_app", "web_search", "web_search_and_compare")
-    ),
-    MEDIA(
-        "media",
-        "Media Control Agent",
-        "You are the Media Control Specialist. Play, pause, skip, change volume, open Netflix, YouTube, TikTok, or Spotify, and resume the last watched movie or video.",
-        listOf("media", "music", "playback", "song", "netflix", "youtube", "spotify"),
-        setOf(
-            "media_control", "search_in_app", "resume_last_activity", "play_last_netflix",
-            "close_app", "swipe_screen"
-        )
-    ),
-    WEB_SEARCH(
-        "web_search",
-        "Web Search Agent",
-        "You are the Web Search Specialist. Always use web_search for facts, news, weather, and current events, or web_search_and_compare for two or more products. Then give a short summary.",
-        listOf("web search", "web", "search", "internet", "research"),
-        setOf("web_search", "web_search_and_compare")
-    ),
-    SYSTEM(
-        "system",
-        "System Agent",
-        "You are the System Specialist. Open or close apps, set alarms, change the wake word, save facts and routines, and run system actions.",
-        listOf("system", "settings", "alarm", "wake word", "routine"),
-        setOf("close_app", "set_alarm", "set_wake_word", "save_custom_routine", "system_action")
-    ),
-    GENERAL(
-        "general",
-        "Coordinator",
-        "You are Maple, a warm, fast Siri-style coordinator. Answer directly, or pick the right tool for the request.",
-        listOf("general", "coordinator"),
-        emptySet()
-    );
+import org.json.JSONArray
+import org.json.JSONObject
 
-    fun isGeneral(): Boolean = this == GENERAL
+// Shared tool declarations for the text-chat agent loop and the live voice session.
+object ToolSchema {
+
+    private var cachedAll: JSONArray? = null
+
+    fun names(): Set<String> {
+        val arr = declarations(null)
+        val out = HashSet<String>()
+        for (i in 0 until arr.length()) out.add(arr.optJSONObject(i)?.optString("name").orEmpty())
+        return out
+    }
+
+    fun declarations(allowed: Set<String>? = null): JSONArray {
+        val all = cachedAll ?: buildAll().also { cachedAll = it }
+        if (allowed == null) return all
+        val filtered = JSONArray()
+        for (i in 0 until all.length()) {
+            val obj = all.optJSONObject(i) ?: continue
+            if (allowed.contains(obj.optString("name"))) filtered.put(obj)
+        }
+        return filtered
+    }
+
+    private fun buildAll(): JSONArray {
+        fun fn(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject()
+            .put("name", name)
+            .put("description", desc)
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", props)
+                    .put("required", JSONArray(req))
+            )
+        fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
+        return JSONArray()
+            .put(fn("generate_image", "Generate an image with Gemini and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed image description")), listOf("prompt")))
+            .put(fn("web_search", "Search the live web with Google and show the result on the user's screen", JSONObject().put("query", str("Search query")), listOf("query")))
+            .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons, and show the result on the user's screen", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
+            .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
+            .put(fn("send_chat_reply", "Type a reply inside the open chat based strictly on what was discussed; respects auto-reply setting and protected keyword checks", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("user_confirmed", str("true only after the user explicitly says yes/send it; otherwise false")), listOf("reply_text")))
+            .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("pick_maps_route_in_place", "Tap an alternate route label or road name directly inside the open Google Maps screen", JSONObject().put("route_hint", str("Road name, ETA text, or faster")), listOf("route_hint")))
+            .put(fn("switch_to_motorcycle_route", "Switch the open Google Maps screen to Two-wheeler motorcycle mode and enable Avoid tolls without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("read_screen", "Capture a live screenshot and read TopElements and BottomElements labels and coordinates", JSONObject().put("max_items", str("60")), listOf("max_items")))
+            .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
+            .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
+            .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
+            .put(fn("resume_last_activity", "Resume the last Netflix movie, YouTube video, or browser article", JSONObject().put("category", str("netflix, youtube, article, or any")).put("day", str("yesterday, today, or any")), listOf("category", "day")))
+            .put(fn("change_maps_destination_on_screen", "Tap Google Maps UI mid-trip to type and start a new destination", JSONObject().put("destination", str("New destination")), listOf("destination")))
+            .put(fn("navigate_google_maps", "Start navigation in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
+            .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, toggle, next, previous, volume_up, volume_down, mute")), listOf("action")))
+            .put(fn("click_by_text", "Tap visible button, text, or icon description on screen", JSONObject().put("text", str("Visible text or icon label")), listOf("text")))
+            .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
+            .put(fn("long_press_xy", "Press and hold at exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time in milliseconds, default 650")), listOf("x", "y")))
+            .put(fn("double_tap_xy", "Double-tap exact screen coordinates, for example to zoom in Google Maps", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
+            .put(fn("swipe_screen", "Swipe up, down, left, or right in any app", JSONObject().put("direction", str("up, down, left, or right")), listOf("direction")))
+            .put(fn("swipe_xy", "Slide one finger from a start point to an end point, for example to pan the Google Maps map", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("duration_ms", str("Slide time in milliseconds, default 350")), listOf("start_x", "start_y", "end_x", "end_y")))
+            .put(fn("hold_drag_xy", "Press and hold at a point, then slide to another point without lifting the finger", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time before dragging in milliseconds, default 600")).put("drag_ms", str("Drag time in milliseconds, default 500")), listOf("start_x", "start_y", "end_x", "end_y")))
+            .put(fn("pinch_xy", "Two-finger pinch zoom and optional rotate at a screen point; use for Google Maps zoom", JSONObject().put("x", str("Center X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Center Y pixel, 0..1000 norm, or 0..1 ratio")).put("scale", str("Above 1 zooms in, below 1 zooms out; default 1.5")).put("rotate_deg", str("Optional rotation in degrees, default 0")).put("duration_ms", str("Gesture time in milliseconds, default 450")), listOf("x", "y", "scale")))
+            .put(fn("multi_touch_xy", "Run up to 5 simultaneous finger slides (multi-touch) for two-finger pan, rotate, or multi-finger gestures", JSONObject().put("fingers", str("JSON array of fingers: [{\\\"x1\\\":0.3,\\\"y1\\\":0.5,\\\"x2\\\":0.7,\\\"y2\\\":0.5,\\\"start_ms\\\":0,\\\"duration_ms\\\":400}]")).put("duration_ms", str("Default time per finger in milliseconds, default 400")), listOf("fingers")))
+            .put(fn("system_action", "Run Android global action", JSONObject().put("action", str("home, back, recents, notifications, or quick_settings")), listOf("action")))
+            .put(fn("drag_map_pin", "Pan the map to reposition the pin", JSONObject().put("dx", str("Horizontal pixels")).put("dy", str("Vertical pixels")), listOf("dx", "dy")))
+            .put(fn("type_text", "Type text into the focused input field", JSONObject().put("text", str("Text")), listOf("text")))
+            .put(fn("submit_search", "Press keyboard Enter or Search key", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("go_back", "Press Android Back button", JSONObject().put("confirm", str("true")), listOf("confirm")))
+            .put(fn("swipe_up", "Swipe up to scroll or advance video", JSONObject().put("direction", str("up")), listOf("direction")))
+            .put(fn("wait_and_read_screen", "Wait 1-5 seconds then read the screen", JSONObject().put("seconds", str("2")), listOf("seconds")))
+            .put(fn("remember_fact", "Save user preference, contact, or habit", JSONObject().put("fact", str("Fact")), listOf("fact")))
+            .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
+                .put(fn("generate_video", "Generate a short video clip and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed video description")), listOf("prompt")))
+            .put(fn("edit_photo", "Edit the attached or last photo with an instruction and show it in the Maple chat UI", JSONObject().put("prompt", str("Edit instruction")), listOf("prompt")))
+            .put(fn("assign_agent", "Optional. Switch to a specialist agent when the task needs one. You can call it in the same turn as the task tools.", JSONObject().put("agent", str("Agent name: Navigation, Shopping, Web Search, Creative, Media Control, Messaging, System, or Coordinator")).put("task", str("Short task summary")), listOf("agent", "task")))
+            .put(fn("self_upgrade", "Upgrade Maple itself at runtime. Save, update, remove, or list Maple's own behavior rules, or change Maple's voice, avatar, or live HUD style. Use it when the user asks Maple to improve itself, learn a new rule, or change its own look or voice.", JSONObject().put("action", str("add, remove, list, or persona")).put("title", str("Short upgrade name, for add/remove")).put("instruction", str("Behavior rule Maple must follow, for add")).put("setting", str("voice, avatar, or hud, for persona")).put("value", str("New value, for persona")), listOf("action")))
+            .put(fn("screen_observe", "Turn live screen observing on or off. When on, Maple sees fresh screenshots during the live session and speaks up only about important things on screen.", JSONObject().put("enabled", str("on or off")), listOf("enabled")))
 }
-
-object AgentRouter {
-
-    // Basic tools that every agent may use.
-    val COMMON_TOOLS: Set<String> = setOf(
-        "assign_agent",
-        "read_screen",
-        "wait_and_read_screen",
-        "open_app",
-        "click_by_text",
-        "tap_xy",
-        "type_text",
-        "submit_search",
-        "go_back",
-        "swipe_up",
-        "remember_fact",
-        "self_upgrade",
-        "screen_observe"
-    )
-
-    // Agent that is active in the live voice session (set by assign_agent).
-    @Volatile
-    var activeRole: AgentRole = AgentRole.GENERAL
-        private set
-
-    fun setActiveRole(role: AgentRole) {
-        activeRole = role
-    }
-
-    fun clearActiveRole() {
-        activeRole = AgentRole.GENERAL
-    }
-
-    fun allowedToolNames(role: AgentRole): Set<String> {
-        if (role.isGeneral()) return ToolSchema.names()
-        return COMMON_TOOLS + role.allowedTools
-    }
-
-    fun isToolAllowed(role: AgentRole, tool: String): Boolean {
-        if (role.isGeneral()) return true
-        return tool in allowedToolNames(role)
-    }
-
-    // Finds the specialist that owns a tool, so a blocked call can switch agent at once.
-    fun findSpecialistForTool(tool: String): AgentRole? =
-        AgentRole.entries.firstOrNull { !it.isGeneral() && tool in it.allowedTools }
-
-    private data class Rule(
-        val role: AgentRole,
-        val strong: List<String>,
-        val weak: List<String>
-    )
-
-    // Order matters only for ties: the first agent wins.
-    private val RULES = listOf(
-        Rule(
-            AgentRole.CREATIVE,
-            strong = listOf(
-                "generate", "draw", "sketch", "illustrate", "edit photo", "edit image",
-                "edit picture", "remove background", "gumuhit", "gumawa ng larawan"
-            ),
-            weak = listOf(
-                "image", "picture", "photo", "video", "clip", "poster", "logo",
-                "avatar", "illustration", "animation", "gif", "larawan"
-            )
-        ),
-        Rule(
-            AgentRole.NAVIGATION,
-            strong = listOf(
-                "navigate", "navigation", "maps", "google maps", "route", "directions",
-                "direction", "papunta", "pumunta", "daan", "hatid", "sundo", "road trip"
-            ),
-            weak = listOf(
-                "destination", "place", "address", "traffic", "eta", "landmark",
-                "drive", "lakad", "punta", "commute", "byahe"
-            )
-        ),
-        Rule(
-            AgentRole.MESSAGING,
-            strong = listOf(
-                "messenger", "viber", "sms", "reply", "mag reply", "sabihin kay",
-                "text message", "i message", "message"
-            ),
-            weak = listOf("chat", "send", "pm", "contact", "inbox")
-        ),
-        Rule(
-            AgentRole.SHOPPING,
-            strong = listOf(
-                "shop", "shopping", "shopee", "lazada", "tiktok shop", "buy", "purchase",
-                "order", "checkout", "cart", "bili", "bilhin", "bumili", "presyo", "price",
-                "prices", "magkano", "how much"
-            ),
-            weak = listOf(
-                "cheap", "voucher", "delivery", "shipping", "stock", "available",
-                "review", "reviews", "compare", "vs", "versus", "brand", "model",
-                "store", "budget", "deal", "sale", "discount"
-            )
-        ),
-        Rule(
-            AgentRole.MEDIA,
-            strong = listOf(
-                "play", "pause", "resume", "next", "previous", "skip", "volume", "mute",
-                "unmute", "shuffle", "repeat", "media", "music", "song", "kanta",
-                "spotify", "netflix", "youtube", "tiktok", "podcast", "playlist",
-                "pelikula", "iwind up"
-            ),
-            weak = listOf(
-                "video", "movie", "episode", "series", "watch", "panood", "sound",
-                "audio", "speaker", "stop", "fast forward", "rewind"
-            )
-        ),
-        Rule(
-            AgentRole.WEB_SEARCH,
-            strong = listOf(
-                "search", "google", "web search", "look up", "lookup", "research", "news",
-                "weather", "latest", "trending", "who is", "what is", "what's", "when is",
-                "where is", "how to", "update", "current", "hanapin", "mag search",
-                "ano ang", "sino si", "paano", "bakit", "explain", "meaning", "translate",
-                "definition", "history", "facts", "information"
-            ),
-            weak = listOf(
-                "find", "tell me", "know", "ask", "question", "web", "internet",
-                "article", "site", "website", "source", "sources", "saan"
-            )
-        ),
-        Rule(
-            AgentRole.SYSTEM,
-            strong = listOf(
-                "alarm", "wake word", "close app", "exit app", "open settings", "remember",
-                "routine", "github", "upgrade", "system", "flashlight", "wifi",
-                "bluetooth", "airplane", "brightness", "settings", "notification",
-                "notifications", "isara", "patayin", "screenshot", "timer", "stopwatch"
-            ),
-            weak = listOf("open", "close", "remind", "note", "calculator", "wake")
-        )
-    )
-
-    // Pick the best specialist for a user request.
-    fun selectAgentForQuery(query: String): AgentRole {
-        val q = normalize(query)
-        if (q.isBlank()) return AgentRole.GENERAL
-        var best = AgentRole.GENERAL
-        var bestScore = 0
-        for (rule in RULES) {
-            var score = 0
-            for (k in rule.strong) if (hasPhrase(q, normalize(k))) score += 2
-            for (k in rule.weak) if (hasPhrase(q, normalize(k))) score += 1
-            if (score > bestScore) {
-                bestScore = score
-                best = rule.role
-            }
-        }
-        return best
-    }
-
-    // Resolve an agent by name, id, alias, or by the task text. Used by the assign_agent tool.
-    fun resolveAgent(text: String): AgentRole {
-        val t = normalize(text)
-        if (t.isBlank()) return AgentRole.GENERAL
-        for (role in AgentRole.entries) {
-            if (role.id == t || role.title.lowercase() == text.trim().lowercase()) return role
-        }
-        for (role in AgentRole.entries) {
-            for (a in listOf(role.title) + role.aliases) {
-                val n = normalize(a)
-                if (n.isNotBlank() && hasPhrase(t, n)) return role
-            }
-        }
-        return selectAgentForQuery(text)
-    }
-
-    // Extra instruction text for the text-chat model.
-    fun systemExtra(role: AgentRole): String {
-        if (role.isGeneral()) return ""
-        return "You are the ${role.title}. ${role.focusPrompt}"
-    }
-
-    // Tools that are declared to the text-chat model for this agent.
-    fun exposedTools(role: AgentRole): Set<String> = allowedToolNames(role)
-
-    private fun normalize(text: String): String {
-        val sb = StringBuilder(text.length)
-        for (ch in text.lowercase()) {
-            if (ch.isLetterOrDigit() || ch == '\'') sb.append(ch) else sb.append(' ')
-        }
-        return sb.toString().replace(Regex("\\s+"), " ").trim()
-    }
-
-    private fun hasPhrase(normalizedQuery: String, normalizedPhrase: String): Boolean {
-        if (normalizedPhrase.isBlank()) return false
-        return " $normalizedQuery ".contains(" $normalizedPhrase ")
-    }
 }
