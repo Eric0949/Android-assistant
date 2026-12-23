@@ -239,7 +239,7 @@ class LlmClient(
             modelQueue.add("gemini-2.5-flash")
             modelQueue.add("gemini-2.5-flash-lite")
 
-            val declarations = ToolSchema.declarations(AgentRouter.exposedTools(role))
+            val declarations = ToolSchema.declarations(AgentRouter.exposedTools(role) - "assign_agent")
             val tools = JSONArray().put(JSONObject().put("functionDeclarations", declarations))
             val systemText = buildAgentSystemPrompt(role, screenContext)
             val history = chatHistory.takeLast(6)
