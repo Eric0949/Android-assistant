@@ -22,6 +22,8 @@ class AssistantAccessibilityService : AccessibilityService() {
     companion object {
         var instance: AssistantAccessibilityService? = null
         @Volatile
+        var lastForegroundPackage: String = ""
+        @Volatile
         var cancelCurrentAction = false
         private val recentUserActions = mutableListOf<String>()
         @Volatile
@@ -57,6 +59,13 @@ class AssistantAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            pkg.isNotBlank() && pkg != "com.android.systemui" &&
+            lastForegroundPackage != pkg
+        ) {
+            lastForegroundPackage = pkg
+            FloatingAssistantService.onForegroundAppChanged()
+        }
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return
 
         val lowerPkg = pkg.lowercase()
