@@ -54,9 +54,14 @@ object ConversationManager {
     }
 
     private fun leadingWakeRegex(wakeWord: String): Regex {
-        val cleanWake = Regex.escape(wakeWord.lowercase().trim())
+        val cleanWake = wakeWord.lowercase().trim()
+        val wakePattern = if (cleanWake == "maple") {
+            "maple|mapel|maypel|mabel|maipel"
+        } else {
+            Regex.escape(cleanWake)
+        }
         return Regex(
-            "^\\s*(?:hey\\s+|ok\\s+|okay\\s+)?$cleanWake\\b[\\s,.:;!?-]*",
+            "^\\s*(?:hey\\s+|ok\\s+|okay\\s+)?(?:$wakePattern)\\b[\\s,.:;!?-]*",
             RegexOption.IGNORE_CASE
         )
     }
