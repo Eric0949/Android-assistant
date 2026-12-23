@@ -436,6 +436,36 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
+                        val busyStatus = when {
+                            ChatUiBridge.status.isNotBlank() && (isGenerating || ChatUiBridge.isResponding) -> ChatUiBridge.status
+                            isGenerating -> "Executing command..."
+                            ChatUiBridge.isResponding -> "Responding..."
+                            else -> ""
+                        }
+                        AnimatedVisibility(visible = busyStatus.isNotBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(themeColors.surfaceVariant)
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "MAPLE",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = primaryAccent
+                                )
+                                Text(
+                                    text = busyStatus,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = themeColors.onSurface
+                                )
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -653,10 +683,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         text: String,
         bitmap: Bitmap? = null,
         links: List<WebLinkCard> = emptyList(),
-        silent: Boolean = false
+        silent: Boolean = false,
+        images: List<Bitmap> = emptyList()
     ) {
         if (silent) return
-        ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links)
+        ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links, images = images)
         if (speakReplies && text.isNotBlank()) {
             ChatUiBridge.setResponding(true)
             tts.setPitch(voiceStyle.playbackPitch)
@@ -718,6 +749,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             return
         }
         if (!stealth) ChatUiBridge.addUser(text)
+        ChatUiBridge.updateStatus("Executing command...")
         isGenerating = true
         val currentPhoto = attachedPhoto ?: RichMediaHelper.pendingPhotoBitmap
         lifecycleScope.launch {
@@ -731,14 +763,26 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             val webCfg = WebAiBridge.loadConfig(this@MainActivity)
             if (!stealth && webCfg.enabled && !RichMediaHelper.isVideoGenerationPrompt(command)) {
                 val jpegBytes = currentPhoto?.let { bitmapToUploadJpeg(it) }
-                val (ok, webReply) = WebAiBridge.askWebsiteAgent(
+                val result = WebAiBridge.askWebsiteAgent(
                     context = this@MainActivity,
                     prompt = command,
-                    jpegBytes = jpegBytes
+                    jpegBytes = jpegBytes,
+                    onProgress = { ChatUiBridge.updateStatus(it) }
                 )
-                val cards = if (ok) RichMediaHelper.extractLinksFromReply(command, webReply) else emptyList()
+                val webReply = result.reply
+                val linkCards = if (result.ok) RichMediaHelper.extractLinksFromReply(command, webReply) else emptyList()
+                val videoCards = result.videos.map { uri ->
+                    WebLinkCard(title = "Play Web AI video", url = uri, isVideo = true)
+                }
+                val cards = linkCards + videoCards
                 isGenerating = false
-                appendAssistantMessage(webReply, links = cards, silent = stealth)
+                appendAssistantMessage(
+                    webReply,
+                    bitmap = result.images.firstOrNull(),
+                    links = cards,
+                    silent = stealth,
+                    images = if (result.images.size > 1) result.images.drop(1) else emptyList()
+                )
                 return@launch
             }
             when {
@@ -817,7 +861,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun openWebOrVideo(card: WebLinkCard) {
-        if (card.url.startsWith("file://") || card.url.lowercase().endsWith(".mp4")) {
+        if (card.isVideo || card.url.startsWith("file://") || card.url.lowercase().endsWith(".mp4")) {
             activeVideoUrl = card.url
             return
         }
@@ -1244,7 +1288,8 @@ private fun ChatBubbleRow(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                item.imageBitmap?.let { bmp ->
+                val bubbleImages = listOfNotNull(item.imageBitmap) + item.extraImages
+                bubbleImages.forEach { bmp ->
                     Image(
                         bitmap = bmp.asImageBitmap(),
                         contentDescription = item.text,
@@ -1434,6 +1479,7 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
                     factory = { c ->
                         val wv = WebAiBridge.getOrCreateWebView(c)
                         (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                        WebAiBridge.restoreWebViewForDialog(wv)
                         wv
                     },
                     modifier = Modifier
