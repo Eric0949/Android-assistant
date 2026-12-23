@@ -3,6 +3,7 @@ package com.example.myassistant
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 // Maple self-upgrade store.
 // Maple can save its own behavior rules, and change its own voice, avatar,
@@ -11,13 +12,37 @@ object SelfUpgradeStore {
     private const val PREFS = "maple_self_upgrade_prefs"
     private const val KEY_UPGRADES = "self_upgrades_json"
     private const val MAX_UPGRADES = 40
+    private const val BACKUP_FILE = "maple_self_upgrades_backup.json"
 
     data class Upgrade(val title: String, val instruction: String, val updatedAt: Long)
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    // Backup file in app storage. It survives an APK update.
+    private fun backupFile(context: Context): File? {
+        val dir = context.getExternalFilesDir(null) ?: context.filesDir
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, BACKUP_FILE)
+    }
+
+    // Restores self-upgrades when app data was reset but the backup file is still there.
+    private fun ensureRestored(context: Context) {
+        val p = prefs(context)
+        if (p.contains(KEY_UPGRADES)) return
+        val file = backupFile(context) ?: return
+        if (!file.exists()) return
+        try {
+            val raw = file.readText(Charsets.UTF_8).trim()
+            if (raw.isEmpty()) return
+            JSONArray(raw)
+            p.edit().putString(KEY_UPGRADES, raw).apply()
+        } catch (ignored: Exception) {
+        }
+    }
+
     fun list(context: Context): List<Upgrade> {
+        ensureRestored(context)
         val raw = prefs(context).getString(KEY_UPGRADES, "[]").orEmpty()
         return try {
             val arr = JSONArray(raw)
@@ -46,7 +71,12 @@ object SelfUpgradeStore {
                     .put("updated_at", u.updatedAt)
             )
         }
-        prefs(context).edit().putString(KEY_UPGRADES, arr.toString()).apply()
+        val raw = arr.toString()
+        prefs(context).edit().putString(KEY_UPGRADES, raw).apply()
+        try {
+            backupFile(context)?.writeText(raw, Charsets.UTF_8)
+        } catch (ignored: Exception) {
+        }
     }
 
     fun upsert(context: Context, title: String, instruction: String): Upgrade? {
