@@ -1282,7 +1282,11 @@ class FloatingAssistantService : Service() {
                             enterStandbyMode()
                         } else if (liveSessionActive) {
                             AIAvatar.setState("listening")
-                            setHudMode(HudMode.LISTENING, "READY FOR NEXT COMMAND")
+                            if (liveClient?.isStealthTurn() == true) {
+                                setHudMode(HudMode.STEALTH)
+                            } else {
+                                setHudMode(HudMode.LISTENING, "READY FOR NEXT COMMAND")
+                            }
                         } else {
                             AIAvatar.setState("idle")
                             setHudMode(HudMode.HIDDEN)
