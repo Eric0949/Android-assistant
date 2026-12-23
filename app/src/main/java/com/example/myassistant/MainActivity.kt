@@ -1388,7 +1388,7 @@ private fun ControlsDialog(
                     Text("HUD Theme & Style ($hudPalette / $hudDisplay)")
                 }
                 OutlinedButton(onClick = onEnrollVoice, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (enrolledPitchHz > 0f) "Re-enroll Voice (${enrolledPitchHz.toInt()}Hz)" else "Enroll Owner Voice")
+                    Text(if (enrolledPitchHz > 0f) "Re-enroll Voice (${enrolledPitchHz.toInt()}Hz)" else "Enroll Owner Voice (say it 3 times)")
                 }
                 OutlinedButton(onClick = onToggleVoiceLock, modifier = Modifier.fillMaxWidth()) {
                     Text(if (voiceLockEnabled) "Voice Lock: ON" else "Voice Lock: OFF")
