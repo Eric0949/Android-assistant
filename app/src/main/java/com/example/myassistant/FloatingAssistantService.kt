@@ -53,6 +53,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -475,6 +476,8 @@ class FloatingAssistantService : Service() {
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
     private var audioTrack: AudioTrack? = null
+    private val turnPcmLock = Any()
+    private val turnPcm = ByteArrayOutputStream()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -1238,6 +1241,7 @@ class FloatingAssistantService : Service() {
         liveSessionActive = true
         liveConnected = false
         modelSpeaking = false
+        synchronized(turnPcmLock) { turnPcm.reset() }
         refreshNotification()
         syncMediaSessionWithPlayback()
         releaseSpeechRecognizer()
@@ -1348,6 +1352,13 @@ class FloatingAssistantService : Service() {
                         stopLiveSession(unexpectedClose = wasUnexpected)
                     }
                 }
+            },
+            takeTurnPcm = {
+                synchronized(turnPcmLock) {
+                    val bytes = turnPcm.toByteArray()
+                    turnPcm.reset()
+                    bytes
+                }
             }
         )
         liveClient = client
@@ -1360,6 +1371,7 @@ class FloatingAssistantService : Service() {
         liveSessionActive = false
         liveConnected = false
         modelSpeaking = false
+        synchronized(turnPcmLock) { turnPcm.reset() }
         hudOverlayView?.setAudioLevel(0f)
         AIAvatar.setAudioLevel(0f)
         AIAvatar.setState("idle")
@@ -1458,7 +1470,16 @@ class FloatingAssistantService : Service() {
                     }
                     val read = recorder.read(buf, 0, buf.size)
                     if (read > 0 && !modelSpeaking && client.isConnected() && isActive) {
-                        client.sendPcm16kChunk(buf.copyOf(read))
+                        val chunk = buf.copyOf(read)
+                        client.sendPcm16kChunk(chunk)
+                        synchronized(turnPcmLock) {
+                            turnPcm.write(chunk)
+                            if (turnPcm.size() > 192000) {
+                                val all = turnPcm.toByteArray()
+                                turnPcm.reset()
+                                turnPcm.write(all, all.size - 192000, 192000)
+                            }
+                        }
                     }
                 }
             } catch (ignored: Exception) {
