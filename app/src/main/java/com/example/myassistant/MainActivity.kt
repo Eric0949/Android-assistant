@@ -183,6 +183,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var hudDisplay by mutableStateOf("HEXAGRAM")
     private var avatarStyle by mutableStateOf(MapleAvatarStyle.HOLO)
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
+    private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
@@ -221,6 +222,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         hudDisplay = HudStyleStore.getDisplay(this)
         avatarStyle = MaplePersonaStore.getAvatar(this)
         voiceStyle = MaplePersonaStore.getVoice(this)
+        liveHudStyle = MaplePersonaStore.getLiveHud(this)
         installedAppsList = AppIntents.listInstalledApps(this)
         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
@@ -618,6 +620,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         AvatarAndVoiceDialog(
                             currentAvatar = avatarStyle,
                             currentVoice = voiceStyle,
+                            currentLiveHud = liveHudStyle,
                             onSelectAvatar = { chosen ->
                                 avatarStyle = chosen
                                 MaplePersonaStore.setAvatar(this@MainActivity, chosen)
@@ -627,6 +630,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 MaplePersonaStore.setVoice(this@MainActivity, chosen)
                                 tts.setPitch(chosen.playbackPitch)
                                 tts.setSpeechRate(chosen.playbackSpeed)
+                            },
+                            onSelectLiveHud = { chosen ->
+                                liveHudStyle = chosen
+                                MaplePersonaStore.setLiveHud(this@MainActivity, chosen)
                             },
                             onDismiss = { showPersonaDialog = false }
                         )
@@ -1215,20 +1222,32 @@ private fun UltronCustomHologram(
 fun AvatarAndVoiceDialog(
     currentAvatar: MapleAvatarStyle,
     currentVoice: MapleVoiceStyle,
+    currentLiveHud: MapleLiveHudStyle,
     onSelectAvatar: (MapleAvatarStyle) -> Unit,
     onSelectVoice: (MapleVoiceStyle) -> Unit,
+    onSelectLiveHud: (MapleLiveHudStyle) -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Maple Avatar & Voice") },
+        title = { Text("Maple Customize") },
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 380.dp)
+                    .heightIn(max = 460.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Text("Live HUD Display", style = MaterialTheme.typography.titleSmall)
+                MapleLiveHudStyle.entries.forEach { hud ->
+                    OutlinedButton(
+                        onClick = { onSelectLiveHud(hud) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (hud == currentLiveHud) "${hud.label} (Active)" else hud.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
                 Text("Live Avatar", style = MaterialTheme.typography.titleSmall)
                 MapleAvatarStyle.entries.forEach { avatar ->
                     OutlinedButton(
@@ -1433,7 +1452,7 @@ private fun ControlsDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(onClick = onOpenPersona, modifier = Modifier.fillMaxWidth()) {
-                    Text("Avatar & Voice ($avatarLabel / $voiceLabel)")
+                    Text("Maple Customize (HUD / Avatar / Voice)")
                 }
                 OutlinedButton(onClick = onOpenWebAi, modifier = Modifier.fillMaxWidth()) {
                     Text("Web AI URL Bridge (No API Key)")
