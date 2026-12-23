@@ -40,7 +40,13 @@ object VoiceProfileManager {
     private const val FRAME_SIZE = 512
     private const val HOP_SIZE = 256
     private const val NUM_BANDS = 20
-    private const val SIMILARITY_THRESHOLD = 0.84f
+    private const val ENROLL_TAKES = 3
+    private const val ENROLL_TAKE_MS = 2600
+    private const val VERIFY_CAPTURE_MS = 2000
+    private const val MAX_VERIFY_SECONDS = 4
+    private const val MAX_TURN_BUFFER_BYTES = 192000
+    private const val SIMILARITY_THRESHOLD = 0.85f
+    private const val STD_FEATURE_WEIGHT = 0.35f
 
     data class VerificationResult(
         val verified: Boolean,
@@ -55,6 +61,15 @@ object VoiceProfileManager {
         val livenessOk: Boolean,
         val livenessNote: String
     )
+
+    private data class EnrolledProfile(
+        val embeddings: List<FloatArray>,
+        val pitches: List<Float>,
+        val pitchHz: Float
+    )
+
+    @Volatile
+    private var cachedProfile: EnrolledProfile? = null
 
     // Settings & profile queries
 
@@ -98,29 +113,53 @@ object VoiceProfileManager {
         context: Context,
         optionalPassphrase: String = ""
     ): String = withContext(Dispatchers.IO) {
-        val pcm = capturePcmSamples(durationMs = 3400)
-            ?: return@withContext "Microphone busy or permission denied. Try enrolling again."
-        val features = extractVoiceFeatures(pcm)
-            ?: return@withContext "Not enough clear speech detected. Speak closer to the mic and retry."
-        if (!features.livenessOk) {
-            return@withContext "Enrollment rejected (${features.livenessNote}). Speak live into the mic."
+        val takes = ArrayList<VoiceFeatures>()
+        var lastProblem = "Not enough clear speech detected. Speak closer to the mic and retry."
+        for (take in 0 until ENROLL_TAKES) {
+            if (take > 0) Thread.sleep(220L)
+            val pcm = capturePcmSamples(durationMs = ENROLL_TAKE_MS)
+            if (pcm == null) {
+                lastProblem = "Microphone busy or permission denied. Try enrolling again."
+                continue
+            }
+            val features = extractVoiceFeatures(pcm)
+            if (features == null) continue
+            if (!features.livenessOk) {
+                lastProblem = "Enrollment rejected (${features.livenessNote}). Speak live into the mic."
+                continue
+            }
+            takes.add(features)
+        }
+        if (takes.isEmpty()) {
+            return@withContext lastProblem
         }
 
+        val embeddingsJson = JSONArray()
+        val pitchesJson = JSONArray()
+        for (take in takes) {
+            embeddingsJson.put(JSONArray(take.embedding.map { it.toDouble() }))
+            pitchesJson.put(take.pitchHz.toDouble())
+        }
+        val validPitches = takes.map { it.pitchHz }.filter { it > 40f }
+        val meanPitch = if (validPitches.isEmpty()) 0f else validPitches.average().toFloat()
         val payload = JSONObject()
-            .put("pitchHz", features.pitchHz.toDouble())
-            .put("embedding", JSONArray(features.embedding.map { it.toDouble() }))
+            .put("version", 3)
+            .put("pitchHz", meanPitch.toDouble())
+            .put("embeddings", embeddingsJson)
+            .put("pitches", pitchesJson)
             .toString()
 
-        val saved = saveEncryptedProfile(context, payload, features.pitchHz)
+        val saved = saveEncryptedProfile(context, payload, meanPitch)
         if (!saved) {
             return@withContext "Failed to seal voiceprint inside Android Keystore."
         }
+        cachedProfile = null
 
         setVoiceLockEnabled(context, true)
         if (optionalPassphrase.isNotBlank()) {
             setTextDependentMode(context, true, optionalPassphrase)
         }
-        "Voiceprint enrolled and encrypted in Android Keystore (${features.pitchHz.toInt()}Hz)."
+        "Voiceprint enrolled from ${takes.size} samples and encrypted in Android Keystore (${meanPitch.toInt()}Hz)."
     }
 
     suspend fun verifySpeakerMatchesOwner(
@@ -141,72 +180,145 @@ object VoiceProfileManager {
         if (!isVoiceLockEnabled(context)) {
             return@withContext VerificationResult(true, 1f, true, "Voice lock disabled")
         }
-
-        val enrolledJson = loadEncryptedProfile(context)
+        val profile = loadProfile(context)
             ?: return@withContext VerificationResult(
                 false,
                 0f,
                 false,
                 "No enrolled voiceprint found in Keystore."
             )
-
         if (isTextDependentEnabled(context)) {
-            val requiredPhrase = getPassphrase(context).trim().lowercase()
-            val actual = spokenTranscript.trim().lowercase()
-            if (requiredPhrase.isNotEmpty() && !actual.contains(requiredPhrase)) {
-                return@withContext VerificationResult(
-                    false,
-                    0f,
-                    true,
-                    "Required security passphrase did not match."
-                )
+            val passReason = checkPassphrase(context, spokenTranscript)
+            if (passReason != null) {
+                return@withContext VerificationResult(false, 0f, true, passReason)
             }
         }
-
-        val pcm = capturePcmSamples(durationMs = 1500)
-            ?: return@withContext VerificationResult(
+        // Capture two short takes if the first is too quiet, so the owner gets a fair retry.
+        var pcm = capturePcmSamples(durationMs = VERIFY_CAPTURE_MS)
+        var live = pcm?.let { extractVoiceFeatures(it) }
+        if (live == null) {
+            Thread.sleep(150L)
+            pcm = capturePcmSamples(durationMs = VERIFY_CAPTURE_MS)
+            live = pcm?.let { extractVoiceFeatures(it) }
+        }
+        if (pcm == null) {
+            return@withContext VerificationResult(
                 false,
                 0f,
                 false,
                 "Unable to sample live mic audio."
             )
-
-        val live = extractVoiceFeatures(pcm)
-            ?: return@withContext VerificationResult(
+        }
+        if (live == null) {
+            return@withContext VerificationResult(
                 false,
                 0f,
                 false,
                 "Speech too quiet or noisy to verify."
             )
+        }
+        compareWithProfile(profile, live)
+    }
 
+    fun verifyPcmSync(
+        context: Context,
+        pcmBytes: ByteArray,
+        spokenTranscript: String = ""
+    ): VerificationResult {
+        if (!isVoiceLockEnabled(context)) {
+            return VerificationResult(true, 1f, true, "Voice lock disabled")
+        }
+        val profile = loadProfile(context)
+            ?: return VerificationResult(false, 0f, false, "No enrolled voiceprint found in Keystore.")
+        if (isTextDependentEnabled(context)) {
+            val passReason = checkPassphrase(context, spokenTranscript)
+            if (passReason != null) {
+                return VerificationResult(false, 0f, true, passReason)
+            }
+        }
+        if (pcmBytes.size < SAMPLE_RATE / 4) {
+            return VerificationResult(false, 0f, false, "Speech too quiet or noisy to verify.")
+        }
+        val samples = pcm16BytesToShorts(pcmBytes)
+        val maxSamples = SAMPLE_RATE * MAX_VERIFY_SECONDS
+        val trimmed = if (samples.size > maxSamples) {
+            samples.copyOfRange(samples.size - maxSamples, samples.size)
+        } else {
+            samples
+        }
+        val live = extractVoiceFeatures(trimmed)
+            ?: return VerificationResult(false, 0f, false, "Speech too quiet or noisy to verify.")
         if (!live.livenessOk) {
-            return@withContext VerificationResult(
+            return VerificationResult(
                 false,
                 0f,
                 false,
                 "Spoof/replay check failed: ${live.livenessNote}"
             )
         }
+        return compareWithProfile(profile, live)
+    }
 
-        val arr = enrolledJson.optJSONArray("embedding")
-            ?: return@withContext VerificationResult(false, 0f, true, "Corrupted voiceprint vector.")
-        val enrolledVec = FloatArray(arr.length()) { idx -> arr.optDouble(idx, 0.0).toFloat() }
-        val similarity = cosineSimilarity(enrolledVec, live.embedding)
+    private fun checkPassphrase(context: Context, spokenTranscript: String): String? {
+        val requiredPhrase = getPassphrase(context).trim().lowercase()
+        val actual = spokenTranscript.trim().lowercase()
+        if (requiredPhrase.isNotEmpty() && !actual.contains(requiredPhrase)) {
+            return "Required security passphrase did not match."
+        }
+        return null
+    }
 
-        val enrolledPitch = enrolledJson.optDouble("pitchHz", 0.0).toFloat()
-        val pitchDeltaRatio = if (enrolledPitch > 40f && live.pitchHz > 40f) {
-            abs(enrolledPitch - live.pitchHz) / enrolledPitch
+    private fun compareWithProfile(
+        profile: EnrolledProfile,
+        live: VoiceFeatures
+    ): VerificationResult {
+        if (!live.livenessOk) {
+            return VerificationResult(
+                false,
+                0f,
+                false,
+                "Spoof/replay check failed: ${live.livenessNote}"
+            )
+        }
+        var bestSimilarity = -1f
+        var dimensionMismatch = false
+        for (enrolledVec in profile.embeddings) {
+            if (enrolledVec.size != live.embedding.size) {
+                dimensionMismatch = true
+                continue
+            }
+            val sim = cosineSimilarity(enrolledVec, live.embedding)
+            if (sim > bestSimilarity) bestSimilarity = sim
+        }
+        if (bestSimilarity < -0.5f) {
+            return if (dimensionMismatch) {
+                VerificationResult(false, 0f, true, "Voiceprint format changed. Re-enroll owner voice.")
+            } else {
+                VerificationResult(false, 0f, true, "Corrupted voiceprint vector.")
+            }
+        }
+        val similarity = bestSimilarity
+
+        val validPitches = profile.pitches.filter { it > 40f }
+        val pitchOk = if (live.pitchHz <= 40f || validPitches.isEmpty()) {
+            true
         } else {
-            0f
+            val minP = validPitches.min()
+            val maxP = validPitches.max()
+            val lowBound = maxOf(minP * 0.78f, minP - 30f)
+            val highBound = maxOf(maxP * 1.26f, maxP + 30f)
+            live.pitchHz in lowBound..highBound
         }
 
-        val passed = similarity >= SIMILARITY_THRESHOLD && pitchDeltaRatio <= 0.34f
+        val passed = similarity >= SIMILARITY_THRESHOLD && pitchOk
         val reason = if (passed) {
             "Verified (${(similarity * 100).toInt()}%)"
+        } else if (!pitchOk) {
+            "Speaker mismatch (pitch differs, ${(similarity * 100).toInt()}% match)"
         } else {
             "Speaker mismatch (${(similarity * 100).toInt()}% match)"
         }
-        VerificationResult(passed, similarity, true, reason)
+        return VerificationResult(passed, similarity, true, reason)
     }
 
     private fun notifyRejected(context: Context, reason: String) {
@@ -272,11 +384,21 @@ object VoiceProfileManager {
         }
     }
 
+    private fun pcm16BytesToShorts(bytes: ByteArray): ShortArray {
+        val count = bytes.size / 2
+        val out = ShortArray(count)
+        for (i in 0 until count) {
+            val lo = bytes[i * 2].toInt() and 0xFF
+            val hi = bytes[i * 2 + 1].toInt()
+            out[i] = ((hi shl 8) or lo).toShort()
+        }
+        return out
+    }
+
     private fun extractVoiceFeatures(samples: ShortArray): VoiceFeatures? {
         if (samples.size < FRAME_SIZE * 2) return null
 
-        val bandAccum = DoubleArray(NUM_BANDS)
-        val bandSqAccum = DoubleArray(NUM_BANDS)
+        val bandFrameLogs = ArrayList<DoubleArray>()
         val pitches = ArrayList<Float>()
         var voicedFrames = 0
         var lowBandTotal = 0.0
@@ -302,7 +424,8 @@ object VoiceProfileManager {
                 val frame = DoubleArray(FRAME_SIZE) { i ->
                     (samples[pos + i] / 32768.0) * window[i]
                 }
-                // Compute log-energy across 20 spaced frequency bins (80 Hz .. 7600 Hz)
+                // Per-frame log-energy across 20 spaced frequency bands (80 Hz .. 7600 Hz)
+                val frameLogs = DoubleArray(NUM_BANDS)
                 for (b in 0 until NUM_BANDS) {
                     val freq = 80.0 * Math.pow(7600.0 / 80.0, b.toDouble() / (NUM_BANDS - 1))
                     val omega = 2.0 * PI * freq / SAMPLE_RATE
@@ -317,11 +440,11 @@ object VoiceProfileManager {
                     }
                     val power = (q1 * q1 + q2 * q2 - q1 * q2 * coeff).coerceAtLeast(1e-9)
                     val logE = ln(power)
-                    bandAccum[b] += logE
-                    bandSqAccum[b] += logE * logE
+                    frameLogs[b] = logE
                     if (b <= 3) lowBandTotal += power
                     if (b >= 15) highBandTotal += power
                 }
+                bandFrameLogs.add(frameLogs)
                 estimatePitchHz(samples, pos, FRAME_SIZE)?.let { pitches.add(it) }
             }
             pos += HOP_SIZE
@@ -329,13 +452,25 @@ object VoiceProfileManager {
         if (voicedFrames < 6) return null
         val meanRms = sqrt(energySumSq / voicedFrames)
         val crestFactor = if (meanRms > 1e-6) peakAbs / meanRms else 0.0
+
+        // Build mean and variance profile per band across voiced frames
+        val meanVec = FloatArray(NUM_BANDS)
+        val stdVec = FloatArray(NUM_BANDS)
         var bandStdSum = 0.0
-        val vec = FloatArray(NUM_BANDS)
         for (b in 0 until NUM_BANDS) {
-            val mean = bandAccum[b] / voicedFrames
-            val variance = (bandSqAccum[b] / voicedFrames - mean * mean).coerceAtLeast(0.0)
-            bandStdSum += sqrt(variance)
-            vec[b] = mean.toFloat()
+            var sum = 0.0
+            var sumSq = 0.0
+            for (logs in bandFrameLogs) {
+                val v = logs[b]
+                sum += v
+                sumSq += v * v
+            }
+            val mean = sum / voicedFrames
+            val variance = (sumSq / voicedFrames - mean * mean).coerceAtLeast(0.0)
+            val std = sqrt(variance)
+            bandStdSum += std
+            meanVec[b] = mean.toFloat()
+            stdVec[b] = std.toFloat()
         }
         val avgTemporalJitter = bandStdSum / NUM_BANDS
         val subToHighRatio = lowBandTotal / (highBandTotal + 1e-9)
@@ -351,7 +486,31 @@ object VoiceProfileManager {
             subToHighRatio < 0.05 -> "missing natural low-frequency vocal resonance"
             else -> "live"
         }
-        // Mean-center and L2-normalize embedding for microphone gain invariance
+
+        // Center and normalize spectral mean and temporal variance separately,
+        // then join them so both timbre shape and voice dynamics count.
+        normalizeCentered(meanVec)
+        normalizeCentered(stdVec)
+        val embedding = FloatArray(NUM_BANDS * 2)
+        var normSq = 0f
+        for (i in 0 until NUM_BANDS) {
+            embedding[i] = meanVec[i]
+            embedding[NUM_BANDS + i] = stdVec[i] * STD_FEATURE_WEIGHT
+            normSq += embedding[i] * embedding[i] + embedding[NUM_BANDS + i] * embedding[NUM_BANDS + i]
+        }
+        val norm = sqrt(normSq).coerceAtLeast(1e-6f)
+        for (i in embedding.indices) {
+            embedding[i] /= norm
+        }
+        val medianPitch = if (pitches.isNotEmpty()) {
+            pitches.sorted()[pitches.size / 2]
+        } else {
+            0f
+        }
+        return VoiceFeatures(embedding, medianPitch, livenessOk, livenessNote)
+    }
+
+    private fun normalizeCentered(vec: FloatArray) {
         val meanVal = vec.average().toFloat()
         var normSq = 0f
         for (i in vec.indices) {
@@ -362,12 +521,6 @@ object VoiceProfileManager {
         for (i in vec.indices) {
             vec[i] /= norm
         }
-        val medianPitch = if (pitches.isNotEmpty()) {
-            pitches.sorted()[pitches.size / 2]
-        } else {
-            0f
-        }
-        return VoiceFeatures(vec, medianPitch, livenessOk, livenessNote)
     }
 
     private fun estimatePitchHz(samples: ShortArray, offset: Int, len: Int): Float? {
@@ -403,6 +556,39 @@ object VoiceProfileManager {
     }
 
     // Keystore persistence
+
+    private fun loadProfile(context: Context): EnrolledProfile? {
+        cachedProfile?.let { return it }
+        val json = loadEncryptedProfile(context) ?: return null
+        val embeddings = ArrayList<FloatArray>()
+        val list = json.optJSONArray("embeddings")
+        if (list != null) {
+            for (k in 0 until list.length()) {
+                val arr = list.optJSONArray(k) ?: continue
+                embeddings.add(FloatArray(arr.length()) { idx -> arr.optDouble(idx, 0.0).toFloat() })
+            }
+        } else {
+            json.optJSONArray("embedding")?.let { arr ->
+                embeddings.add(FloatArray(arr.length()) { idx -> arr.optDouble(idx, 0.0).toFloat() })
+            }
+        }
+        if (embeddings.isEmpty()) return null
+        val pitches = ArrayList<Float>()
+        json.optJSONArray("pitches")?.let { arr ->
+            for (k in 0 until arr.length()) {
+                pitches.add(arr.optDouble(k, 0.0).toFloat())
+            }
+        }
+        val pitch = json.optDouble("pitchHz", 0.0).toFloat()
+        if (pitches.isEmpty() && pitch > 0f) pitches.add(pitch)
+        val profile = EnrolledProfile(
+            embeddings = embeddings,
+            pitches = pitches,
+            pitchHz = if (pitch > 0f) pitch else pitches.maxOrNull() ?: 0f
+        )
+        cachedProfile = profile
+        return profile
+    }
 
     private fun getOrCreateKeystoreKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
