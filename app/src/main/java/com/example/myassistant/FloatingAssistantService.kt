@@ -81,7 +81,7 @@ class FloatingAssistantService : Service() {
         var isRunning = false
     }
 
-    private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING }
+    private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING, STEALTH }
 
     private class UltronTopHudView(context: Context) : View(context) {
         private data class Vec3(val x: Float, val y: Float, val z: Float)
@@ -233,7 +233,7 @@ class FloatingAssistantService : Service() {
             smoothedAudioLevel += (liveAudioLevel - smoothedAudioLevel) * 0.28f
             liveAudioLevel *= 0.90f
 
-            val responding = mode == HudMode.RESPONDING
+            val responding = mode == HudMode.RESPONDING || mode == HudMode.STEALTH
             val thinking = mode == HudMode.THINKING
             val cx = width / 2f
 
@@ -869,7 +869,7 @@ class FloatingAssistantService : Service() {
 
     private fun setHudMode(mode: HudMode, detail: String = "") {
         val effectiveMode = if (isStandby || isSleeping || isDestroying) HudMode.HIDDEN else mode
-        ChatUiBridge.setResponding(effectiveMode != HudMode.HIDDEN)
+        ChatUiBridge.setResponding(effectiveMode != HudMode.HIDDEN && effectiveMode != HudMode.STEALTH)
         mainHandler.post {
             if (isDestroying) return@post
             val view = hudOverlayView ?: return@post
@@ -1165,7 +1165,8 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val remainder = ConversationManager.stripWakeWord(wakeHit, wake)
-                val stealth = ConversationManager.isStealthCommand(wakeHit, wake)
+                val stealth = ConversationManager.isStealthCommand(wakeHit, wake) &&
+                    !ConversationManager.isStealthOffCommand(wakeHit, wake)
                 returnToStandbyAfterTurn = false
                 exitStandbyMode(startLiveNow = true, initialPrompt = remainder, stealth = stealth)
             }
@@ -1191,7 +1192,8 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val cleaned = ConversationManager.stripWakeWord(first, wake).ifBlank { first }
-                val stealth = ConversationManager.isStealthCommand(first, wake)
+                val stealth = ConversationManager.isStealthCommand(first, wake) &&
+                    !ConversationManager.isStealthOffCommand(first, wake)
                 startLiveSession(cleaned, stealth)
             }
             return
@@ -1213,7 +1215,8 @@ class FloatingAssistantService : Service() {
             }
             continuousConversation = true
             val remainder = ConversationManager.stripWakeWord(matched, wake)
-            val stealth = ConversationManager.isStealthCommand(matched, wake)
+            val stealth = ConversationManager.isStealthCommand(matched, wake) &&
+                !ConversationManager.isStealthOffCommand(matched, wake)
             startLiveSession(remainder, stealth)
         }
     }
@@ -1240,7 +1243,7 @@ class FloatingAssistantService : Service() {
         releaseSpeechRecognizer()
         AIAvatar.setState("thinking")
         if (stealth) {
-            setHudMode(HudMode.HIDDEN)
+            setHudMode(HudMode.STEALTH)
         } else {
             setHudMode(HudMode.THINKING, "CONNECTING")
         }
@@ -1295,9 +1298,8 @@ class FloatingAssistantService : Service() {
                 } else if (ConversationManager.isStopPhrase(text)) {
                     mainHandler.post { enterStandbyMode() }
                 } else if (liveSessionActive) {
-                    val wake = ConversationManager.getWakeWord(this@FloatingAssistantService)
-                    if (ConversationManager.hasLeadingWakeWord(text, wake)) {
-                        setHudMode(HudMode.HIDDEN)
+                    if (liveClient?.isStealthTurn() == true) {
+                        setHudMode(HudMode.STEALTH)
                     } else {
                         setHudMode(
                             if (modelSpeaking) HudMode.RESPONDING else HudMode.LISTENING,
@@ -1314,7 +1316,7 @@ class FloatingAssistantService : Service() {
                         consecutiveCloseCount = 0
                         AIAvatar.setState("listening")
                         if (liveClient?.isStealthTurn() == true) {
-                            setHudMode(HudMode.HIDDEN)
+                            setHudMode(HudMode.STEALTH)
                         } else {
                             setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
                         }
