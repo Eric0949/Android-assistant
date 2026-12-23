@@ -19,7 +19,12 @@ object ToolExecutor {
         if (name != "assign_agent") {
             val active = AgentRouter.activeRole
             if (!AgentRouter.isToolAllowed(active, name)) {
-                return "The ${active.title} cannot use $name. Call assign_agent to switch to the right agent first."
+                val alternate = AgentRouter.findSpecialistForTool(name)
+                if (alternate != null) {
+                    AgentRouter.setActiveRole(alternate)
+                } else {
+                    return "The ${active.title} cannot use $name. Call assign_agent to switch to the right agent first."
+                }
             }
         }
 
