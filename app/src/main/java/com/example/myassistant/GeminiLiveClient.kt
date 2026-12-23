@@ -25,7 +25,8 @@ class GeminiLiveClient(
     private val onAudioPcm24k: (ByteArray) -> Unit,
     private val onTurnComplete: () -> Unit,
     private val onTranscript: (String) -> Unit,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String) -> Unit,
+    private val takeTurnPcm: () -> ByteArray = { ByteArray(0) }
 ) {
     companion object {
         const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
@@ -74,7 +75,9 @@ class GeminiLiveClient(
     private val turnLock = Any()
     private val pendingAudio = ByteArrayOutputStream()
     private val pendingText = StringBuilder()
+    private val pendingToolCalls = ArrayList<JSONArray>()
     private var turnDecided = false
+    private var turnOwnerRejected = false
 
     // Connection & lifecycle
 
@@ -124,6 +127,13 @@ class GeminiLiveClient(
                 lastFrameLen = 0
                 frameInFlight = false
                 pauseFramesForAudio = false
+                synchronized(turnLock) {
+                    pendingAudio.reset()
+                    pendingText.setLength(0)
+                    pendingToolCalls.clear()
+                    turnDecided = false
+                    turnOwnerRejected = false
+                }
                 sendTextFrame(buildSetupJson().toString())
                 AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
                     if (b64 != null && connected) {
@@ -160,7 +170,9 @@ class GeminiLiveClient(
         synchronized(turnLock) {
             pendingAudio.reset()
             pendingText.setLength(0)
+            pendingToolCalls.clear()
             turnDecided = false
+            turnOwnerRejected = false
         }
         screenJob?.cancel()
         screenJob = null
@@ -390,34 +402,61 @@ class GeminiLiveClient(
                 ?.optString("text")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { transcript ->
-                    val wake = ConversationManager.getWakeWord(context)
-                    if (ConversationManager.isStealthOffCommand(transcript, wake)) {
-                        stealthTurn = false
-                    } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
-                        stealthTurn = true
-                    }
-                    val buffered = synchronized(turnLock) {
-                        turnDecided = true
-                        val audio = pendingAudio.toByteArray()
-                        val text = pendingText.toString()
-                        pendingAudio.reset()
-                        pendingText.setLength(0)
-                        Pair(audio, text)
-                    }
-                    if (stealthTurn) {
-                        buffered.first.fill(0)
-                    } else {
-                        if (buffered.first.isNotEmpty()) onAudioPcm24k(buffered.first)
-                        if (buffered.second.isNotEmpty()) {
-                            ChatUiBridge.addAssistant(
-                                buffered.second,
-                                links = RichMediaHelper.extractLinksFromReply("", buffered.second)
-                            )
-                            onTranscript(buffered.second)
+                    val alreadyDecided = synchronized(turnLock) { turnDecided }
+                    if (!alreadyDecided) {
+                        val wake = ConversationManager.getWakeWord(context)
+                        if (ConversationManager.isStealthOffCommand(transcript, wake)) {
+                            stealthTurn = false
+                        } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
+                            stealthTurn = true
                         }
-                        ChatUiBridge.addUser(transcript)
+                        var ownerOk = true
+                        if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+                            val pcm = takeTurnPcm()
+                            ownerOk = pcm.isNotEmpty() &&
+                                VoiceProfileManager.verifyPcmSync(context, pcm, transcript).verified
+                        }
+                        var callsToRun: List<JSONArray> = emptyList()
+                        val buffered = synchronized(turnLock) {
+                            turnOwnerRejected = !ownerOk
+                            turnDecided = true
+                            if (ownerOk) {
+                                callsToRun = ArrayList(pendingToolCalls)
+                            }
+                            pendingToolCalls.clear()
+                            val audio = pendingAudio.toByteArray()
+                            val text = pendingText.toString()
+                            pendingAudio.reset()
+                            pendingText.setLength(0)
+                            Pair(audio, text)
+                        }
+                        if (!ownerOk) {
+                            // Not the owner's voice: drop this turn and its tool calls.
+                            buffered.first.fill(0)
+                        } else {
+                            if (stealthTurn) {
+                                buffered.first.fill(0)
+                            } else {
+                                if (buffered.first.isNotEmpty()) onAudioPcm24k(buffered.first)
+                                if (buffered.second.isNotEmpty()) {
+                                    ChatUiBridge.addAssistant(
+                                        buffered.second,
+                                        links = RichMediaHelper.extractLinksFromReply("", buffered.second)
+                                    )
+                                    onTranscript(buffered.second)
+                                }
+                                ChatUiBridge.addUser(transcript)
+                            }
+                            onTranscript(transcript)
+                            for (calls in callsToRun) executeToolCalls(calls)
+                        }
+                    } else {
+                        val rejected = synchronized(turnLock) { turnOwnerRejected }
+                        if (!rejected) {
+                            if (!stealthTurn) ChatUiBridge.addUser(transcript)
+                            onTranscript(transcript)
+                        }
                     }
-                    onTranscript(transcript)
                 }
             serverContent.optJSONObject("modelTurn")
                 ?.optJSONArray("parts")
@@ -428,6 +467,7 @@ class GeminiLiveClient(
                             val show = synchronized(turnLock) {
                                 when {
                                     stealthTurn -> false
+                                    turnOwnerRejected -> false
                                     turnDecided -> true
                                     else -> {
                                         pendingText.append(replyText)
@@ -450,6 +490,7 @@ class GeminiLiveClient(
                             val play = synchronized(turnLock) {
                                 when {
                                     stealthTurn -> false
+                                    turnOwnerRejected -> false
                                     turnDecided -> true
                                     else -> {
                                         pendingAudio.write(pcm)
@@ -468,13 +509,19 @@ class GeminiLiveClient(
                     synchronized(replyLock) { replyBuffer.append(chunk) }
                 }
             if (serverContent.optBoolean("turnComplete", false)) {
+                val lockOnAtComplete = VoiceProfileManager.isVoiceLockEnabled(context)
+                var rejectedThisTurn = false
                 val flush = synchronized(turnLock) {
                     val wasDecided = turnDecided
-                    val audio = if (!wasDecided && !stealthTurn) pendingAudio.toByteArray() else ByteArray(0)
-                    val text = if (!wasDecided && !stealthTurn) pendingText.toString() else ""
+                    rejectedThisTurn = turnOwnerRejected
+                    val flushUndecided = !wasDecided && !stealthTurn && !lockOnAtComplete
+                    val audio = if (flushUndecided) pendingAudio.toByteArray() else ByteArray(0)
+                    val text = if (flushUndecided) pendingText.toString() else ""
                     pendingAudio.reset()
                     pendingText.setLength(0)
+                    pendingToolCalls.clear()
                     turnDecided = false
+                    turnOwnerRejected = false
                     Pair(audio, text)
                 }
                 if (flush.first.isNotEmpty()) onAudioPcm24k(flush.first)
@@ -490,7 +537,7 @@ class GeminiLiveClient(
                     replyBuffer.setLength(0)
                     t
                 }
-                if (fullReply.isNotEmpty() && !stealthTurn) {
+                if (fullReply.isNotEmpty() && !stealthTurn && !rejectedThisTurn) {
                     ChatUiBridge.addAssistant(
                         fullReply,
                         links = RichMediaHelper.extractLinksFromReply("", fullReply)
@@ -502,28 +549,44 @@ class GeminiLiveClient(
             }
         }
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
-            scope.launch {
-                val responses = JSONArray()
-                for (i in 0 until calls.length()) {
-                    val c = calls.getJSONObject(i)
-                    val id = c.optString("id")
-                    val name = c.getString("name")
-                    val args = c.optJSONObject("args")?.toString() ?: "{}"
-                    val result = ToolExecutor.executeTool(context, name, args)
-                    responses.put(
-                        JSONObject()
-                            .put("id", id)
-                            .put("name", name)
-                            .put("response", JSONObject().put("result", result))
-                    )
-                }
-                sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
-                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        lastFrameSig = computeQuickSignature(b64)
-                        lastFrameLen = b64.length
-                        sendScreenJpegBase64(b64)
+            var runNow = true
+            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+                synchronized(turnLock) {
+                    if (turnOwnerRejected) {
+                        runNow = false
+                    } else if (!turnDecided) {
+                        // Hold tool calls until the speaker is verified for this turn.
+                        pendingToolCalls.add(calls)
+                        runNow = false
                     }
+                }
+            }
+            if (runNow) executeToolCalls(calls)
+        }
+    }
+
+    private fun executeToolCalls(calls: JSONArray) {
+        scope.launch {
+            val responses = JSONArray()
+            for (i in 0 until calls.length()) {
+                val c = calls.getJSONObject(i)
+                val id = c.optString("id")
+                val name = c.getString("name")
+                val args = c.optJSONObject("args")?.toString() ?: "{}"
+                val result = ToolExecutor.executeTool(context, name, args)
+                responses.put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("name", name)
+                        .put("response", JSONObject().put("result", result))
+                )
+            }
+            sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
+            AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
+                if (b64 != null && connected) {
+                    lastFrameSig = computeQuickSignature(b64)
+                    lastFrameLen = b64.length
+                    sendScreenJpegBase64(b64)
                 }
             }
         }
