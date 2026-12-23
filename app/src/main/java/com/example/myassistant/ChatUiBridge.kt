@@ -13,6 +13,8 @@ object ChatUiBridge {
     val messages = mutableStateListOf<ChatMessageItem>()
     var isResponding by mutableStateOf(false)
         private set
+    var status by mutableStateOf("")
+        private set
 
     private val idGen = AtomicLong(1L)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -20,6 +22,10 @@ object ChatUiBridge {
     @JvmName("updateResponding")
     fun setResponding(active: Boolean) {
         mainHandler.post { isResponding = active }
+    }
+
+    fun updateStatus(text: String) {
+        mainHandler.post { status = text }
     }
 
     fun addUser(text: String) {
@@ -40,10 +46,11 @@ object ChatUiBridge {
     fun addAssistant(
         text: String,
         bitmap: Bitmap? = null,
-        links: List<WebLinkCard> = emptyList()
+        links: List<WebLinkCard> = emptyList(),
+        images: List<Bitmap> = emptyList()
     ) {
         val clean = text.trim()
-        if (clean.isEmpty() && bitmap == null && links.isEmpty()) return
+        if (clean.isEmpty() && bitmap == null && links.isEmpty() && images.isEmpty()) return
         mainHandler.post {
             messages.add(
                 ChatMessageItem(
@@ -51,7 +58,8 @@ object ChatUiBridge {
                     isUser = false,
                     text = clean,
                     imageBitmap = bitmap,
-                    links = links
+                    links = links,
+                    extraImages = images
                 )
             )
         }
