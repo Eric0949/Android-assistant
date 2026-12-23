@@ -813,6 +813,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60)
                         ?: "Accessibility inactive."
                     val screenContext = "$screen | Installed apps: $apps"
+                    val agent = AgentRouter.selectAgentForQuery(command)
+                    ChatUiBridge.updateStatus("${agent.title} is working...")
                     val uiAgent = UiAgentStore.load(this@MainActivity)
                     val reply = if (uiAgent.enabled) {
                         val (ok, agentText) = UiAgentStore.runUiAgent(
