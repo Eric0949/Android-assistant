@@ -50,15 +50,18 @@ class LlmClient(
             .map { Triple(it.baseUrl, it.apiKey, it.model) }
             .ifEmpty { listOf(Triple(baseUrl, apiKey, model)) }
 
+        val agentRole = AgentRouter.selectAgentForQuery(userText)
         var lastError = "No API key configured. Open Settings > API Pool."
         for ((epUrl, epKey, epModel) in pool) {
             val key = epKey.trim()
             if (key.isBlank()) continue
             val cleanModel = epModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
             val result = if (epUrl.contains("googleapis", ignoreCase = true) || epUrl.isBlank()) {
-                runGroundedSearch(context, userText, screenContext, includeHistory = true)
+                val agentResult = runAgentWithTools(context, key, cleanModel, userText, screenContext, agentRole, onToolCall)
+                if (agentResult.first) agentResult
+                else runGroundedSearch(context, userText, screenContext, includeHistory = true, extraSystem = AgentRouter.systemExtra(agentRole))
             } else {
-                callOpenAiCompatible(epUrl, key, cleanModel, userText, screenContext)
+                callOpenAiCompatible(epUrl, key, cleanModel, userText, screenContext, agentRole)
             }
             if (result.first) {
                 recordHistory(userText, result.second)
@@ -76,12 +79,13 @@ class LlmClient(
         key: String,
         cleanModel: String,
         userText: String,
-        screenContext: String
+        screenContext: String,
+        role: AgentRole = AgentRole.GENERAL
     ): Pair<Boolean, String> {
         val trimmed = rawBaseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
         val endpoint = "$trimmed/chat/completions"
         val msgs = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", "You are Maple. Screen: $screenContext"))
+            .put(JSONObject().put("role", "system").put("content", "You are Maple. ${AgentRouter.systemExtra(role)} Screen: $screenContext"))
             .put(JSONObject().put("role", "user").put("content", userText))
         val body = JSONObject()
             .put("model", cleanModel)
@@ -109,6 +113,7 @@ class LlmClient(
         private val GEMINI_HOST = "generativelanguage" + ".googleapis.com"
         val DEFAULT_BASE_URL = "https://$GEMINI_HOST/v1beta/openai"
         const val DEFAULT_MODEL = "gemini-2.5-flash"
+        private const val MAX_AGENT_TOOL_ROUNDS = 6
 
         private val chatHistory = ArrayList<Pair<String, String>>()
 
@@ -204,6 +209,125 @@ class LlmClient(
             }
         }
 
+        // Multi-agent tool loop (text chat)
+
+        private fun buildAgentSystemPrompt(role: AgentRole, screenContext: String): String = buildString {
+            append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
+            append("Maple is a team of specialist agents. Active agent: ${role.title}. ${role.focusPrompt} ")
+            append("Use the tools of this agent. For multi-step tasks, call tools one after another until the task is done. ")
+            if (role == AgentRole.WEB_SEARCH || role == AgentRole.SHOPPING) {
+                append("Always call web_search (or web_search_and_compare for two or more products) before you answer. ")
+            }
+            append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish in 1-3 short sentences. ")
+            if (screenContext.isNotBlank()) {
+                append("Screen snapshot: ").append(screenContext)
+            }
+        }
+
+        private suspend fun runAgentWithTools(
+            context: Context,
+            key: String,
+            preferredModel: String,
+            userText: String,
+            screenContext: String,
+            role: AgentRole,
+            onToolCall: suspend (String, String) -> String
+        ): Pair<Boolean, String> {
+            val modelQueue = ArrayList<String>()
+            cachedWorkingModel?.let { modelQueue.add(it) }
+            modelQueue.add(preferredModel)
+            modelQueue.add("gemini-2.5-flash")
+            modelQueue.add("gemini-2.5-flash-lite")
+
+            val declarations = ToolSchema.declarations(AgentRouter.exposedTools(role))
+            val tools = JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+            val systemText = buildAgentSystemPrompt(role, screenContext)
+            val history = chatHistory.takeLast(6)
+            val tried = HashSet<String>()
+            var lastErr = "Agent request failed."
+
+            for (model in modelQueue) {
+                val candidateModel = model.trim().removePrefix("models/")
+                if (candidateModel.isEmpty() || !tried.add(candidateModel)) continue
+                val contents = JSONArray()
+                for ((hRole, msg) in history) {
+                    contents.put(
+                        JSONObject()
+                            .put("role", if (hRole == "user") "user" else "model")
+                            .put("parts", JSONArray().put(JSONObject().put("text", msg)))
+                    )
+                }
+                contents.put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", userText)))
+                )
+                val endpoint = "https://$GEMINI_HOST/v1beta/models/$candidateModel:generateContent?key=$key"
+                for (round in 0 until MAX_AGENT_TOOL_ROUNDS) {
+                    val body = JSONObject()
+                        .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText))))
+                        .put("contents", contents)
+                        .put("tools", tools)
+                    val (code, raw) = postJsonStatic(endpoint, body.toString(), null)
+                    if (code !in 200..299) {
+                        val msg = parseApiErrorMessageStatic(raw)
+                        lastErr = "HTTP $code ($candidateModel)${if (msg.isNotBlank()) ": $msg" else ""}"
+                        break
+                    }
+                    cachedWorkingModel = candidateModel
+                    val candidate = try {
+                        JSONObject(raw).optJSONArray("candidates")?.optJSONObject(0)
+                    } catch (ignored: Exception) {
+                        null
+                    }
+                    val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
+                    val textOut = StringBuilder()
+                    val calls = ArrayList<Pair<String, JSONObject>>()
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val p = parts.optJSONObject(i) ?: continue
+                            val t = p.optString("text")
+                            if (t.isNotBlank()) textOut.append(t)
+                            val fc = p.optJSONObject("functionCall")
+                            if (fc != null) {
+                                calls.add(fc.optString("name") to (fc.optJSONObject("args") ?: JSONObject()))
+                            }
+                        }
+                    }
+                    if (calls.isEmpty()) {
+                        val reply = textOut.toString().trim()
+                        if (reply.isNotBlank()) return true to reply
+                        lastErr = "Empty reply from $candidateModel."
+                        break
+                    }
+                    val modelParts = JSONArray()
+                    if (textOut.isNotBlank()) modelParts.put(JSONObject().put("text", textOut.toString()))
+                    for ((name, args) in calls) {
+                        modelParts.put(
+                            JSONObject().put("functionCall", JSONObject().put("name", name).put("args", args))
+                        )
+                    }
+                    contents.put(JSONObject().put("role", "model").put("parts", modelParts))
+                    val responseParts = JSONArray()
+                    for ((name, args) in calls) {
+                        val result = try {
+                            onToolCall(name, args.toString())
+                        } catch (e: Exception) {
+                            "Tool error: ${e.message ?: "failed"}"
+                        }
+                        responseParts.put(
+                            JSONObject().put(
+                                "functionResponse",
+                                JSONObject().put("name", name).put("response", JSONObject().put("result", result))
+                            )
+                        )
+                    }
+                    contents.put(JSONObject().put("role", "user").put("parts", responseParts))
+                }
+            }
+            return false to lastErr
+        }
+
         // Multi-agent comparison
 
         fun extractComparisonItems(query: String): List<String> {
@@ -274,7 +398,8 @@ class LlmClient(
             context: Context,
             query: String,
             screenContext: String = "",
-            includeHistory: Boolean = false
+            includeHistory: Boolean = false,
+            extraSystem: String = ""
         ): Pair<Boolean, String> {
             val key = resolveGeminiKey(context)
             if (key.isBlank()) {
@@ -300,6 +425,9 @@ class LlmClient(
             val sysText = buildString {
                 append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
                 append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish. ")
+                if (extraSystem.isNotBlank()) {
+                    append(extraSystem).append(" ")
+                }
                 append("If comparing 2 or more items, include a clear side-by-side table of PHP prices, specs, pros, cons, and best pick.")
                 if (screenContext.isNotBlank()) {
                     append(" Screen snapshot: ")
