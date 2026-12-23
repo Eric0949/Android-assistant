@@ -652,8 +652,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun appendAssistantMessage(
         text: String,
         bitmap: Bitmap? = null,
-        links: List<WebLinkCard> = emptyList()
+        links: List<WebLinkCard> = emptyList(),
+        silent: Boolean = false
     ) {
+        if (silent) return
         ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links)
         if (speakReplies && text.isNotBlank()) {
             ChatUiBridge.setResponding(true)
@@ -696,63 +698,77 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun submitUserPrompt(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty() || isGenerating) return
-        ChatUiBridge.addUser(text)
-        val trained = ConversationManager.extractTrainedWakeWord(text)
+        val wakeWord = ConversationManager.getWakeWord(this)
+        val stealthRemainder = ConversationManager.stripLeadingWakeWord(text, wakeWord)
+        val stealth = stealthRemainder != null && stealthRemainder.isNotBlank()
+        val command = if (stealth) stealthRemainder!! else text
+        val trained = ConversationManager.extractTrainedWakeWord(command)
         if (trained != null) {
             ConversationManager.setWakeWord(this, trained)
             currentWakeWord = ConversationManager.getWakeWord(this)
-            appendAssistantMessage("Wake word updated to $currentWakeWord.")
+            if (!stealth) {
+                ChatUiBridge.addUser(text)
+                appendAssistantMessage("Wake word updated to $currentWakeWord.")
+            }
             return
         }
+        if (!stealth) ChatUiBridge.addUser(text)
         isGenerating = true
         val currentPhoto = attachedPhoto ?: RichMediaHelper.pendingPhotoBitmap
         lifecycleScope.launch {
+            if (stealth) {
+                val localReply = LocalCommandEngine.tryExecuteLocally(this@MainActivity, command)
+                if (localReply != null) {
+                    isGenerating = false
+                    return@launch
+                }
+            }
             val webCfg = WebAiBridge.loadConfig(this@MainActivity)
-            if (webCfg.enabled && !RichMediaHelper.isVideoGenerationPrompt(text)) {
+            if (!stealth && webCfg.enabled && !RichMediaHelper.isVideoGenerationPrompt(command)) {
                 val jpegBytes = currentPhoto?.let { bitmapToUploadJpeg(it) }
                 val (ok, webReply) = WebAiBridge.askWebsiteAgent(
                     context = this@MainActivity,
-                    prompt = text,
+                    prompt = command,
                     jpegBytes = jpegBytes
                 )
-                val cards = if (ok) RichMediaHelper.extractLinksFromReply(text, webReply) else emptyList()
+                val cards = if (ok) RichMediaHelper.extractLinksFromReply(command, webReply) else emptyList()
                 isGenerating = false
-                appendAssistantMessage(webReply, links = cards)
+                appendAssistantMessage(webReply, links = cards, silent = stealth)
                 return@launch
             }
             when {
-                RichMediaHelper.isVideoGenerationPrompt(text) -> {
-                    val (videoUri, caption) = RichMediaHelper.generateShortVideo(this@MainActivity, text)
+                RichMediaHelper.isVideoGenerationPrompt(command) -> {
+                    val (videoUri, caption) = RichMediaHelper.generateShortVideo(this@MainActivity, command)
                     val cards = if (videoUri != null) {
                         listOf(WebLinkCard(title = "Play generated clip", url = videoUri, isVideo = true))
                     } else {
                         emptyList()
                     }
                     isGenerating = false
-                    appendAssistantMessage(caption, links = cards)
+                    appendAssistantMessage(caption, links = cards, silent = stealth)
                 }
-                currentPhoto != null && isExplicitPhotoEditInstruction(text) -> {
-                    val (bmp, caption) = RichMediaHelper.editPhotoBitmap(this@MainActivity, text, currentPhoto)
+                currentPhoto != null && isExplicitPhotoEditInstruction(command) -> {
+                    val (bmp, caption) = RichMediaHelper.editPhotoBitmap(this@MainActivity, command, currentPhoto)
                     if (bmp != null) attachedPhoto = bmp
                     isGenerating = false
-                    appendAssistantMessage(caption, bitmap = bmp)
+                    appendAssistantMessage(caption, bitmap = bmp, silent = stealth)
                 }
-                currentPhoto != null && !RichMediaHelper.isImageGenerationPrompt(text) -> {
+                currentPhoto != null && !RichMediaHelper.isImageGenerationPrompt(command) -> {
                     val jpegBytes = bitmapToUploadJpeg(currentPhoto)
                     val result: Pair<Boolean, String> = RichMediaHelper.analyzeImageJpeg(
                         context = this@MainActivity,
                         jpegBytes = jpegBytes,
-                        prompt = "Analyze this uploaded photo carefully and answer the user's request (include any readable text, numbers, prices in PHP when relevant, or items visible): $text"
+                        prompt = "Analyze this uploaded photo carefully and answer the user's request (include any readable text, numbers, prices in PHP when relevant, or items visible): $command"
                     )
-                    val cards = if (result.first) RichMediaHelper.extractLinksFromReply(text, result.second) else emptyList()
+                    val cards = if (result.first) RichMediaHelper.extractLinksFromReply(command, result.second) else emptyList()
                     isGenerating = false
-                    appendAssistantMessage(result.second, links = cards)
+                    appendAssistantMessage(result.second, links = cards, silent = stealth)
                 }
-                RichMediaHelper.isImageGenerationPrompt(text) -> {
-                    val (bmp, caption) = RichMediaHelper.generateImageBitmap(this@MainActivity, text)
+                RichMediaHelper.isImageGenerationPrompt(command) -> {
+                    val (bmp, caption) = RichMediaHelper.generateImageBitmap(this@MainActivity, command)
                     if (bmp != null) attachedPhoto = bmp
                     isGenerating = false
-                    appendAssistantMessage(caption, bitmap = bmp)
+                    appendAssistantMessage(caption, bitmap = bmp, silent = stealth)
                 }
                 else -> {
                     val apps = AppIntents.listInstalledAppNames(this@MainActivity)
@@ -763,7 +779,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     val reply = if (uiAgent.enabled) {
                         val (ok, agentText) = UiAgentStore.runUiAgent(
                             this@MainActivity,
-                            text,
+                            command,
                             screenContext
                         )
                         if (ok) {
@@ -771,7 +787,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         } else {
                             val fallback = LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(
                                 this@MainActivity,
-                                text,
+                                command,
                                 screenContext
                             ) { t, a ->
                                 ToolExecutor.executeTool(this@MainActivity, t, a)
@@ -781,15 +797,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     } else {
                         LlmClient.loadFromPrefs(this@MainActivity).chatWithTools(
                             this@MainActivity,
-                            text,
+                            command,
                             screenContext
                         ) { t, a ->
                             ToolExecutor.executeTool(this@MainActivity, t, a)
                         }
                     }
-                    val cards = RichMediaHelper.extractLinksFromReply(text, reply)
+                    val cards = RichMediaHelper.extractLinksFromReply(command, reply)
                     isGenerating = false
-                    appendAssistantMessage(reply, links = cards)
+                    appendAssistantMessage(reply, links = cards, silent = stealth)
                 }
             }
         }
@@ -1373,6 +1389,7 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
     var enabled by remember { mutableStateOf(initial.enabled) }
     var siteUrl by remember { mutableStateOf(initial.siteUrl) }
     var summarize by remember { mutableStateOf(initial.summarizeReply) }
+    var loadedUrl by remember { mutableStateOf(initial.siteUrl) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Web AI URL Bridge (No API Key)") },
@@ -1403,6 +1420,7 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
                     Button(onClick = {
                         WebAiBridge.saveConfig(ctx, WebAiConfig(enabled, siteUrl, summarize))
                         WebAiBridge.reloadConfiguredUrl(ctx)
+                        loadedUrl = WebAiBridge.normalizeUrl(siteUrl)
                     }) {
                         Text("Load")
                     }
@@ -1422,6 +1440,9 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 WebAiBridge.saveConfig(ctx, WebAiConfig(enabled, siteUrl, summarize))
+                if (WebAiBridge.normalizeUrl(siteUrl) != loadedUrl) {
+                    WebAiBridge.reloadConfiguredUrl(ctx)
+                }
                 onDismiss()
             }) { Text("Save") }
         },
