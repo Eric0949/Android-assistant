@@ -184,6 +184,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var avatarStyle by mutableStateOf(MapleAvatarStyle.HOLO)
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
+    private var liveScreenObserve by mutableStateOf(true)
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
@@ -223,6 +224,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         avatarStyle = MaplePersonaStore.getAvatar(this)
         voiceStyle = MaplePersonaStore.getVoice(this)
         liveHudStyle = MaplePersonaStore.getLiveHud(this)
+        liveScreenObserve = MaplePersonaStore.isLiveObserveEnabled(this)
         installedAppsList = AppIntents.listInstalledApps(this)
         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
@@ -621,6 +623,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             currentAvatar = avatarStyle,
                             currentVoice = voiceStyle,
                             currentLiveHud = liveHudStyle,
+                            currentLiveObserve = liveScreenObserve,
+                            onToggleLiveObserve = {
+                                val next = !liveScreenObserve
+                                MaplePersonaStore.setLiveObserveEnabled(this@MainActivity, next)
+                                liveScreenObserve = next
+                            },
                             onSelectAvatar = { chosen ->
                                 avatarStyle = chosen
                                 MaplePersonaStore.setAvatar(this@MainActivity, chosen)
@@ -1223,18 +1231,22 @@ fun AvatarAndVoiceDialog(
     currentAvatar: MapleAvatarStyle,
     currentVoice: MapleVoiceStyle,
     currentLiveHud: MapleLiveHudStyle,
+    currentLiveObserve: Boolean,
+    onToggleLiveObserve: () -> Unit,
     onSelectAvatar: (MapleAvatarStyle) -> Unit,
     onSelectVoice: (MapleVoiceStyle) -> Unit,
     onSelectLiveHud: (MapleLiveHudStyle) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val upgradeContext = LocalContext.current
+    var selfUpgrades by remember { mutableStateOf(SelfUpgradeStore.list(upgradeContext)) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Maple Customize") },
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = 520.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1265,6 +1277,41 @@ fun AvatarAndVoiceDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(if (voice == currentVoice) "${voice.label} (Active)" else voice.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Live Screen Observe", style = MaterialTheme.typography.titleSmall)
+                OutlinedButton(
+                    onClick = onToggleLiveObserve,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (currentLiveObserve) "Live Screen Observe: ON (tap to turn off)"
+                        else "Live Screen Observe: OFF (tap to turn on)"
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Self Upgrades (${selfUpgrades.size})", style = MaterialTheme.typography.titleSmall)
+                if (selfUpgrades.isEmpty()) {
+                    Text(
+                        "No self-upgrades yet. Ask Maple to upgrade itself, for example: Maple, upgrade yourself to always answer in one short sentence.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    selfUpgrades.forEach { upgrade ->
+                        Text(
+                            "${upgrade.title}: ${upgrade.instruction}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            SelfUpgradeStore.clear(upgradeContext)
+                            selfUpgrades = emptyList()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Clear self-upgrades")
                     }
                 }
             }
