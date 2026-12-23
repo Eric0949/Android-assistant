@@ -91,6 +91,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -242,17 +243,18 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
 
         setContent {
-            val (primaryAccent, secondaryAccent) = HudStyleStore.composeColors(hudPalette)
+            val primaryAccent = Color(0xFF0A84FF)
+            val secondaryAccent = Color(0xFFBF5AF2)
             val themeColors = darkColorScheme(
                 primary = primaryAccent,
-                onPrimary = Color(0xFF0B0404),
+                onPrimary = Color.White,
                 secondary = secondaryAccent,
-                background = Color(0xFF070304),
-                surface = Color(0xFF14080A),
-                surfaceVariant = Color(0xFF241013),
-                onBackground = Color(0xFFFFF5F5),
-                onSurface = Color(0xFFFEE8E8),
-                onSurfaceVariant = primaryAccent.copy(alpha = 0.8f)
+                background = Color(0xFF000000),
+                surface = Color(0xFF141416),
+                surfaceVariant = Color(0xFF1C1C1E),
+                onBackground = Color.White,
+                onSurface = Color(0xFFF5F5F7),
+                onSurfaceVariant = Color(0xFF98989F)
             )
             MaterialTheme(colorScheme = themeColors) {
                 Surface(modifier = Modifier.fillMaxSize(), color = themeColors.background) {
@@ -279,25 +281,19 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(12.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (isGenerating || ChatUiBridge.isResponding) secondaryAccent else primaryAccent
-                                        )
+                                SiriOrb(
+                                    responding = isGenerating || ChatUiBridge.isResponding,
+                                    size = 36.dp
                                 )
                                 Column {
                                     Text(
-                                        text = "MAPLE // HUD",
-                                        fontSize = 18.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
+                                        text = "Maple",
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         color = themeColors.onBackground
                                     )
                                     Text(
-                                        text = "WAKE: ${currentWakeWord.uppercase()} • ${avatarStyle.id} • ${voiceStyle.id}",
-                                        fontFamily = FontFamily.Monospace,
+                                        text = "Say \"$currentWakeWord\" to start",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = themeColors.onSurfaceVariant
                                     )
@@ -329,24 +325,20 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 verticalArrangement = Arrangement.Center,
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                UltronCustomHologram(
+                                SiriOrb(
                                     responding = isGenerating || ChatUiBridge.isResponding,
-                                    primaryColor = primaryAccent,
-                                    secondaryColor = secondaryAccent,
-                                    displayStyle = hudDisplay,
-                                    avatarStyle = avatarStyle
+                                    size = 190.dp
+                                )
+                                Spacer(modifier = Modifier.height(18.dp))
+                                Text(
+                                    text = "What can I help you with?",
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = themeColors.onBackground
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = "NEURAL LINK READY",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = primaryAccent
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = "Web AI URL Bridge, dedicated UI agent, photo analysis/editing, image & video.",
+                                    text = "Ask Maple to search the web, open apps, send replies, or generate media.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = themeColors.onSurfaceVariant
                                 )
@@ -392,12 +384,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     .padding(vertical = 4.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                UltronCustomHologram(
+                                SiriOrb(
                                     responding = ChatUiBridge.isResponding || isGenerating,
-                                    primaryColor = primaryAccent,
-                                    secondaryColor = secondaryAccent,
-                                    displayStyle = hudDisplay,
-                                    avatarStyle = avatarStyle
+                                    size = 76.dp
                                 )
                             }
                         }
@@ -469,10 +458,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(themeColors.surface)
-                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                .background(themeColors.background)
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilledTonalButton(
                                 onClick = { capturePhotoLauncher.launch(null) },
@@ -493,9 +482,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             OutlinedTextField(
                                 value = promptInput,
                                 onValueChange = { promptInput = it },
-                                placeholder = { Text("Command, analyze, edit, or search...") },
+                                placeholder = { Text("Ask Maple anything...") },
                                 modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(24.dp),
+                                shape = RoundedCornerShape(28.dp),
                                 maxLines = 4
                             )
                             FilledTonalButton(
@@ -967,6 +956,83 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 }
 
 @Composable
+private fun SiriOrb(
+    responding: Boolean,
+    size: Dp = 180.dp,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "siri_orb")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (responding) 2600 else 6200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "siri_orb_phase"
+    )
+    val pulse by transition.animateFloat(
+        initialValue = 0.92f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (responding) 520 else 1400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "siri_orb_pulse"
+    )
+    Canvas(modifier = modifier.size(size)) {
+        val c = Offset(this.size.width / 2f, this.size.height / 2f)
+        val r = (this.size.minDimension * 0.34f) * pulse
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(Color(0x550A84FF), Color.Transparent),
+                center = c,
+                radius = r * 1.9f
+            ),
+            radius = r * 1.9f,
+            center = c
+        )
+        val colors = listOf(
+            Color(0xFF0A84FF),
+            Color(0xFFBF5AF2),
+            Color(0xFFFF375F),
+            Color(0xFF30D1FF)
+        )
+        for (i in colors.indices) {
+            val dir = if (i % 2 == 0) 1.0 else -0.8
+            val a = Math.toRadians(phase * dir + i * 90.0)
+            val off = Offset(
+                x = c.x + (cos(a) * r * 0.42).toFloat(),
+                y = c.y + (sin(a) * r * 0.36).toFloat()
+            )
+            val col = colors[i]
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        col.copy(alpha = if (responding) 0.95f else 0.82f),
+                        col.copy(alpha = 0.45f),
+                        Color.Transparent
+                    ),
+                    center = off,
+                    radius = r * (1.08f + if (responding) 0.10f else 0f)
+                ),
+                radius = r * 1.1f,
+                center = off
+            )
+        }
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(Color.White.copy(alpha = 0.72f), Color.Transparent),
+                center = c,
+                radius = r * 0.55f
+            ),
+            radius = r * 0.55f,
+            center = c
+        )
+    }
+}
+
+@Composable
 private fun UltronCustomHologram(
     responding: Boolean,
     primaryColor: Color,
@@ -1260,23 +1326,12 @@ private fun ChatBubbleRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (item.isUser) Arrangement.End else Arrangement.Start
     ) {
-        val bubbleShape = RoundedCornerShape(
-            topStart = 18.dp,
-            topEnd = 18.dp,
-            bottomStart = if (item.isUser) 18.dp else 4.dp,
-            bottomEnd = if (item.isUser) 4.dp else 18.dp
-        )
+        val bubbleShape = RoundedCornerShape(22.dp)
         Card(
-            modifier = Modifier
-                .widthIn(max = 320.dp)
-                .border(
-                    width = 1.dp,
-                    color = (if (item.isUser) secondaryColor else primaryColor).copy(alpha = 0.4f),
-                    shape = bubbleShape
-                ),
+            modifier = Modifier.widthIn(max = 320.dp),
             shape = bubbleShape,
             colors = CardDefaults.cardColors(
-                containerColor = if (item.isUser) Color(0xFF2B1316) else MaterialTheme.colorScheme.surface
+                containerColor = if (item.isUser) Color(0xFF0A84FF) else Color(0xFF1C1C1E)
             )
         ) {
             Column(
