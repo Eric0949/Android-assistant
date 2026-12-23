@@ -129,6 +129,8 @@ class FloatingAssistantService : Service() {
         private var pulsePhase = 0f
         private var mode = HudMode.HIDDEN
         private var compactMode = false
+        private var liveHudStyle = MaplePersonaStore.getLiveHud(context)
+        private var hudAvatarStyle = MaplePersonaStore.getAvatar(context)
 
         @Volatile
         private var liveAudioLevel = 0f
@@ -170,6 +172,8 @@ class FloatingAssistantService : Service() {
         fun setState(newMode: HudMode, compact: Boolean) {
             mode = newMode
             compactMode = compact
+            liveHudStyle = MaplePersonaStore.getLiveHud(context)
+            hudAvatarStyle = MaplePersonaStore.getAvatar(context)
             visibility = if (newMode == HudMode.HIDDEN) View.GONE else View.VISIBLE
             invalidate()
         }
@@ -305,7 +309,7 @@ class FloatingAssistantService : Service() {
             if (compactMode) {
                 val cy = height / 2f
                 val bubbleRadius = minOf(width, height) * (0.38f + if (responding) smoothedAudioLevel * 0.08f else 0f)
-                drawSiriOrb(canvas, cx, cy, bubbleRadius, responding, thinking)
+                drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
                 ringAngle = (ringAngle + if (responding) 7f else if (thinking) 5.2f else 3.5f) % 360f
                 pulsePhase += when {
                     responding -> 0.14f + smoothedAudioLevel * 0.08f
@@ -318,7 +322,7 @@ class FloatingAssistantService : Service() {
             val cy = height * 0.30f
             val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * 0.05f
             val baseRadius = minOf(width, height) * 0.17f * (breathe + smoothedAudioLevel * 0.10f)
-            drawSiriOrb(canvas, cx, cy, baseRadius, responding, thinking)
+            drawLiveHud(canvas, cx, cy, baseRadius * 1.8f, responding, thinking)
             ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
             pulsePhase += when {
                 responding -> 0.15f
@@ -326,6 +330,186 @@ class FloatingAssistantService : Service() {
                 else -> 0.06f
             }
             postInvalidateOnAnimation()
+        }
+
+        private fun drawLiveHud(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            responding: Boolean,
+            thinking: Boolean
+        ) {
+            when (liveHudStyle) {
+                MapleLiveHudStyle.ORB -> drawSiriOrb(canvas, cx, cy, radius, responding, thinking)
+                MapleLiveHudStyle.AVATAR -> drawAvatarBubble(canvas, cx, cy, radius, responding, thinking)
+                MapleLiveHudStyle.RINGS -> drawNeonRings(canvas, cx, cy, radius, responding, thinking)
+                MapleLiveHudStyle.DOT -> drawPulseDot(canvas, cx, cy, radius, responding, thinking)
+                MapleLiveHudStyle.WAVE -> drawVoiceWave(canvas, cx, cy, radius, responding, thinking)
+            }
+        }
+
+        private fun drawAvatarBubble(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            responding: Boolean,
+            thinking: Boolean
+        ) {
+            val isDataMesh = hudAvatarStyle == MapleAvatarStyle.DATA_MESH || hudAvatarStyle == MapleAvatarStyle.HOLO
+            val primary = when {
+                isDataMesh && thinking -> Color.parseColor("#A292FF")
+                isDataMesh && responding -> Color.parseColor("#78E1FF")
+                isDataMesh -> Color.parseColor("#58E8FF")
+                responding -> Color.parseColor("#FFAE19")
+                else -> Color.parseColor("#E08A12")
+            }
+            val accent = if (isDataMesh) Color.WHITE else Color.parseColor("#FFF4D2")
+            MaplePersonaStore.drawFloatingBubble(
+                canvas = canvas,
+                style = hudAvatarStyle,
+                cx = cx,
+                cy = cy,
+                bubbleRadius = radius,
+                responding = responding,
+                phase = pulsePhase,
+                primaryColor = primary,
+                accentColor = accent
+            )
+        }
+
+        private fun drawNeonRings(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            responding: Boolean,
+            thinking: Boolean
+        ) {
+            val colors = intArrayOf(
+                Color.rgb(10, 132, 255),
+                Color.rgb(191, 90, 242),
+                Color.rgb(255, 55, 95),
+                Color.rgb(48, 209, 255)
+            )
+            val energy = when {
+                responding -> 1f
+                thinking -> 0.6f
+                else -> 0.25f
+            }
+            auraPaint.shader = RadialGradient(
+                cx, cy, radius * 1.6f,
+                intArrayOf(Color.argb(60 + (energy * 70).toInt(), 120, 120, 255), Color.TRANSPARENT),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, radius * 1.6f, auraPaint)
+            val ringR = radius * (0.86f + smoothedAudioLevel * 0.10f)
+            arcPaint.strokeCap = Paint.Cap.ROUND
+            for (i in colors.indices) {
+                val r = ringR * (1f - i * 0.15f)
+                ovalRect.set(cx - r, cy - r, cx + r, cy + r)
+                val dir = if (i % 2 == 0) 1f else -1f
+                val start = ringAngle * dir * (1f + i * 0.35f) + i * 70f
+                val sweep = when {
+                    responding -> 150f
+                    thinking -> 100f
+                    else -> 64f
+                }
+                arcPaint.strokeWidth = (radius * (0.10f - i * 0.014f)).coerceAtLeast(2.4f)
+                val c = colors[i]
+                arcPaint.color = Color.argb(235, Color.red(c), Color.green(c), Color.blue(c))
+                canvas.drawArc(ovalRect, start, sweep, false, arcPaint)
+            }
+            coreGlowPaint.shader = RadialGradient(
+                cx, cy, radius * 0.36f,
+                intArrayOf(Color.argb(235, 255, 255, 255), Color.argb(80, 180, 200, 255), Color.TRANSPARENT),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, radius * (0.30f + energy * 0.08f + smoothedAudioLevel * 0.06f), coreGlowPaint)
+        }
+
+        private fun drawPulseDot(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            responding: Boolean,
+            thinking: Boolean
+        ) {
+            val color = when {
+                thinking -> Color.rgb(191, 90, 242)
+                responding -> Color.rgb(255, 55, 95)
+                else -> Color.rgb(10, 132, 255)
+            }
+            val pulse = 0.75f + 0.25f * Math.sin(pulsePhase.toDouble()).toFloat()
+            auraPaint.shader = RadialGradient(
+                cx, cy, radius * 1.5f,
+                intArrayOf(Color.argb(if (responding) 170 else 100, Color.red(color), Color.green(color), Color.blue(color)), Color.TRANSPARENT),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, radius * 1.5f, auraPaint)
+            val dotR = radius * (0.26f + smoothedAudioLevel * 0.14f + (if (responding) 0.10f else 0f)) * pulse
+            nodePaint.color = Color.argb(70, Color.red(color), Color.green(color), Color.blue(color))
+            canvas.drawCircle(cx, cy, dotR * 1.9f, nodePaint)
+            coreGlowPaint.shader = RadialGradient(
+                cx, cy, dotR,
+                intArrayOf(Color.WHITE, color),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, dotR, coreGlowPaint)
+            arcPaint.strokeWidth = (radius * 0.045f).coerceAtLeast(2f)
+            arcPaint.color = Color.argb(200, Color.red(color), Color.green(color), Color.blue(color))
+            val rr = radius * (0.72f + if (thinking) 0.06f * pulse else 0f)
+            ovalRect.set(cx - rr, cy - rr, cx + rr, cy + rr)
+            canvas.drawArc(ovalRect, ringAngle, if (thinking) 120f else 220f, false, arcPaint)
+        }
+
+        private fun drawVoiceWave(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            responding: Boolean,
+            thinking: Boolean
+        ) {
+            val colors = intArrayOf(
+                Color.rgb(10, 132, 255),
+                Color.rgb(191, 90, 242),
+                Color.rgb(255, 55, 95),
+                Color.rgb(48, 209, 255)
+            )
+            coreGlowPaint.shader = RadialGradient(
+                cx, cy, radius * 1.4f,
+                intArrayOf(Color.argb(60, 140, 140, 255), Color.TRANSPARENT),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, radius * 1.4f, coreGlowPaint)
+            val bars = 7
+            val gap = radius * 0.30f
+            val totalW = gap * (bars - 1)
+            val barW = gap * 0.52f
+            val amp = when {
+                responding -> 0.25f + smoothedAudioLevel * 0.75f
+                thinking -> 0.35f
+                else -> 0.18f
+            }
+            for (i in 0 until bars) {
+                val idx = Math.abs(i - bars / 2).toFloat()
+                val shape = (1f - idx / (bars / 2f + 0.5f)).coerceAtLeast(0.25f)
+                val wobble = 0.55f + 0.45f * Math.abs(Math.sin((pulsePhase * 1.6 + i * 0.55).toDouble()).toFloat())
+                val h = radius * (0.14f + shape * wobble * amp * 1.25f) * 2f
+                val left = cx - totalW / 2f + i * gap - barW / 2f
+                val top = cy - h / 2f
+                val c = colors[i % colors.size]
+                nodePaint.color = Color.argb(240, Color.red(c), Color.green(c), Color.blue(c))
+                canvas.drawRoundRect(left, top, left + barW, top + h, barW / 2f, barW / 2f, nodePaint)
+            }
         }
 
         private fun legacyHudDraw(canvas: Canvas) {
