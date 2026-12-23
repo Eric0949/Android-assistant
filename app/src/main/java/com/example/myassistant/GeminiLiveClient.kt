@@ -312,6 +312,7 @@ class GeminiLiveClient(
         }
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
         val wakeWord = ConversationManager.getWakeWord(context)
+        val voice = MaplePersonaStore.getVoice(context)
         val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
         val replyRule = if (autoReplyOn) {
             "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, wait for the user's confirmation. "
@@ -320,6 +321,7 @@ class GeminiLiveClient(
         }
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+            "Voice style: ${voice.speakingStyleInstruction} " +
             "Stealth mode: if the user starts a command with the wake word \"$wakeWord\" at the very start (for example \"$wakeWord open YouTube\"), run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "If the user says \"stealth off\", \"cancel stealth\", or \"$wakeWord stealth off\", stealth mode is canceled: confirm with one short spoken sentence and continue normally. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
@@ -343,7 +345,21 @@ class GeminiLiveClient(
             "setup",
             JSONObject()
                 .put("model", normalizedModel)
-                .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("responseModalities", JSONArray().put("AUDIO"))
+                        .put(
+                            "speechConfig",
+                            JSONObject().put(
+                                "voiceConfig",
+                                JSONObject().put(
+                                    "prebuiltVoiceConfig",
+                                    JSONObject().put("voiceName", voice.geminiVoiceName)
+                                )
+                            )
+                        )
+                )
                 .put("inputAudioTranscription", JSONObject())
                 .put("outputAudioTranscription", JSONObject())
                 .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
