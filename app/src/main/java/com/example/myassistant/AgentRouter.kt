@@ -5,8 +5,14 @@ import android.content.Context
 enum class AgentRole(val title: String, val focusPrompt: String, val allowedTools: Set<String>) {
     NAVIGATION(
         "Navigation Agent",
-        "You are the Navigation Specialist. Handle Google Maps routing, changing destinations mid-trip, and panning the map pin.",
-        setOf("navigate_google_maps", "drag_map_pin", "click_by_text", "tap_xy", "go_back", "wait_and_read_screen", "remember_fact")
+        "You are the Navigation Specialist and Google Maps expert. Handle routing, changing destinations mid-trip, panning the map pin, and finger gestures like tap, swipe, hold and pinch.",
+        setOf(
+            "navigate_google_maps", "analyze_active_maps_route", "pick_maps_route_in_place",
+            "switch_to_motorcycle_route", "change_maps_destination_on_screen", "drag_map_pin",
+            "click_by_text", "tap_xy", "double_tap_xy", "long_press_xy", "swipe_screen", "swipe_xy",
+            "hold_drag_xy", "pinch_xy", "multi_touch_xy", "read_screen", "type_text", "submit_search",
+            "go_back", "wait_and_read_screen", "remember_fact"
+        )
     ),
     MESSAGING(
         "Messaging Agent",
