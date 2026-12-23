@@ -80,7 +80,7 @@ class GeminiLiveClient(
 
     fun connect(initialPrompt: String = "", stealth: Boolean = false) {
         if (connected || apiKey.isBlank()) return
-        stealthTurn = stealth && initialPrompt.isNotBlank()
+        stealthTurn = stealth
         scope.launch {
             try {
                 val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
@@ -400,7 +400,6 @@ class GeminiLiveClient(
                 }
             if (serverContent.optBoolean("turnComplete", false)) {
                 pauseFramesForAudio = false
-                stealthTurn = false
                 onTurnComplete()
             }
         }
