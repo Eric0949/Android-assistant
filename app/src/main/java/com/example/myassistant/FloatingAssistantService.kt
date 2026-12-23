@@ -19,6 +19,9 @@ import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -43,6 +46,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -227,8 +233,95 @@ class FloatingAssistantService : Service() {
             }
         }
 
+        private fun drawSiriOrb(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            responding: Boolean,
+            thinking: Boolean
+        ) {
+            val colors = intArrayOf(
+                Color.rgb(10, 132, 255),
+                Color.rgb(191, 90, 242),
+                Color.rgb(255, 55, 95),
+                Color.rgb(48, 209, 255)
+            )
+            auraPaint.shader = RadialGradient(
+                cx, cy, radius * 2.0f,
+                intArrayOf(Color.argb(70, 120, 120, 255), Color.TRANSPARENT),
+                floatArrayOf(0.25f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, radius * 2.0f, auraPaint)
+            val energy = if (responding) 1f else if (thinking) 0.6f else 0.25f
+            for (i in colors.indices) {
+                val dir = if (i % 2 == 0) 1f else -0.8f
+                val angle = pulsePhase * dir + i * (Math.PI * 0.5).toFloat()
+                val ox = cx + Math.cos(angle.toDouble()).toFloat() * radius * 0.38f
+                val oy = cy + Math.sin(angle.toDouble()).toFloat() * radius * 0.34f
+                val col = colors[i]
+                val r = radius * (1.02f + energy * 0.12f + smoothedAudioLevel * 0.10f)
+                auraPaint.shader = RadialGradient(
+                    ox, oy, r,
+                    intArrayOf(
+                        Color.argb(238, Color.red(col), Color.green(col), Color.blue(col)),
+                        Color.argb(170, Color.red(col), Color.green(col), Color.blue(col)),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.45f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(ox, oy, r, auraPaint)
+            }
+            coreGlowPaint.shader = RadialGradient(
+                cx, cy, radius * 0.62f,
+                intArrayOf(
+                    Color.argb(215, 255, 255, 255),
+                    Color.argb(90, 255, 255, 255),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, radius * 0.62f, coreGlowPaint)
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (mode == HudMode.HIDDEN) return
+            smoothedAudioLevel += (liveAudioLevel - smoothedAudioLevel) * 0.28f
+            liveAudioLevel *= 0.90f
+            val responding = mode == HudMode.RESPONDING || mode == HudMode.STEALTH
+            val thinking = mode == HudMode.THINKING
+            val cx = width / 2f
+            if (compactMode) {
+                val cy = height / 2f
+                val bubbleRadius = minOf(width, height) * (0.38f + if (responding) smoothedAudioLevel * 0.08f else 0f)
+                drawSiriOrb(canvas, cx, cy, bubbleRadius, responding, thinking)
+                ringAngle = (ringAngle + if (responding) 7f else if (thinking) 5.2f else 3.5f) % 360f
+                pulsePhase += when {
+                    responding -> 0.14f + smoothedAudioLevel * 0.08f
+                    thinking -> 0.11f
+                    else -> 0.07f
+                }
+                postInvalidateOnAnimation()
+                return
+            }
+            val cy = height * 0.30f
+            val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * 0.05f
+            val baseRadius = minOf(width, height) * 0.17f * (breathe + smoothedAudioLevel * 0.10f)
+            drawSiriOrb(canvas, cx, cy, baseRadius, responding, thinking)
+            ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
+            pulsePhase += when {
+                responding -> 0.15f
+                thinking -> 0.10f
+                else -> 0.06f
+            }
+            postInvalidateOnAnimation()
+        }
+
+        private fun legacyHudDraw(canvas: Canvas) {
             if (mode == HudMode.HIDDEN) return
 
             smoothedAudioLevel += (liveAudioLevel - smoothedAudioLevel) * 0.28f
@@ -468,6 +561,12 @@ class FloatingAssistantService : Service() {
     private lateinit var windowManager: WindowManager
     private var hudOverlayView: UltronTopHudView? = null
     private var hudLayoutParams: WindowManager.LayoutParams? = null
+    private var liveCardView: View? = null
+    private var liveCardParams: WindowManager.LayoutParams? = null
+    private var liveCardTitle: TextView? = null
+    private var liveCardBody: TextView? = null
+    private val hideLiveCardRunnable = Runnable { hideLiveCard() }
+    private var lastLiveCardText = ""
     private var snapAnimator: ValueAnimator? = null
     private var isCompactOverlay = false
     private var speechRecognizer: SpeechRecognizer? = null
@@ -611,6 +710,16 @@ class FloatingAssistantService : Service() {
         pendingSinglePressRunnable = null
         pendingSinglePressAt = 0L
         mainHandler.removeCallbacksAndMessages(null)
+        ChatUiBridge.liveAssistantListener = null
+        ChatUiBridge.liveStatusListener = null
+        try {
+            liveCardView?.let { windowManager.removeView(it) }
+        } catch (ignored: Exception) {
+        }
+        liveCardView = null
+        liveCardParams = null
+        liveCardTitle = null
+        liveCardBody = null
         setHudMode(HudMode.HIDDEN)
         stopLiveSession()
         routeBluetoothMic(false)
@@ -1362,10 +1471,142 @@ class FloatingAssistantService : Service() {
             }
         )
         liveClient = client
+        ChatUiBridge.liveAssistantListener = { text, _ ->
+            if (liveClient?.isStealthTurn() != true) {
+                mainHandler.post { showLiveCard(text, status = false) }
+            }
+        }
+        ChatUiBridge.liveStatusListener = { status ->
+            if (liveClient?.isStealthTurn() != true) {
+                mainHandler.post { showLiveCard(status, status = true) }
+            }
+        }
         client.connect(initialPrompt, stealth)
     }
 
+    private fun showLiveCard(text: String, status: Boolean = false) {
+        if (isDestroying || isStandby || isSleeping) return
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (liveClient?.isStealthTurn() == true) return
+        val card = ensureLiveCardView() ?: return
+        if (!status && clean == lastLiveCardText) return
+        lastLiveCardText = if (status) lastLiveCardText else clean
+        liveCardTitle?.text = if (status) "● MAPLE" else "MAPLE"
+        liveCardBody?.text = clean
+        mainHandler.removeCallbacks(hideLiveCardRunnable)
+        card.animate().cancel()
+        if (card.visibility != View.VISIBLE) {
+            card.alpha = 0f
+            card.visibility = View.VISIBLE
+        }
+        card.animate().alpha(1f).setDuration(200L).start()
+        mainHandler.postDelayed(hideLiveCardRunnable, if (status) 8000L else 12000L)
+    }
+
+    private fun hideLiveCard() {
+        mainHandler.removeCallbacks(hideLiveCardRunnable)
+        lastLiveCardText = ""
+        val card = liveCardView ?: return
+        if (card.visibility != View.VISIBLE) return
+        card.animate().cancel()
+        card.animate().alpha(0f).setDuration(200L).withEndAction {
+            card.visibility = View.GONE
+        }.start()
+    }
+
+    private fun ensureLiveCardView(): View? {
+        liveCardView?.let { return it }
+        val outer = FrameLayout(this).apply {
+            setPadding(dpToPx(14f), 0, dpToPx(14f), 0)
+            visibility = View.GONE
+            alpha = 0f
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(18f), dpToPx(14f), dpToPx(18f), dpToPx(16f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPx(26f).toFloat()
+                setColor(Color.parseColor("#E61C1C1E"))
+                setStroke(dpToPx(1f), Color.parseColor("#33FFFFFF"))
+            }
+            elevation = dpToPx(10f).toFloat()
+        }
+        val title = TextView(this).apply {
+            text = "MAPLE"
+            setTextColor(Color.parseColor("#98989F"))
+            textSize = 11f
+            letterSpacing = 0.12f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        val body = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setLineSpacing(0f, 1.15f)
+            maxLines = 14
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        container.addView(title)
+        container.addView(
+            body,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpToPx(6f) }
+        )
+        container.setOnClickListener {
+            hideLiveCard()
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                )
+            } catch (ignored: Exception) {
+            }
+        }
+        outer.addView(
+            container,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dpToPx(52f)
+        }
+        try {
+            windowManager.addView(outer, params)
+        } catch (ignored: Exception) {
+            return null
+        }
+        liveCardView = outer
+        liveCardParams = params
+        liveCardTitle = title
+        liveCardBody = body
+        return outer
+    }
+
     private fun stopLiveSession(unexpectedClose: Boolean = false) {
+        ChatUiBridge.liveAssistantListener = null
+        ChatUiBridge.liveStatusListener = null
+        hideLiveCard()
         val goBackToStandby = returnToStandbyAfterTurn
         returnToStandbyAfterTurn = false
         liveSessionActive = false
