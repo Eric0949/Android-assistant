@@ -78,6 +78,8 @@ class GeminiLiveClient(
     private val pendingToolCalls = ArrayList<JSONArray>()
     private var turnDecided = false
     private var turnOwnerRejected = false
+    private var ownerCheckInFlight = false
+    private var turnGeneration = 0L
 
     // Connection & lifecycle
 
@@ -134,6 +136,8 @@ class GeminiLiveClient(
                     pendingToolCalls.clear()
                     turnDecided = false
                     turnOwnerRejected = false
+                    ownerCheckInFlight = false
+                    turnGeneration++
                 }
                 sendTextFrame(buildSetupJson().toString())
                 AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
@@ -145,10 +149,11 @@ class GeminiLiveClient(
                 }
                 startScreenWatchLoop()
                 if (initialPrompt.isNotBlank()) {
+                    // The wake-word owner check already passed for this command.
+                    synchronized(turnLock) { turnDecided = true }
                     if (stealth) {
                         sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
                     } else {
-                        synchronized(turnLock) { turnDecided = true }
                         sendClientText(initialPrompt)
                     }
                 }
@@ -175,6 +180,8 @@ class GeminiLiveClient(
             pendingToolCalls.clear()
             turnDecided = false
             turnOwnerRejected = false
+            ownerCheckInFlight = false
+            turnGeneration++
         }
         screenJob?.cancel()
         screenJob = null
@@ -317,7 +324,7 @@ class GeminiLiveClient(
             "If the user says \"stealth off\", \"cancel stealth\", or \"$wakeWord stealth off\", stealth mode is canceled: confirm with one short spoken sentence and continue normally. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
             "You are the coordinator of Maple multi-agent team: Navigation Agent (maps and routes), Shopping Agent (prices and Shopee/Lazada), Web Search Agent (web facts and news), Creative Agent (images and videos), Media Control Agent (music, Netflix, YouTube, volume), Messaging Agent, and System Agent. " +
-            "For every user request, first call assign_agent with the best specialist and a short task. Then do the task with that agent tools only. If the task moves to another specialist, call assign_agent again. " +
+            "Pick the best specialist agent for each request. The current agent starts as the Coordinator, which can use all tools. Call assign_agent only when a specialist is needed; you can call assign_agent and the task tools in the same turn to save time. Then use only that agent tools. " +
             "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
             "For any web search, live internet facts, news, weather, current PHP prices, reviews, or product comparisons, always call web_search (or web_search_and_compare for two or more products) right away. The search result is shown on the user's screen; then give a 1-2 sentence spoken summary. " +
             "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
@@ -366,45 +373,26 @@ class GeminiLiveClient(
                         } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
                             stealthTurn = true
                         }
-                        var ownerOk = true
-                        if (VoiceProfileManager.isVoiceLockEnabled(context)) {
-                            val pcm = takeTurnPcm()
-                            ownerOk = pcm.isNotEmpty() &&
-                                VoiceProfileManager.verifyPcmSync(context, pcm, transcript).verified
-                        }
-                        var callsToRun: List<JSONArray> = emptyList()
-                        val buffered = synchronized(turnLock) {
-                            turnOwnerRejected = !ownerOk
-                            turnDecided = true
-                            if (ownerOk) {
-                                callsToRun = ArrayList(pendingToolCalls)
+                        var startCheck = false
+                        val gen = synchronized(turnLock) {
+                            if (!ownerCheckInFlight && !turnDecided) {
+                                ownerCheckInFlight = true
+                                startCheck = true
                             }
-                            pendingToolCalls.clear()
-                            val audio = pendingAudio.toByteArray()
-                            val text = pendingText.toString()
-                            pendingAudio.reset()
-                            pendingText.setLength(0)
-                            Pair(audio, text)
+                            turnGeneration
                         }
-                        if (!ownerOk) {
-                            // Not the owner's voice: drop this turn and its tool calls.
-                            buffered.first.fill(0)
-                        } else {
-                            if (stealthTurn) {
-                                buffered.first.fill(0)
-                            } else {
-                                if (buffered.first.isNotEmpty()) onAudioPcm24k(buffered.first)
-                                if (buffered.second.isNotEmpty()) {
-                                    ChatUiBridge.addAssistant(
-                                        buffered.second,
-                                        links = RichMediaHelper.extractLinksFromReply("", buffered.second)
-                                    )
-                                    onTranscript(buffered.second)
+                        if (startCheck) {
+                            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+                                val pcm = takeTurnPcm()
+                                // Verify off the read loop so audio and tool frames keep flowing.
+                                scope.launch {
+                                    val ownerOk = pcm.isNotEmpty() &&
+                                        VoiceProfileManager.verifyPcmSync(context, pcm, transcript).verified
+                                    finishTurnDecision(transcript, ownerOk, gen)
                                 }
-                                ChatUiBridge.addUser(transcript)
+                            } else {
+                                finishTurnDecision(transcript, true, gen)
                             }
-                            onTranscript(transcript)
-                            for (calls in callsToRun) executeToolCalls(calls)
                         }
                     } else {
                         val rejected = synchronized(turnLock) { turnOwnerRejected }
@@ -478,6 +466,8 @@ class GeminiLiveClient(
                     pendingToolCalls.clear()
                     turnDecided = false
                     turnOwnerRejected = false
+                    ownerCheckInFlight = false
+                    turnGeneration++
                     Pair(audio, text)
                 }
                 if (flush.first.isNotEmpty()) onAudioPcm24k(flush.first)
@@ -519,6 +509,51 @@ class GeminiLiveClient(
             }
             if (runNow) executeToolCalls(calls)
         }
+    }
+
+    private fun finishTurnDecision(transcript: String, ownerOk: Boolean, gen: Long) {
+        var stale = false
+        var callsToRun: List<JSONArray> = emptyList()
+        val buffered = synchronized(turnLock) {
+            ownerCheckInFlight = false
+            if (gen != turnGeneration) {
+                stale = true
+                Pair(ByteArray(0), "")
+            } else {
+                turnOwnerRejected = !ownerOk
+                turnDecided = true
+                if (ownerOk) {
+                    callsToRun = ArrayList(pendingToolCalls)
+                }
+                pendingToolCalls.clear()
+                val audio = pendingAudio.toByteArray()
+                val text = pendingText.toString()
+                pendingAudio.reset()
+                pendingText.setLength(0)
+                Pair(audio, text)
+            }
+        }
+        if (stale) return
+        if (!ownerOk) {
+            // Not the owner's voice: drop this turn and its tool calls.
+            buffered.first.fill(0)
+            return
+        }
+        if (stealthTurn) {
+            buffered.first.fill(0)
+        } else {
+            if (buffered.first.isNotEmpty()) onAudioPcm24k(buffered.first)
+            if (buffered.second.isNotEmpty()) {
+                ChatUiBridge.addAssistant(
+                    buffered.second,
+                    links = RichMediaHelper.extractLinksFromReply("", buffered.second)
+                )
+                onTranscript(buffered.second)
+            }
+            ChatUiBridge.addUser(transcript)
+        }
+        onTranscript(transcript)
+        for (calls in callsToRun) executeToolCalls(calls)
     }
 
     private fun executeToolCalls(calls: JSONArray) {
