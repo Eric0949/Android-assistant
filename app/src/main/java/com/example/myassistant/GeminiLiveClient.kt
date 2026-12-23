@@ -1,672 +1,1660 @@
 package com.example.myassistant
 
+import android.Manifest
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
-import android.util.Base64
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.widget.Toast
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
-import java.security.SecureRandom
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
+import kotlin.math.abs
+import kotlin.math.sqrt
 
-class GeminiLiveClient(
-    private val context: Context,
-    private val apiKey: String,
-    private val modelId: String = DEFAULT_LIVE_MODEL,
-    private val onAudioPcm24k: (ByteArray) -> Unit,
-    private val onTurnComplete: () -> Unit,
-    private val onTranscript: (String) -> Unit,
-    private val onStatus: (String) -> Unit,
-    private val takeTurnPcm: () -> ByteArray = { ByteArray(0) }
-) {
+class FloatingAssistantService : Service() {
+
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
-        private val API_HOST = "generativelanguage" + ".googleapis.com"
-        private const val WS_PATH =
-            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        const val ACTION_STOP = "com.example.myassistant.STOP_FLOATING"
+        const val ACTION_START_LIVE = "com.example.myassistant.START_LIVE"
+        const val ACTION_TOGGLE_SLEEP = "com.example.myassistant.TOGGLE_SLEEP"
+        const val ACTION_TOGGLE_STANDBY = "com.example.myassistant.TOGGLE_STANDBY"
+        const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
+        const val EXTRA_SENDER = "sender"
+        const val EXTRA_MESSAGE = "message"
+        const val EXTRA_APP_NAME = "app_name"
+        private const val CHANNEL_ID = "assistant_overlay_channel"
+        private const val NOTIF_ID = 1001
+        private const val PREFS_STATE = "maple_service_state"
+        private const val KEY_IS_STANDBY = "persisted_standby"
+        private const val KEY_BUBBLE_RIGHT = "floating_bubble_dock_right"
+        private const val KEY_BUBBLE_Y_DP = "floating_bubble_y_dp"
+        private const val BUBBLE_SIZE_DP = 96f
+        private const val BUBBLE_EDGE_MARGIN_DP = 8f
+        private const val MIC_RATE = 16000
+        private const val SPK_RATE = 24000
+        private const val DOUBLE_PRESS_WINDOW_MS = 420L
+        var isRunning = false
+    }
+
+    private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING, STEALTH }
+
+    private class UltronTopHudView(context: Context) : View(context) {
+        private data class Vec3(val x: Float, val y: Float, val z: Float)
+        private data class Projected(val sx: Float, val sy: Float, val depth: Float)
+
+        private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val beamPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val coreGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ovalRect = RectF()
+        private val centerPinRect = RectF()
+
+        private val nodes: List<Vec3>
+        private val edges: List<Pair<Int, Int>>
+        private val projected = ArrayList<Projected>(68)
+
+        private var yaw = 0f
+        private var pitch = 0.24f
+        private var ringAngle = 0f
+        private var pulsePhase = 0f
+        private var mode = HudMode.HIDDEN
+        private var compactMode = false
 
         @Volatile
-        private var activeInstance: GeminiLiveClient? = null
+        private var liveAudioLevel = 0f
+        private var smoothedAudioLevel = 0f
 
-        fun onScreenRotated() {
-            activeInstance?.handleRotation()
-        }
-
-        fun isStealthActive(): Boolean = activeInstance?.isStealthTurn() == true
-
-        fun pushLiveChatUpdate(latestText: String) {
-            val client = activeInstance ?: return
-            if (!client.connected || latestText.isBlank()) return
-            client.lastFrameSig = ""
-            client.lastFrameLen = 0
-            client.sendClientText("Latest visible chat messages (bottom = newest):\n$latestText")
-        }
-    }
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var socket: SSLSocket? = null
-    private var output: OutputStream? = null
-    private var screenJob: Job? = null
-
-    @Volatile
-    private var connected = false
-    @Volatile
-    private var lastFrameSig = ""
-    @Volatile
-    private var lastFrameLen = 0
-    @Volatile
-    private var frameInFlight = false
-    @Volatile
-    private var pauseFramesForAudio = false
-    @Volatile
-    private var stealthTurn = false
-    private val replyBuffer = StringBuilder()
-    private val replyLock = Any()
-    private val writeLock = Any()
-    private val turnLock = Any()
-    private val pendingAudio = ByteArrayOutputStream()
-    private val pendingText = StringBuilder()
-    private val pendingToolCalls = ArrayList<JSONArray>()
-    private var turnDecided = false
-    private var turnOwnerRejected = false
-
-    // Connection & lifecycle
-
-    fun isConnected(): Boolean = connected
-
-    fun isStealthTurn(): Boolean = stealthTurn
-
-    fun setAudioPriority(speaking: Boolean) {
-        pauseFramesForAudio = speaking
-    }
-
-    fun connect(initialPrompt: String = "", stealth: Boolean = false) {
-        if (connected || apiKey.isBlank()) return
-        stealthTurn = stealth
-        scope.launch {
-            try {
-                val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
-                ssl.soTimeout = 0
-                socket = ssl
-                val out = ssl.outputStream
-                val inp = BufferedInputStream(ssl.inputStream)
-                output = out
-
-                val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-                val handshake = buildString {
-                    append("GET $WS_PATH?key=$apiKey HTTP/1.1\r\n")
-                    append("Host: $API_HOST\r\n")
-                    append("Upgrade: websocket\r\n")
-                    append("Connection: Upgrade\r\n")
-                    append("Sec-WebSocket-Key: $wsKey\r\n")
-                    append("Sec-WebSocket-Version: 13\r\n\r\n")
-                }
-                out.write(handshake.toByteArray(Charsets.UTF_8))
-                out.flush()
-
-                val header = readHttpHeaders(inp)
-                if (!header.contains("101")) {
-                    onStatus("Live handshake failed")
-                    disconnect()
-                    return@launch
-                }
-
-                connected = true
-                activeInstance = this@GeminiLiveClient
-                lastFrameSig = ""
-                lastFrameLen = 0
-                frameInFlight = false
-                pauseFramesForAudio = false
-                synchronized(turnLock) {
-                    pendingAudio.reset()
-                    pendingText.setLength(0)
-                    pendingToolCalls.clear()
-                    turnDecided = false
-                    turnOwnerRejected = false
-                }
-                sendTextFrame(buildSetupJson().toString())
-                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        lastFrameSig = computeQuickSignature(b64)
-                        lastFrameLen = b64.length
-                        sendScreenJpegBase64(b64)
-                    }
-                }
-                startScreenWatchLoop()
-                if (initialPrompt.isNotBlank()) {
-                    if (stealth) {
-                        sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
-                    } else {
-                        synchronized(turnLock) { turnDecided = true }
-                        sendClientText(initialPrompt)
-                    }
-                }
-                onStatus("connected")
-                readLoop(inp)
-            } catch (e: Exception) {
-                onStatus("error: ${e.message ?: "disconnected"}")
-                disconnect()
-            }
-        }
-    }
-
-    fun disconnect() {
-        connected = false
-        if (activeInstance === this) activeInstance = null
-        lastFrameSig = ""
-        lastFrameLen = 0
-        frameInFlight = false
-        pauseFramesForAudio = false
-        synchronized(turnLock) {
-            pendingAudio.reset()
-            pendingText.setLength(0)
-            pendingToolCalls.clear()
-            turnDecided = false
-            turnOwnerRejected = false
-        }
-        screenJob?.cancel()
-        screenJob = null
-        try {
-            socket?.close()
-        } catch (ignored: Exception) {
-        }
-        socket = null
-        output = null
-    }
-
-    // Outbound media & text
-
-    fun sendPcm16kChunk(pcmBytes: ByteArray) {
-        if (!connected || pcmBytes.isEmpty()) return
-        val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
-        val msg = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "audio/pcm;rate=16000")
-                        .put("data", b64)
-                )
-            )
-        )
-        scope.launch { sendTextFrame(msg.toString()) }
-    }
-
-    fun sendScreenJpegBase64(jpegBase64: String) {
-        if (!connected || jpegBase64.isBlank()) return
-        val msg = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "image/jpeg")
-                        .put("data", jpegBase64)
-                )
-            )
-        )
-        scope.launch { sendTextFrame(msg.toString()) }
-    }
-
-    fun sendClientText(text: String) {
-        if (!connected || text.isBlank()) return
-        if (!stealthTurn) synchronized(turnLock) { if (!turnDecided) turnDecided = true }
-        val msg = JSONObject().put(
-            "clientContent",
-            JSONObject()
-                .put(
-                    "turns",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", text)))
+        init {
+            val count = 64
+            val goldenAngle = Math.PI * (3.0 - Math.sqrt(5.0))
+            val pts = ArrayList<Vec3>(count)
+            for (i in 0 until count) {
+                val y = 1f - (i.toFloat() / (count - 1).toFloat()) * 2f
+                val ringR = Math.sqrt((1.0 - y * y).coerceAtLeast(0.0)).toFloat()
+                val theta = goldenAngle * i
+                pts.add(
+                    Vec3(
+                        x = (Math.cos(theta) * ringR).toFloat(),
+                        y = y,
+                        z = (Math.sin(theta) * ringR).toFloat()
                     )
                 )
-                .put("turnComplete", true)
-        )
-        scope.launch { sendTextFrame(msg.toString()) }
-    }
-
-    // Screen watching & rotation
-
-    private fun handleRotation() {
-        if (!connected) return
-        lastFrameSig = ""
-        lastFrameLen = 0
-        val svc = AssistantAccessibilityService.instance ?: return
-        val (w, h) = svc.getLiveScreenSize()
-        val orient = svc.getOrientationLabel()
-        sendClientText("Screen rotated to $orient (${w}x${h}). Use coordinates within 0..$w by 0..$h.")
-        svc.captureScreenJpegBase64 { b64 ->
-            if (b64 != null && connected) {
-                lastFrameSig = computeQuickSignature(b64)
-                lastFrameLen = b64.length
-                sendScreenJpegBase64(b64)
             }
-        }
-    }
+            nodes = pts
 
-    private fun computeQuickSignature(b64: String): String {
-        val sb = StringBuilder(32)
-        val step = (b64.length / 32).coerceAtLeast(1)
-        var i = 0
-        while (i < b64.length && sb.length < 32) {
-            sb.append(b64[i])
-            i += step
-        }
-        return sb.toString()
-    }
-
-    private fun startScreenWatchLoop() {
-        screenJob?.cancel()
-        screenJob = scope.launch {
-            while (connected) {
-                delay(1050L)
-                if (frameInFlight || pauseFramesForAudio) continue
-                val svc = AssistantAccessibilityService.instance ?: continue
-                frameInFlight = true
-                svc.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        val sig = computeQuickSignature(b64)
-                        val lenDiff = Math.abs(b64.length - lastFrameLen)
-                        if (sig != lastFrameSig && lenDiff > 24) {
-                            lastFrameSig = sig
-                            lastFrameLen = b64.length
-                            sendScreenJpegBase64(b64)
-                        }
+            val links = ArrayList<Pair<Int, Int>>()
+            val maxDistSq = 0.34f
+            for (i in 0 until count) {
+                for (j in i + 1 until count) {
+                    val dx = pts[i].x - pts[j].x
+                    val dy = pts[i].y - pts[j].y
+                    val dz = pts[i].z - pts[j].z
+                    if (dx * dx + dy * dy + dz * dz <= maxDistSq) {
+                        links.add(i to j)
                     }
-                    frameInFlight = false
+                }
+            }
+            edges = links
+        }
+
+        fun setState(newMode: HudMode, compact: Boolean) {
+            mode = newMode
+            compactMode = compact
+            visibility = if (newMode == HudMode.HIDDEN) View.GONE else View.VISIBLE
+            invalidate()
+        }
+
+        fun setAudioLevel(level: Float) {
+            liveAudioLevel = level.coerceIn(0f, 1f)
+        }
+
+        private fun project3D(
+            x: Float,
+            y: Float,
+            z: Float,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            cosY: Float,
+            sinY: Float,
+            cosX: Float,
+            sinX: Float,
+            camDist: Float = 2.8f
+        ): Projected {
+            val x1 = x * cosY + z * sinY
+            val z1 = -x * sinY + z * cosY
+            val y2 = y * cosX - z1 * sinX
+            val z2 = y * sinX + z1 * cosX
+            val persp = camDist / (camDist - z2)
+            return Projected(
+                sx = cx + x1 * radius * persp,
+                sy = cy + y2 * radius * persp,
+                depth = ((z2 + 1f) * 0.5f).coerceIn(0f, 1f)
+            )
+        }
+
+        private fun drawTriangle3D(
+            canvas: Canvas,
+            scale: Float,
+            phaseOffsetRad: Double,
+            zPlane: Float,
+            cx: Float,
+            cy: Float,
+            baseRadius: Float,
+            cosY: Float,
+            sinY: Float,
+            cosX: Float,
+            sinX: Float,
+            strokeW: Float,
+            color: Int,
+            tipFlareColor: Int?
+        ) {
+            val pts = Array(3) { idx ->
+                val a = phaseOffsetRad + idx * (2.0 * Math.PI / 3.0)
+                val lx = (Math.cos(a) * scale).toFloat()
+                val ly = (Math.sin(a) * scale).toFloat()
+                project3D(lx, ly, zPlane, cx, cy, baseRadius, cosY, sinY, cosX, sinX)
+            }
+            edgePaint.strokeWidth = strokeW
+            edgePaint.color = color
+            for (i in 0 until 3) {
+                val p1 = pts[i]
+                val p2 = pts[(i + 1) % 3]
+                canvas.drawLine(p1.sx, p1.sy, p2.sx, p2.sy, edgePaint)
+            }
+            if (tipFlareColor != null) {
+                nodePaint.color = tipFlareColor
+                for (p in pts) {
+                    canvas.drawCircle(p.sx, p.sy, 3.2f + p.depth * 3.4f, nodePaint)
                 }
             }
         }
-    }
 
-    // Setup & tool declarations
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (mode == HudMode.HIDDEN) return
 
-    private fun buildSetupJson(): JSONObject {
-        val mem = MemoryStore.buildPromptMemoryBlock(context)
-        val apps = try {
-            AppIntents.listInstalledAppNames(context)
-        } catch (ignored: Exception) {
-            ""
-        }
-        val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
-        val wakeWord = ConversationManager.getWakeWord(context)
-        val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
-        val replyRule = if (autoReplyOn) {
-            "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, wait for the user's confirmation. "
-        } else {
-            "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user explicitly confirms. "
-        }
-        val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
-            "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
-            "Stealth mode: if the user starts a command with the wake word \"$wakeWord\" at the very start (for example \"$wakeWord open YouTube\"), run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
-            "If the user says \"stealth off\", \"cancel stealth\", or \"$wakeWord stealth off\", stealth mode is canceled: confirm with one short spoken sentence and continue normally. " +
-            "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
-            "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
-            "For live internet facts, current PHP prices, reviews, or product comparisons, call web_search_and_compare. " +
-            "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
-            "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
-            "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +
-            "Always use motorcycle-only (Two-wheeler) routes with Avoid tolls enabled when analyzing or picking Google Maps routes, and never suggest expressways restricted to cars. " +
-            "Google Maps expert playbook: To go somewhere, open Maps, tap the search box, type_text the destination, submit_search, tap the matching place, tap Directions, tap Two-wheeler, open Route options to enable Avoid tolls, then tap Start. " +
-            "During live navigation, tap the search icon or Search along route and Add stop to change the destination; tap the route ETA bar to see alternatives and tap the better route; tap the speaker icon to mute or unmute voice; tap the recenter button to follow the vehicle again. " +
-            "To explore the map, slide the map with swipe_xy or drag_map_pin, long_press_xy on the map to drop a pin, tap the pin card for details, pinch_xy with scale above 1.3 to zoom in and below 0.7 to zoom out, double_tap_xy on the map to zoom in, and multi_touch_xy with two fingers to pan or rotate the map. " +
-            "After every Maps action, check the fresh screenshot or read_screen before the next step. " +
-            "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread (bottom = newest). " +
-            replyRule +
-            "$mem Installed apps: $apps. Current screen: $screen"
-        val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
-        return JSONObject().put(
-            "setup",
-            JSONObject()
-                .put("model", normalizedModel)
-                .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
-                .put("inputAudioTranscription", JSONObject())
-                .put("outputAudioTranscription", JSONObject())
-                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
-                .put("tools", JSONObject().put("functionDeclarations", buildDeclarations()))
-        )
-    }
+            smoothedAudioLevel += (liveAudioLevel - smoothedAudioLevel) * 0.28f
+            liveAudioLevel *= 0.90f
 
-    private fun buildDeclarations(): JSONArray {
-        fun fn(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject()
-            .put("name", name)
-            .put("description", desc)
-            .put(
-                "parameters",
-                JSONObject()
-                    .put("type", "OBJECT")
-                    .put("properties", props)
-                    .put("required", JSONArray(req))
+            val responding = mode == HudMode.RESPONDING || mode == HudMode.STEALTH
+            val thinking = mode == HudMode.THINKING
+            val cx = width / 2f
+
+            if (compactMode) {
+                val cy = height / 2f
+                val audioBounce = if (responding) smoothedAudioLevel * 0.09f else 0f
+                val bubbleRadius = minOf(width, height) * (0.34f + audioBounce)
+                val compactAvatar = MaplePersonaStore.getAvatar(context)
+
+                val primaryCol = when {
+                    compactAvatar == MapleAvatarStyle.DATA_MESH && thinking -> Color.parseColor("#A292FF")
+                    compactAvatar == MapleAvatarStyle.DATA_MESH && responding -> Color.parseColor("#78E1FF")
+                    compactAvatar == MapleAvatarStyle.DATA_MESH -> Color.parseColor("#58E8FF")
+                    responding -> Color.parseColor("#F59E0B")
+                    else -> Color.parseColor("#DC2626")
+                }
+                val accentCol = when {
+                    compactAvatar == MapleAvatarStyle.DATA_MESH -> Color.parseColor("#FFFFFF")
+                    responding -> Color.parseColor("#FEF3C7")
+                    else -> Color.parseColor("#FCA5A5")
+                }
+
+                MaplePersonaStore.drawFloatingBubble(
+                    canvas = canvas,
+                    style = compactAvatar,
+                    cx = cx,
+                    cy = cy,
+                    bubbleRadius = bubbleRadius,
+                    responding = responding,
+                    phase = pulsePhase,
+                    primaryColor = primaryCol,
+                    accentColor = accentCol
+                )
+                ringAngle = (ringAngle + if (responding) 7f else if (thinking) 5.2f else 3.5f) % 360f
+                pulsePhase += when {
+                    responding -> 0.14f + smoothedAudioLevel * 0.08f
+                    thinking -> 0.11f
+                    else -> 0.07f
+                }
+                postInvalidateOnAnimation()
+                return
+            }
+
+            val avatarStyle = MaplePersonaStore.getAvatar(context)
+            val isDataMesh = avatarStyle == MapleAvatarStyle.DATA_MESH
+            if (isDataMesh) {
+                canvas.drawColor(Color.argb(236, 2, 5, 14))
+            } else {
+                canvas.drawColor(Color.argb(232, 5, 2, 1))
+            }
+            val cy = height * 0.43f
+            val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() *
+                (if (responding) 0.045f + smoothedAudioLevel * 0.04f else 0.025f)
+            val baseRadius = (minOf(width, height) * (if (isDataMesh) 0.36f else 0.31f)) * breathe
+            if (avatarStyle != MapleAvatarStyle.HOLO) {
+                val primaryColor = if (isDataMesh) {
+                    if (thinking) Color.argb(245, 162, 146, 255) else Color.argb(245, 132, 206, 255)
+                } else {
+                    Color.argb(245, 255, if (responding) 186 else 128, if (responding) 42 else 22)
+                }
+                val accentColor = if (isDataMesh) {
+                    Color.argb(255, 232, 248, 255)
+                } else {
+                    Color.argb(255, 255, 224, 130)
+                }
+                MaplePersonaStore.drawAvatar(
+                    canvas = canvas,
+                    style = avatarStyle,
+                    cx = cx,
+                    cy = cy,
+                    radius = baseRadius,
+                    responding = responding,
+                    phase = pulsePhase,
+                    primaryColor = primaryColor,
+                    accentColor = accentColor
+                )
+                yaw += if (responding) 0.042f else 0.019f
+                ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
+                pulsePhase += when {
+                    responding -> 0.14f + smoothedAudioLevel * 0.06f
+                    thinking -> 0.10f
+                    else -> 0.06f
+                }
+                postInvalidateOnAnimation()
+                return
+            }
+
+            val goldR = 255
+            val goldG = if (responding) 186 else 128
+            val goldB = if (responding) 42 else 22
+            val deepR = if (responding) 234 else 210
+            val deepG = if (responding) 88 else 46
+            val deepB = 12
+            auraPaint.shader = RadialGradient(
+                cx,
+                cy,
+                baseRadius * 1.55f,
+                intArrayOf(
+                    Color.argb(120, goldR, goldG, goldB),
+                    Color.argb(52, deepR, deepG, deepB),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.50f, 1f),
+                Shader.TileMode.CLAMP
             )
-        fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
-        return JSONArray()
-            .put(fn("generate_image", "Generate an image with Gemini and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed image description")), listOf("prompt")))
-            .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
-            .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
-            .put(fn("send_chat_reply", "Type a reply inside the open chat based strictly on what was discussed; respects auto-reply setting and protected keyword checks", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("user_confirmed", str("true only after the user explicitly says yes/send it; otherwise false")), listOf("reply_text")))
-            .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("pick_maps_route_in_place", "Tap an alternate route label or road name directly inside the open Google Maps screen", JSONObject().put("route_hint", str("Road name, ETA text, or faster")), listOf("route_hint")))
-            .put(fn("switch_to_motorcycle_route", "Switch the open Google Maps screen to Two-wheeler motorcycle mode and enable Avoid tolls without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("read_screen", "Capture a live screenshot and read TopElements and BottomElements labels and coordinates", JSONObject().put("max_items", str("60")), listOf("max_items")))
-            .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
-            .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
-            .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
-            .put(fn("resume_last_activity", "Resume the last Netflix movie, YouTube video, or browser article", JSONObject().put("category", str("netflix, youtube, article, or any")).put("day", str("yesterday, today, or any")), listOf("category", "day")))
-            .put(fn("change_maps_destination_on_screen", "Tap Google Maps UI mid-trip to type and start a new destination", JSONObject().put("destination", str("New destination")), listOf("destination")))
-            .put(fn("navigate_google_maps", "Start navigation in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
-            .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, toggle, next, previous, volume_up, volume_down, mute")), listOf("action")))
-            .put(fn("click_by_text", "Tap visible button, text, or icon description on screen", JSONObject().put("text", str("Visible text or icon label")), listOf("text")))
-            .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
-            .put(fn("long_press_xy", "Press and hold at exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time in milliseconds, default 650")), listOf("x", "y")))
-            .put(fn("double_tap_xy", "Double-tap exact screen coordinates, for example to zoom in Google Maps", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
-            .put(fn("swipe_screen", "Swipe up, down, left, or right in any app", JSONObject().put("direction", str("up, down, left, or right")), listOf("direction")))
-            .put(fn("swipe_xy", "Slide one finger from a start point to an end point, for example to pan the Google Maps map", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("duration_ms", str("Slide time in milliseconds, default 350")), listOf("start_x", "start_y", "end_x", "end_y")))
-            .put(fn("hold_drag_xy", "Press and hold at a point, then slide to another point without lifting the finger", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time before dragging in milliseconds, default 600")).put("drag_ms", str("Drag time in milliseconds, default 500")), listOf("start_x", "start_y", "end_x", "end_y")))
-            .put(fn("pinch_xy", "Two-finger pinch zoom and optional rotate at a screen point; use for Google Maps zoom", JSONObject().put("x", str("Center X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Center Y pixel, 0..1000 norm, or 0..1 ratio")).put("scale", str("Above 1 zooms in, below 1 zooms out; default 1.5")).put("rotate_deg", str("Optional rotation in degrees, default 0")).put("duration_ms", str("Gesture time in milliseconds, default 450")), listOf("x", "y", "scale")))
-            .put(fn("multi_touch_xy", "Run up to 5 simultaneous finger slides (multi-touch) for two-finger pan, rotate, or multi-finger gestures", JSONObject().put("fingers", str("JSON array of fingers: [{\\\"x1\\\":0.3,\\\"y1\\\":0.5,\\\"x2\\\":0.7,\\\"y2\\\":0.5,\\\"start_ms\\\":0,\\\"duration_ms\\\":400}]")).put("duration_ms", str("Default time per finger in milliseconds, default 400")), listOf("fingers")))
-            .put(fn("system_action", "Run Android global action", JSONObject().put("action", str("home, back, recents, notifications, or quick_settings")), listOf("action")))
-            .put(fn("drag_map_pin", "Pan the map to reposition the pin", JSONObject().put("dx", str("Horizontal pixels")).put("dy", str("Vertical pixels")), listOf("dx", "dy")))
-            .put(fn("type_text", "Type text into the focused input field", JSONObject().put("text", str("Text")), listOf("text")))
-            .put(fn("submit_search", "Press keyboard Enter or Search key", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("go_back", "Press Android Back button", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("swipe_up", "Swipe up to scroll or advance video", JSONObject().put("direction", str("up")), listOf("direction")))
-            .put(fn("wait_and_read_screen", "Wait 1-5 seconds then read the screen", JSONObject().put("seconds", str("2")), listOf("seconds")))
-            .put(fn("remember_fact", "Save user preference, contact, or habit", JSONObject().put("fact", str("Fact")), listOf("fact")))
-            .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
+            canvas.drawCircle(cx, cy, baseRadius * 1.55f, auraPaint)
+            val baseCenterY = (cy + baseRadius * 1.38f).coerceAtMost(height * 0.87f)
+            val baseRx = baseRadius * 0.94f
+            val baseRy = baseRadius * 0.21f
+            beamPaint.shader = RadialGradient(
+                cx,
+                baseCenterY,
+                baseRadius * 0.95f,
+                intArrayOf(
+                    Color.argb(235, 255, 236, 168),
+                    Color.argb(125, goldR, goldG, goldB),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.35f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            ovalRect.set(cx - baseRadius * 0.28f, cy + baseRadius * 0.55f, cx + baseRadius * 0.28f, baseCenterY + 12f)
+            canvas.drawOval(ovalRect, beamPaint)
+            val ringScales = floatArrayOf(1.00f, 0.84f, 0.66f, 0.48f, 0.28f)
+            for (idx in ringScales.indices) {
+                val s = ringScales[idx]
+                val rx = baseRx * s
+                val ry = baseRy * s
+                ovalRect.set(cx - rx, baseCenterY - ry, cx + rx, baseCenterY + ry)
+                arcPaint.strokeWidth = if (idx % 2 == 0) 3.4f else 2.0f
+                arcPaint.color = Color.argb(220 - idx * 18, goldR, goldG, goldB)
+                val dir = if (idx % 2 == 0) 1f else -1.5f
+                for (seg in 0 until 3) {
+                    canvas.drawArc(ovalRect, ringAngle * dir + seg * 120f, 92f, false, arcPaint)
+                }
+            }
+            nodePaint.color = Color.argb(245, 255, 246, 205)
+            centerPinRect.set(
+                cx - baseRx * 0.14f,
+                baseCenterY - baseRy * 0.26f,
+                cx + baseRx * 0.14f,
+                baseCenterY + baseRy * 0.26f
+            )
+            canvas.drawOval(centerPinRect, nodePaint)
+            val cosY = Math.cos(yaw.toDouble()).toFloat()
+            val sinY = Math.sin(yaw.toDouble()).toFloat()
+            val cosX = Math.cos(pitch.toDouble()).toFloat()
+            val sinX = Math.sin(pitch.toDouble()).toFloat()
+            projected.clear()
+            for (n in nodes) {
+                projected.add(project3D(n.x, n.y, n.z, cx, cy, baseRadius, cosY, sinY, cosX, sinX))
+            }
+            for ((a, b) in edges) {
+                val pa = projected[a]
+                val pb = projected[b]
+                val avgDepth = (pa.depth + pb.depth) * 0.5f
+                val alpha = (42 + avgDepth * 190).toInt().coerceIn(35, 235)
+                edgePaint.strokeWidth = 1.0f + avgDepth * 2.1f
+                edgePaint.color = if (avgDepth > 0.58f) {
+                    Color.argb(alpha, goldR, goldG, goldB)
+                } else {
+                    Color.argb(alpha, deepR, deepG, deepB)
+                }
+                canvas.drawLine(pa.sx, pa.sy, pb.sx, pb.sy, edgePaint)
+            }
+            for (p in projected) {
+                val r = 1.8f + p.depth * 3.8f
+                val alpha = (80 + p.depth * 175).toInt().coerceIn(75, 255)
+                nodePaint.color = if (p.depth > 0.72f) {
+                    Color.argb(alpha, 255, 244, 210)
+                } else {
+                    Color.argb(alpha, goldR, goldG, goldB)
+                }
+                canvas.drawCircle(p.sx, p.sy, r, nodePaint)
+            }
+            val outerFrameR = baseRadius * 0.64f
+            ovalRect.set(cx - outerFrameR, cy - outerFrameR, cx + outerFrameR, cy + outerFrameR)
+            arcPaint.strokeWidth = 4.0f
+            arcPaint.color = Color.argb(235, goldR, goldG, goldB)
+            for (s in 0 until 6) {
+                canvas.drawArc(ovalRect, ringAngle * 0.9f + s * 60f, 44f, false, arcPaint)
+            }
+            val starSpin = Math.toRadians((ringAngle * 1.15f).toDouble()) - Math.PI / 2.0
+            val tipFlare = Color.argb(245, 255, 245, 200)
+            drawTriangle3D(
+                canvas, 0.56f, starSpin, 0.06f, cx, cy, baseRadius,
+                cosY, sinY, cosX, sinX, 4.2f, Color.argb(245, 255, 212, 96), tipFlare
+            )
+            drawTriangle3D(
+                canvas, 0.56f, starSpin + Math.PI, -0.06f, cx, cy, baseRadius,
+                cosY, sinY, cosX, sinX, 4.2f, Color.argb(240, goldR, goldG, goldB), tipFlare
+            )
+            val nestedSpin = -Math.toRadians((ringAngle * 1.6f).toDouble()) - Math.PI / 2.0
+            drawTriangle3D(
+                canvas, 0.39f, nestedSpin, 0.03f, cx, cy, baseRadius,
+                cosY, sinY, cosX, sinX, 2.3f, Color.argb(210, deepR, deepG, deepB), null
+            )
+            drawTriangle3D(
+                canvas, 0.39f, nestedSpin + Math.PI, -0.03f, cx, cy, baseRadius,
+                cosY, sinY, cosX, sinX, 2.3f, Color.argb(215, 255, 224, 130), null
+            )
+            coreGlowPaint.shader = RadialGradient(
+                cx,
+                cy,
+                baseRadius * 0.25f,
+                intArrayOf(
+                    Color.argb(245, 255, 248, 210),
+                    Color.argb(225, goldR, goldG, goldB),
+                    Color.argb(90, deepR, deepG, deepB),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.42f, 0.72f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, baseRadius * 0.25f, coreGlowPaint)
+            arcPaint.strokeWidth = 3.2f
+            arcPaint.color = Color.argb(245, 255, 232, 145)
+            canvas.drawCircle(cx, cy, baseRadius * 0.145f, arcPaint)
+            nodePaint.color = Color.argb(245, 38, 12, 2)
+            canvas.drawCircle(cx, cy, baseRadius * 0.052f, nodePaint)
+            nodePaint.color = Color.argb(255, 255, 210, 85)
+            canvas.drawCircle(cx, cy, baseRadius * 0.018f, nodePaint)
+            yaw += if (responding) 0.042f else 0.019f
+            pitch = 0.24f + Math.sin((yaw * 0.55f).toDouble()).toFloat() * 0.14f
+            ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
+            pulsePhase += if (responding) 0.15f else 0.06f
+            postInvalidateOnAnimation()
+        }
     }
 
-    // WebSocket I/O & server messages
+    private lateinit var windowManager: WindowManager
+    private var hudOverlayView: UltronTopHudView? = null
+    private var hudLayoutParams: WindowManager.LayoutParams? = null
+    private var snapAnimator: ValueAnimator? = null
+    private var isCompactOverlay = false
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var mediaSession: MediaSession? = null
+    private var liveClient: GeminiLiveClient? = null
+    private var micJob: Job? = null
+    private var audioTrack: AudioTrack? = null
+    private val turnPcmLock = Any()
+    private val turnPcm = ByteArrayOutputStream()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    private fun handleServerMessage(raw: String) {
-        val json = try {
-            JSONObject(raw)
-        } catch (ignored: Exception) {
+    @Volatile
+    private var isDestroying = false
+    @Volatile
+    private var liveSessionActive = false
+    @Volatile
+    private var liveConnected = false
+    @Volatile
+    private var continuousConversation = false
+    @Volatile
+    private var isSleeping = false
+    @Volatile
+    private var isStandby = false
+    @Volatile
+    private var returnToStandbyAfterTurn = false
+    @Volatile
+    private var modelSpeaking = false
+    @Volatile
+    private var btScoRouted = false
+    @Volatile
+    private var lastAudioChunkAt = 0L
+    @Volatile
+    private var lastLiveErrorToastAt = 0L
+    @Volatile
+    private var consecutiveCloseCount = 0
+    @Volatile
+    private var pendingSinglePressAt = 0L
+    @Volatile
+    private var pendingSinglePressRunnable: Runnable? = null
+
+    // --- Lifecycle ---
+
+    override fun onCreate() {
+        super.onCreate()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            stopSelf()
             return
         }
-        val serverContent = json.optJSONObject("serverContent")
-        if (serverContent != null) {
-            serverContent.optJSONObject("inputTranscription")
-                ?.optString("text")
-                ?.takeIf { it.isNotBlank() }
-                ?.let { transcript ->
-                    val alreadyDecided = synchronized(turnLock) { turnDecided }
-                    if (!alreadyDecided) {
-                        val wake = ConversationManager.getWakeWord(context)
-                        if (ConversationManager.isStealthOffCommand(transcript, wake)) {
-                            stealthTurn = false
-                        } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
-                            stealthTurn = true
+        isDestroying = false
+        isRunning = true
+        isStandby = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+            .getBoolean(KEY_IS_STANDBY, false)
+        continuousConversation = false
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyAssistant::Wake").apply {
+                acquire(3600000L)
+            }
+        } catch (ignored: Exception) {
+        }
+        createNotificationChannel()
+        val wakeWord = ConversationManager.getWakeWord(this)
+        val initialText = if (isStandby) {
+            "Silent mode — say $wakeWord to resume"
+        } else {
+            "Say $wakeWord once for continuous chat"
+        }
+        val notif = buildNotification(initialText)
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (ignored: Exception) {
+            stopSelf()
+            return
+        }
+        setupTopHudOverlay()
+        setHudMode(HudMode.HIDDEN)
+        setupHeadsetMediaSession()
+        syncMediaSessionWithPlayback()
+        mainHandler.postDelayed({ listenForWakeWord() }, 300L)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            Intent.ACTION_MEDIA_BUTTON -> {
+                handleHeadsetKeyIntent(intent)
+            }
+            ACTION_TOGGLE_STANDBY -> {
+                if (isStandby) exitStandbyMode(startLiveNow = false) else enterStandbyMode()
+            }
+            ACTION_TOGGLE_SLEEP -> {
+                if (isSleeping) exitSleepMode(startLiveNow = false) else enterSleepMode()
+            }
+            ACTION_START_LIVE -> {
+                if (liveSessionActive) {
+                    enterStandbyMode()
+                } else {
+                    isStandby = false
+                    saveStandbyState(false)
+                    exitSleepMode(startLiveNow = true)
+                }
+            }
+            ACTION_INCOMING_MESSAGE -> {
+                if (isSleeping || isStandby) return START_NOT_STICKY
+                val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty().trim()
+                val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty().trim()
+                val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().trim().ifEmpty { "Messenger" }
+                if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
+                    val prompt = if (StyleMemoryStore.isAutoReplyEnabled(this)) {
+                        "New $appName message from $sender: $msg. Call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content. Do not speak or announce the sent reply."
+                    } else {
+                        "Announce this new $appName message from $sender: $msg, and ask if I want to reply."
+                    }
+                    if (liveSessionActive) {
+                        liveClient?.sendClientText(prompt)
+                    } else {
+                        startLiveSession(prompt)
+                    }
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isDestroying = true
+        isRunning = false
+        snapAnimator?.cancel()
+        snapAnimator = null
+        pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSinglePressRunnable = null
+        pendingSinglePressAt = 0L
+        mainHandler.removeCallbacksAndMessages(null)
+        setHudMode(HudMode.HIDDEN)
+        stopLiveSession()
+        routeBluetoothMic(false)
+        releaseDuckFocus()
+        try {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        } catch (ignored: Exception) {
+        }
+        mediaSession = null
+        serviceScope.cancel()
+        releaseSpeechRecognizer()
+        try {
+            hudOverlayView?.let { windowManager.removeView(it) }
+        } catch (ignored: Exception) {
+        }
+        hudOverlayView = null
+        hudLayoutParams = null
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (ignored: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    // --- Notification & State Helpers ---
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Assistant Voice", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+    }
+
+    private fun buildNotification(status: String): Notification {
+        val stopPending = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val standbyPending = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_TOGGLE_STANDBY },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val sleepPending = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, FloatingAssistantService::class.java).apply { action = ACTION_TOGGLE_SLEEP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return b.setContentTitle("Maple Ultron HUD")
+            .setContentText(status)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .addAction(android.R.drawable.ic_lock_silent_mode, if (isStandby) "Active" else "Standby", standbyPending)
+            .addAction(android.R.drawable.ic_lock_idle_alarm, if (isSleeping) "Wake" else "Sleep", sleepPending)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
+            .build()
+    }
+
+    private fun refreshNotification() {
+        val wakeWord = ConversationManager.getWakeWord(this)
+        val status = when {
+            isSleeping -> "Sleeping — tap Wake in notification"
+            isStandby -> "Silent mode — say $wakeWord to resume"
+            continuousConversation -> "Continuous chat active (say quiet to silence)"
+            else -> "Say $wakeWord once for continuous chat"
+        }
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(status))
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun saveStandbyState(enabled: Boolean) {
+        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_IS_STANDBY, enabled)
+            .apply()
+    }
+
+    private fun getHomeLauncherPackage(): String {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        return resolved?.activityInfo?.packageName.orEmpty()
+    }
+
+    private fun isOtherAppOpen(): Boolean {
+        val activePkg = AssistantAccessibilityService.instance
+            ?.rootInActiveWindow
+            ?.packageName
+            ?.toString()
+            .orEmpty()
+        if (activePkg.isEmpty() || activePkg == packageName || activePkg == getHomeLauncherPackage()) {
+            return false
+        }
+        return true
+    }
+
+    private fun resolveGeminiApiKey(): String {
+        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val primaryUrl = prefs.getString("base_url", "").orEmpty()
+        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
+        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
+            return primaryKey
+        }
+        val poolMatch = ApiPoolManager.getAllEndpoints(this)
+            .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
+        return poolMatch?.apiKey ?: primaryKey
+    }
+
+    private fun wakeScreenIfOff() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (!pm.isInteractive) {
+                @Suppress("DEPRECATION")
+                pm.newWakeLock(
+                    PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                    "MyAssistant::ScreenWake"
+                ).acquire(5000L)
+            }
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun dpToPx(dp: Float): Int {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics).toInt()
+    }
+
+    // --- Overlay & Bubble HUD ---
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupTopHudOverlay() {
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = 0
+        }
+        val view = UltronTopHudView(this).apply {
+            visibility = View.GONE
+        }
+        var initX = 0
+        var initY = 0
+        var touchX = 0f
+        var touchY = 0f
+        var moved = false
+        val touchSlop = dpToPx(8f)
+        view.setOnTouchListener { _, event ->
+            if (!isCompactOverlay) return@setOnTouchListener false
+            val lp = hudLayoutParams ?: return@setOnTouchListener false
+            val dm = resources.displayMetrics
+            val bubblePx = dpToPx(BUBBLE_SIZE_DP)
+            val marginPx = dpToPx(BUBBLE_EDGE_MARGIN_DP)
+            val minY = dpToPx(44f)
+            val maxY = (dm.heightPixels - bubblePx - dpToPx(72f)).coerceAtLeast(minY)
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    initX = lp.x
+                    initY = lp.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        moved = true
+                    }
+                    if (moved) {
+                        lp.x = (initX + dx).coerceIn(0, (dm.widthPixels - bubblePx).coerceAtLeast(0))
+                        lp.y = (initY + dy).coerceIn(minY, maxY)
+                        try {
+                            windowManager.updateViewLayout(view, lp)
+                        } catch (ignored: Exception) {
                         }
-                        var ownerOk = true
-                        if (VoiceProfileManager.isVoiceLockEnabled(context)) {
-                            val pcm = takeTurnPcm()
-                            ownerOk = pcm.isNotEmpty() &&
-                                VoiceProfileManager.verifyPcmSync(context, pcm, transcript).verified
-                        }
-                        var callsToRun: List<JSONArray> = emptyList()
-                        val buffered = synchronized(turnLock) {
-                            turnOwnerRejected = !ownerOk
-                            turnDecided = true
-                            if (ownerOk) {
-                                callsToRun = ArrayList(pendingToolCalls)
-                            }
-                            pendingToolCalls.clear()
-                            val audio = pendingAudio.toByteArray()
-                            val text = pendingText.toString()
-                            pendingAudio.reset()
-                            pendingText.setLength(0)
-                            Pair(audio, text)
-                        }
-                        if (!ownerOk) {
-                            // Not the owner's voice: drop this turn and its tool calls.
-                            buffered.first.fill(0)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved) {
+                        val dockRight = (lp.x + bubblePx / 2) >= dm.widthPixels / 2
+                        val targetX = if (dockRight) {
+                            (dm.widthPixels - bubblePx - marginPx).coerceAtLeast(marginPx)
                         } else {
-                            if (stealthTurn) {
-                                buffered.first.fill(0)
-                            } else {
-                                if (buffered.first.isNotEmpty()) onAudioPcm24k(buffered.first)
-                                if (buffered.second.isNotEmpty()) {
-                                    ChatUiBridge.addAssistant(
-                                        buffered.second,
-                                        links = RichMediaHelper.extractLinksFromReply("", buffered.second)
-                                    )
-                                    onTranscript(buffered.second)
-                                }
-                                ChatUiBridge.addUser(transcript)
+                            marginPx
+                        }
+                        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+                            .edit()
+                            .putBoolean(KEY_BUBBLE_RIGHT, dockRight)
+                            .putFloat(KEY_BUBBLE_Y_DP, lp.y / dm.density)
+                            .apply()
+                        snapBubbleToX(view, lp, targetX)
+                    } else {
+                        if (liveSessionActive) {
+                            enterStandbyMode()
+                        } else {
+                            startLiveSession("")
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> true
+                else -> false
+            }
+        }
+        try {
+            windowManager.addView(view, params)
+            hudOverlayView = view
+            hudLayoutParams = params
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun snapBubbleToX(view: View, lp: WindowManager.LayoutParams, targetX: Int) {
+        snapAnimator?.cancel()
+        snapAnimator = ValueAnimator.ofInt(lp.x, targetX).apply {
+            duration = 260L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                lp.x = anim.animatedValue as Int
+                try {
+                    if (view.isAttachedToWindow) {
+                        windowManager.updateViewLayout(view, lp)
+                    }
+                } catch (ignored: Exception) {
+                }
+            }
+            start()
+        }
+    }
+
+    private fun setHudMode(mode: HudMode, detail: String = "") {
+        val effectiveMode = if (isStandby || isSleeping || isDestroying) HudMode.HIDDEN else mode
+        ChatUiBridge.setResponding(effectiveMode != HudMode.HIDDEN && effectiveMode != HudMode.STEALTH)
+        mainHandler.post {
+            if (isDestroying) return@post
+            val view = hudOverlayView ?: return@post
+            val params = hudLayoutParams
+            val compact = isOtherAppOpen()
+            if (effectiveMode != HudMode.HIDDEN && params != null) {
+                val switchingLayout = (isCompactOverlay != compact) ||
+                    (compact && params.gravity != (Gravity.TOP or Gravity.START)) ||
+                    (!compact && params.width != WindowManager.LayoutParams.MATCH_PARENT)
+                if (switchingLayout) {
+                    snapAnimator?.cancel()
+                    isCompactOverlay = compact
+                    if (compact) {
+                        val dm = resources.displayMetrics
+                        val bubblePx = dpToPx(BUBBLE_SIZE_DP)
+                        val marginPx = dpToPx(BUBBLE_EDGE_MARGIN_DP)
+                        val prefs = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+                        val dockRight = prefs.getBoolean(KEY_BUBBLE_RIGHT, true)
+                        val savedYDp = prefs.getFloat(KEY_BUBBLE_Y_DP, 130f)
+                        val minY = dpToPx(44f)
+                        val maxY = (dm.heightPixels - bubblePx - dpToPx(72f)).coerceAtLeast(minY)
+                        params.width = bubblePx
+                        params.height = bubblePx
+                        params.gravity = Gravity.TOP or Gravity.START
+                        params.x = if (dockRight) {
+                            (dm.widthPixels - bubblePx - marginPx).coerceAtLeast(marginPx)
+                        } else {
+                            marginPx
+                        }
+                        params.y = dpToPx(savedYDp).coerceIn(minY, maxY)
+                        params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                    } else {
+                        params.width = WindowManager.LayoutParams.MATCH_PARENT
+                        params.height = WindowManager.LayoutParams.MATCH_PARENT
+                        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                        params.x = 0
+                        params.y = 0
+                        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    }
+                    try {
+                        if (view.isAttachedToWindow) {
+                            windowManager.updateViewLayout(view, params)
+                        }
+                    } catch (ignored: Exception) {
+                    }
+                }
+            } else if (effectiveMode == HudMode.HIDDEN && params != null) {
+                isCompactOverlay = false
+                if ((params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                    params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    try {
+                        if (view.isAttachedToWindow) {
+                            windowManager.updateViewLayout(view, params)
+                        }
+                    } catch (ignored: Exception) {
+                    }
+                }
+            }
+            view.setState(effectiveMode, compact)
+        }
+    }
+
+    // --- Modes (Standby & Sleep) ---
+
+    private fun isStandbyCommand(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        val phrases = listOf(
+            "silent mode", "quiet mode", "standby mode",
+            "enter standby", "go on standby", "go quiet",
+            "be quiet", "stay silent", "tahimik muna", "tahimik"
+        )
+        return lower == "quiet" || lower == "silent" || lower == "standby" ||
+            phrases.any { lower.contains(it) }
+    }
+
+    private fun enterStandbyMode() {
+        isStandby = true
+        isSleeping = false
+        continuousConversation = false
+        returnToStandbyAfterTurn = false
+        saveStandbyState(true)
+        if (liveSessionActive) {
+            stopLiveSession(unexpectedClose = false)
+        }
+        AIAvatar.setState("idle")
+        setHudMode(HudMode.HIDDEN)
+        refreshNotification()
+        mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+    }
+
+    private fun exitStandbyMode(startLiveNow: Boolean = false, initialPrompt: String = "", stealth: Boolean = false) {
+        isStandby = false
+        continuousConversation = true
+        saveStandbyState(false)
+        refreshNotification()
+        if (startLiveNow) {
+            startLiveSession(initialPrompt, stealth)
+        } else {
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+        }
+    }
+
+    private fun isSleepCommand(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        val phrases = listOf(
+            "go to sleep", "sleep mode", "maple sleep", "enter sleep",
+            "take a nap", "tulog ka muna", "matulog ka"
+        )
+        return lower == "sleep" || lower == "tulog" || phrases.any { lower.contains(it) }
+    }
+
+    private fun isWakeFromSleepCommand(candidates: List<String>, wake: String): Boolean {
+        val wakePhrases = listOf("wake up", "gising", "resume maple", "exit sleep")
+        return candidates.any { raw ->
+            val lower = raw.trim().lowercase()
+            wakePhrases.any { lower.contains(it) } &&
+                (lower.contains(wake.lowercase()) || lower.contains("maple") || lower.contains("mapel"))
+        }
+    }
+
+    private fun enterSleepMode() {
+        isSleeping = true
+        isStandby = false
+        continuousConversation = false
+        returnToStandbyAfterTurn = false
+        saveStandbyState(false)
+        if (liveSessionActive) {
+            stopLiveSession(unexpectedClose = false)
+        }
+        AIAvatar.setState("idle")
+        setHudMode(HudMode.HIDDEN)
+        releaseSpeechRecognizer()
+        refreshNotification()
+    }
+
+    private fun exitSleepMode(startLiveNow: Boolean = false) {
+        if (!isSleeping && !startLiveNow) return
+        isSleeping = false
+        refreshNotification()
+        if (startLiveNow) {
+            startLiveSession("")
+        } else {
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+        }
+    }
+
+    // --- Wake Word & Speech Recognition ---
+
+    private fun releaseSpeechRecognizer() {
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (ignored: Exception) {
+        }
+        speechRecognizer = null
+    }
+
+    private fun recreateSpeechRecognizer() {
+        releaseSpeechRecognizer()
+        speechRecognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    private fun matchesWakeWordAccurate(candidates: List<String>, wake: String): String? {
+        val normalizedWake = wake.trim().lowercase()
+        val phoneticAliases = if (normalizedWake == "maple") {
+            listOf("maple", "mapel", "maypel", "mabel", "maipel", "hey maple", "ok maple")
+        } else {
+            listOf(normalizedWake, "hey $normalizedWake", "ok $normalizedWake")
+        }
+        for (item in candidates) {
+            val clean = item.trim()
+            if (clean.isEmpty()) continue
+            val lower = clean.lowercase()
+            if (ConversationManager.containsWakeWord(clean, wake) ||
+                phoneticAliases.any { lower.contains(it) }
+            ) {
+                return clean
+            }
+        }
+        return null
+    }
+
+    private fun listenForWakeWord() {
+        if (!isRunning || isDestroying || liveSessionActive || isSleeping) return
+        syncMediaSessionWithPlayback()
+        AIAvatar.setState(if (isStandby) "idle" else "listening")
+        setHudMode(HudMode.HIDDEN)
+        if (!LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) {
+            mainHandler.postDelayed({ listenForWakeWord() }, 3000L)
+            return
+        }
+        mainHandler.post {
+            if (isDestroying || liveSessionActive || isSleeping) return@post
+            try {
+                if (speechRecognizer == null) recreateSpeechRecognizer()
+                val locale = ConversationManager.getLocale(this@FloatingAssistantService)
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, locale)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                }
+                speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(p: Bundle?) {
+                        if (!liveSessionActive) setHudMode(HudMode.HIDDEN)
+                    }
+                    override fun onBeginningOfSpeech() {}
+                    override fun onPartialResults(partial: Bundle?) {
+                        val list = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                        val wake = ConversationManager.getWakeWord(this@FloatingAssistantService)
+                        val hit = matchesWakeWordAccurate(list, wake)
+                        if (!liveSessionActive && !isSleeping && hit != null) {
+                            if (!isStandby) {
+                                setHudMode(HudMode.LISTENING, "WAKE DETECTED")
                             }
-                            onTranscript(transcript)
-                            for (calls in callsToRun) executeToolCalls(calls)
+                            try {
+                                speechRecognizer?.stopListening()
+                            } catch (ignored: Exception) {
+                            }
+                        }
+                    }
+                    override fun onResults(r: Bundle?) {
+                        val list = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                        handleWakeCandidates(list)
+                    }
+                    override fun onError(e: Int) {
+                        if (isDestroying || liveSessionActive || isSleeping) return
+                        setHudMode(HudMode.HIDDEN)
+                        if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                            e == SpeechRecognizer.ERROR_CLIENT ||
+                            e == SpeechRecognizer.ERROR_AUDIO
+                        ) {
+                            recreateSpeechRecognizer()
+                        }
+                        mainHandler.postDelayed({ listenForWakeWord() }, 320L)
+                    }
+                    override fun onRmsChanged(v: Float) {}
+                    override fun onBufferReceived(b: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onEvent(t: Int, p: Bundle?) {}
+                })
+                speechRecognizer?.startListening(intent)
+            } catch (ignored: Exception) {
+                recreateSpeechRecognizer()
+                mainHandler.postDelayed({ listenForWakeWord() }, 450L)
+            }
+        }
+    }
+
+    private fun handleWakeCandidates(candidates: List<String>) {
+        if (isDestroying || liveSessionActive) return
+        if (candidates.isEmpty()) {
+            listenForWakeWord()
+            return
+        }
+        val first = candidates.first().trim()
+        val trained = ConversationManager.extractTrainedWakeWord(first)
+        if (trained != null) {
+            ConversationManager.setWakeWord(this, trained)
+            listenForWakeWord()
+            return
+        }
+        val wake = ConversationManager.getWakeWord(this)
+        if (isSleeping) {
+            if (isWakeFromSleepCommand(candidates, wake)) {
+                continuousConversation = true
+                exitSleepMode(startLiveNow = true)
+            }
+            return
+        }
+        // Strict silent/quiet mode: ONLY the wake word ("Maple") cancels it
+        if (isStandby) {
+            val wakeHit = matchesWakeWordAccurate(candidates, wake)
+            if (wakeHit == null) {
+                setHudMode(HudMode.HIDDEN)
+                listenForWakeWord()
+                return
+            }
+            serviceScope.launch {
+                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                    this@FloatingAssistantService,
+                    spokenTranscript = wakeHit
+                )
+                if (!isOwner) {
+                    setHudMode(HudMode.HIDDEN)
+                    listenForWakeWord()
+                    return@launch
+                }
+                val remainder = ConversationManager.stripWakeWord(wakeHit, wake)
+                val stealth = ConversationManager.isStealthCommand(wakeHit, wake) &&
+                    !ConversationManager.isStealthOffCommand(wakeHit, wake)
+                returnToStandbyAfterTurn = false
+                exitStandbyMode(startLiveNow = true, initialPrompt = remainder, stealth = stealth)
+            }
+            return
+        }
+        if (candidates.any { isStandbyCommand(it) }) {
+            enterStandbyMode()
+            return
+        }
+        if (isSleepCommand(first)) {
+            enterSleepMode()
+            return
+        }
+        // Continuous conversation: once active, no wake word is required for follow-ups
+        if (continuousConversation) {
+            serviceScope.launch {
+                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                    this@FloatingAssistantService,
+                    spokenTranscript = first
+                )
+                if (!isOwner) {
+                    listenForWakeWord()
+                    return@launch
+                }
+                val cleaned = ConversationManager.stripWakeWord(first, wake).ifBlank { first }
+                val stealth = ConversationManager.isStealthCommand(first, wake) &&
+                    !ConversationManager.isStealthOffCommand(first, wake)
+                startLiveSession(cleaned, stealth)
+            }
+            return
+        }
+        val matched = matchesWakeWordAccurate(candidates, wake)
+        if (matched == null) {
+            listenForWakeWord()
+            return
+        }
+        serviceScope.launch {
+            val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                this@FloatingAssistantService,
+                spokenTranscript = matched
+            )
+            if (!isOwner) {
+                setHudMode(HudMode.HIDDEN)
+                listenForWakeWord()
+                return@launch
+            }
+            continuousConversation = true
+            val remainder = ConversationManager.stripWakeWord(matched, wake)
+            val stealth = ConversationManager.isStealthCommand(matched, wake) &&
+                !ConversationManager.isStealthOffCommand(matched, wake)
+            startLiveSession(remainder, stealth)
+        }
+    }
+
+    // --- Live Session & Audio ---
+
+    private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
+        if (isDestroying || liveSessionActive) return
+        isSleeping = false
+        isStandby = false
+        continuousConversation = true
+        val apiKey = resolveGeminiApiKey()
+        if (!LlmClient.isOnline(this) || apiKey.isBlank()) {
+            setHudMode(HudMode.HIDDEN)
+            mainHandler.postDelayed({ listenForWakeWord() }, 2500L)
+            return
+        }
+        wakeScreenIfOff()
+        liveSessionActive = true
+        liveConnected = false
+        modelSpeaking = false
+        synchronized(turnPcmLock) { turnPcm.reset() }
+        refreshNotification()
+        syncMediaSessionWithPlayback()
+        releaseSpeechRecognizer()
+        AIAvatar.setState("thinking")
+        if (stealth) {
+            setHudMode(HudMode.STEALTH)
+        } else {
+            setHudMode(HudMode.THINKING, "CONNECTING")
+        }
+        requestDuckFocus()
+        routeBluetoothMic(true)
+        initAudioTrack()
+        val client = GeminiLiveClient(
+            context = this,
+            apiKey = apiKey,
+            modelId = GeminiLiveClient.DEFAULT_LIVE_MODEL,
+            onAudioPcm24k = { pcm ->
+                if (liveClient?.isStealthTurn() == true) {
+                    // Stealth mode: never play model voice.
+                } else {
+                    modelSpeaking = true
+                    liveClient?.setAudioPriority(true)
+                    lastAudioChunkAt = System.currentTimeMillis()
+                    val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
+                    val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
+                    hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
+                    AIAvatar.driveFromPcm16(processed)
+                    AIAvatar.setState("responding")
+                    setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
+                    try {
+                        audioTrack?.write(processed, 0, processed.size)
+                    } catch (ignored: Exception) {
+                    }
+                }
+            },
+            onTurnComplete = {
+                serviceScope.launch {
+                    delay(250L)
+                    if (System.currentTimeMillis() - lastAudioChunkAt >= 200L) {
+                        modelSpeaking = false
+                        hudOverlayView?.setAudioLevel(0f)
+                        AIAvatar.setAudioLevel(0f)
+                        liveClient?.setAudioPriority(false)
+                        if (returnToStandbyAfterTurn) {
+                            returnToStandbyAfterTurn = false
+                            enterStandbyMode()
+                        } else if (liveSessionActive) {
+                            AIAvatar.setState("listening")
+                            if (liveClient?.isStealthTurn() == true) {
+                                setHudMode(HudMode.STEALTH)
+                            } else {
+                                setHudMode(HudMode.LISTENING, "READY FOR NEXT COMMAND")
+                            }
+                        } else {
+                            AIAvatar.setState("idle")
+                            setHudMode(HudMode.HIDDEN)
+                        }
+                    }
+                }
+            },
+            onTranscript = { text ->
+                if (isStandbyCommand(text)) {
+                    mainHandler.post { enterStandbyMode() }
+                } else if (isSleepCommand(text)) {
+                    mainHandler.post { enterSleepMode() }
+                } else if (ConversationManager.isStopPhrase(text)) {
+                    mainHandler.post { enterStandbyMode() }
+                } else if (liveSessionActive) {
+                    if (liveClient?.isStealthTurn() == true) {
+                        setHudMode(HudMode.STEALTH)
+                    } else {
+                        setHudMode(
+                            if (modelSpeaking) HudMode.RESPONDING else HudMode.LISTENING,
+                            text
+                        )
+                    }
+                }
+            },
+            onStatus = { status ->
+                mainHandler.post {
+                    if (isDestroying) return@post
+                    if (status == "connected") {
+                        liveConnected = true
+                        consecutiveCloseCount = 0
+                        AIAvatar.setState("listening")
+                        if (liveClient?.isStealthTurn() == true) {
+                            setHudMode(HudMode.STEALTH)
+                        } else {
+                            setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
+                        }
+                        liveClient?.let { active ->
+                            if (micJob == null) startMicStreamLoop(active)
                         }
                     } else {
-                        val rejected = synchronized(turnLock) { turnOwnerRejected }
-                        if (!rejected) {
-                            if (!stealthTurn) ChatUiBridge.addUser(transcript)
-                            onTranscript(transcript)
+                        val wasUnexpected = !liveConnected && liveSessionActive && !isSleeping && !isStandby
+                        if (wasUnexpected) {
+                            consecutiveCloseCount = (consecutiveCloseCount + 1).coerceAtMost(4)
                         }
+                        val now = System.currentTimeMillis()
+                        if (!isStandby && (now - lastLiveErrorToastAt) >= 8000L) {
+                            lastLiveErrorToastAt = now
+                            Toast.makeText(
+                                this@FloatingAssistantService,
+                                "Live: $status",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        stopLiveSession(unexpectedClose = wasUnexpected)
                     }
                 }
-            serverContent.optJSONObject("modelTurn")
-                ?.optJSONArray("parts")
-                ?.let { parts ->
-                    for (i in 0 until parts.length()) {
-                        val part = parts.getJSONObject(i)
-                        part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
-                            val show = synchronized(turnLock) {
-                                when {
-                                    stealthTurn -> false
-                                    turnOwnerRejected -> false
-                                    turnDecided -> true
-                                    else -> {
-                                        pendingText.append(replyText)
-                                        false
-                                    }
-                                }
-                            }
-                            if (show) {
-                                ChatUiBridge.addAssistant(
-                                    replyText,
-                                    links = RichMediaHelper.extractLinksFromReply("", replyText)
-                                )
-                                onTranscript(replyText)
-                            }
-                        }
-                        val inline = part.optJSONObject("inlineData")
-                        if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
-                            pauseFramesForAudio = true
-                            val pcm = Base64.decode(inline.optString("data"), Base64.DEFAULT)
-                            val play = synchronized(turnLock) {
-                                when {
-                                    stealthTurn -> false
-                                    turnOwnerRejected -> false
-                                    turnDecided -> true
-                                    else -> {
-                                        pendingAudio.write(pcm)
-                                        false
-                                    }
-                                }
-                            }
-                            if (play) onAudioPcm24k(pcm)
-                        }
-                    }
+            },
+            takeTurnPcm = {
+                synchronized(turnPcmLock) {
+                    val bytes = turnPcm.toByteArray()
+                    turnPcm.reset()
+                    bytes
                 }
-            serverContent.optJSONObject("outputTranscription")
-                ?.optString("text")
-                ?.takeIf { it.isNotBlank() }
-                ?.let { chunk ->
-                    synchronized(replyLock) { replyBuffer.append(chunk) }
-                }
-            if (serverContent.optBoolean("turnComplete", false)) {
-                val lockOnAtComplete = VoiceProfileManager.isVoiceLockEnabled(context)
-                var rejectedThisTurn = false
-                val flush = synchronized(turnLock) {
-                    val wasDecided = turnDecided
-                    rejectedThisTurn = turnOwnerRejected
-                    val flushUndecided = !wasDecided && !stealthTurn && !lockOnAtComplete
-                    val audio = if (flushUndecided) pendingAudio.toByteArray() else ByteArray(0)
-                    val text = if (flushUndecided) pendingText.toString() else ""
-                    pendingAudio.reset()
-                    pendingText.setLength(0)
-                    pendingToolCalls.clear()
-                    turnDecided = false
-                    turnOwnerRejected = false
-                    Pair(audio, text)
-                }
-                if (flush.first.isNotEmpty()) onAudioPcm24k(flush.first)
-                if (flush.second.isNotEmpty()) {
-                    ChatUiBridge.addAssistant(
-                        flush.second,
-                        links = RichMediaHelper.extractLinksFromReply("", flush.second)
-                    )
-                    onTranscript(flush.second)
-                }
-                val fullReply = synchronized(replyLock) {
-                    val t = replyBuffer.toString().trim()
-                    replyBuffer.setLength(0)
-                    t
-                }
-                if (fullReply.isNotEmpty() && !stealthTurn && !rejectedThisTurn) {
-                    ChatUiBridge.addAssistant(
-                        fullReply,
-                        links = RichMediaHelper.extractLinksFromReply("", fullReply)
-                    )
-                    onTranscript(fullReply)
-                }
-                pauseFramesForAudio = false
-                onTurnComplete()
             }
+        )
+        liveClient = client
+        client.connect(initialPrompt, stealth)
+    }
+
+    private fun stopLiveSession(unexpectedClose: Boolean = false) {
+        val goBackToStandby = returnToStandbyAfterTurn
+        returnToStandbyAfterTurn = false
+        liveSessionActive = false
+        liveConnected = false
+        modelSpeaking = false
+        synchronized(turnPcmLock) { turnPcm.reset() }
+        hudOverlayView?.setAudioLevel(0f)
+        AIAvatar.setAudioLevel(0f)
+        AIAvatar.setState("idle")
+        if (goBackToStandby) {
+            isStandby = true
+            continuousConversation = false
+            saveStandbyState(true)
+            refreshNotification()
         }
-        json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
-            var runNow = true
-            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
-                synchronized(turnLock) {
-                    if (turnOwnerRejected) {
-                        runNow = false
-                    } else if (!turnDecided) {
-                        // Hold tool calls until the speaker is verified for this turn.
-                        pendingToolCalls.add(calls)
-                        runNow = false
-                    }
-                }
+        setHudMode(HudMode.HIDDEN)
+        micJob?.cancel()
+        micJob = null
+        liveClient?.disconnect()
+        liveClient = null
+        releaseAudioTrack()
+        routeBluetoothMic(false)
+        releaseDuckFocus()
+        syncMediaSessionWithPlayback()
+        if (!isSleeping && !isDestroying && isRunning) {
+            val restartDelayMs = if (unexpectedClose) {
+                (1800L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(6000L)
+            } else {
+                500L
             }
-            if (runNow) executeToolCalls(calls)
+            mainHandler.postDelayed({ listenForWakeWord() }, restartDelayMs)
         }
     }
 
-    private fun executeToolCalls(calls: JSONArray) {
-        scope.launch {
-            val responses = JSONArray()
-            for (i in 0 until calls.length()) {
-                val c = calls.getJSONObject(i)
-                val id = c.optString("id")
-                val name = c.getString("name")
-                val args = c.optJSONObject("args")?.toString() ?: "{}"
-                val result = ToolExecutor.executeTool(context, name, args)
-                responses.put(
-                    JSONObject()
-                        .put("id", id)
-                        .put("name", name)
-                        .put("response", JSONObject().put("result", result))
+    private fun initAudioTrack() {
+        releaseAudioTrack()
+        val minBuf = AudioTrack.getMinBufferSize(
+            SPK_RATE,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(SPK_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf * 2)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+            .apply {
+                MaplePersonaStore.applyVoiceToAudioTrack(this, MaplePersonaStore.getVoice(this@FloatingAssistantService))
+                play()
+            }
+    }
+
+    private fun releaseAudioTrack() {
+        try {
+            audioTrack?.stop()
+            audioTrack?.release()
+        } catch (ignored: Exception) {
+        }
+        audioTrack = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startMicStreamLoop(client: GeminiLiveClient) {
+        micJob?.cancel()
+        micJob = serviceScope.launch(Dispatchers.IO) {
+            delay(150L)
+            val minBuf = AudioRecord.getMinBufferSize(
+                MIC_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MIC_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
                 )
+            } catch (ignored: Exception) {
+                return@launch
             }
-            sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
-            AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                if (b64 != null && connected) {
-                    lastFrameSig = computeQuickSignature(b64)
-                    lastFrameLen = b64.length
-                    sendScreenJpegBase64(b64)
+            val buf = ByteArray(3200)
+            try {
+                recorder.startRecording()
+                while (isActive && liveSessionActive && !isDestroying) {
+                    if (!LlmClient.isOnline(this@FloatingAssistantService)) {
+                        mainHandler.post { stopLiveSession() }
+                        break
+                    }
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0 && !modelSpeaking && client.isConnected() && isActive) {
+                        val chunk = buf.copyOf(read)
+                        client.sendPcm16kChunk(chunk)
+                        synchronized(turnPcmLock) {
+                            turnPcm.write(chunk)
+                            if (turnPcm.size() > 192000) {
+                                val all = turnPcm.toByteArray()
+                                turnPcm.reset()
+                                turnPcm.write(all, all.size - 192000, 192000)
+                            }
+                        }
+                    }
+                }
+            } catch (ignored: Exception) {
+            } finally {
+                try {
+                    recorder.stop()
+                } catch (ignored: Exception) {
+                }
+                try {
+                    recorder.release()
+                } catch (ignored: Exception) {
                 }
             }
         }
     }
 
-    private fun readHttpHeaders(inp: InputStream): String {
-        val buf = ByteArrayOutputStream()
-        var state = 0
-        while (true) {
-            val b = inp.read()
-            if (b == -1) break
-            buf.write(b)
-            state = when {
-                b == '\r'.code && (state == 0 || state == 2) -> state + 1
-                b == '\n'.code && (state == 1 || state == 3) -> state + 1
-                else -> 0
-            }
-            if (state == 4) break
+    private fun computePcmRmsLevel(pcm: ByteArray): Float {
+        if (pcm.size < 2) return 0f
+        var sumSq = 0.0
+        var count = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort() / 32768.0
+            sumSq += sample * sample
+            count++
+            i += 4
         }
-        return buf.toString("UTF-8")
+        if (count == 0) return 0f
+        val rms = sqrt(sumSq / count).toFloat()
+        return (rms * 4.2f).coerceIn(0f, 1f)
     }
 
-    private fun readLoop(inp: InputStream) {
-        while (connected) {
-            val b0 = inp.read()
-            val b1 = inp.read()
-            if (b0 == -1 || b1 == -1) break
-            val opcode = b0 and 0x0F
-            var len = (b1 and 0x7F).toLong()
-            if (len == 126L) {
-                len = (((inp.read() and 0xFF) shl 8) or (inp.read() and 0xFF)).toLong()
-            } else if (len == 127L) {
-                len = 0L
-                repeat(8) { len = (len shl 8) or (inp.read() and 0xFF).toLong() }
-            }
-            val payload = ByteArray(len.toInt())
-            var off = 0
-            while (off < payload.size) {
-                val r = inp.read(payload, off, payload.size - off)
-                if (r <= 0) break
-                off += r
-            }
-            if (opcode == 0x8) break
-            if (opcode == 0x1 || opcode == 0x2) {
-                handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
-            }
-        }
-        val wasConnected = connected
-        disconnect()
-        if (wasConnected) onStatus("closed")
+    private fun requestDuckFocus() {
+        // Intentionally do not request audio focus so music plays uninterrupted at full volume.
     }
 
-    private fun sendTextFrame(text: String) {
-        val out = output ?: return
-        val data = text.toByteArray(Charsets.UTF_8)
-        val mask = ByteArray(4).also { SecureRandom().nextBytes(it) }
-        val frame = ByteArrayOutputStream()
-        frame.write(0x81)
+    private fun releaseDuckFocus() {
+        // Nothing to abandon because no audio focus was requested.
+    }
+
+    private fun routeBluetoothMic(enable: Boolean) {
+        // Keep AudioManager in normal A2DP media mode so Bluetooth music stays uninterrupted.
+        btScoRouted = false
+    }
+
+    // --- Headset MediaSession ---
+
+    private fun syncMediaSessionWithPlayback() {
+        try {
+            mediaSession?.isActive = liveSessionActive
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun setupHeadsetMediaSession() {
+        try {
+            val session = MediaSession(this, "MapleHeadsetTrigger")
+            val state = PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or
+                        PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE
+                )
+                .setState(PlaybackState.STATE_PAUSED, 0L, 1.0f)
+                .build()
+            session.setPlaybackState(state)
+            val mediaBtnPending = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, FloatingAssistantService::class.java).apply {
+                    action = Intent.ACTION_MEDIA_BUTTON
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            session.setMediaButtonReceiver(mediaBtnPending)
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    if (!liveSessionActive) {
+                        return false
+                    }
+                    return handleHeadsetKeyIntent(mediaButtonIntent)
+                }
+                override fun onPlay() {
+                    if (liveSessionActive) {
+                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    }
+                }
+                override fun onPause() {
+                    if (liveSessionActive) {
+                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    }
+                }
+            })
+            session.isActive = false
+            mediaSession = session
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun handleHeadsetKeyIntent(intent: Intent): Boolean {
+        if (!liveSessionActive) {
+            return false
+        }
+        val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
+        if (keyEvent == null || keyEvent.action != KeyEvent.ACTION_DOWN || keyEvent.repeatCount > 0) {
+            return false
+        }
+        return when (keyEvent.keyCode) {
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_VOICE_ASSIST -> {
+                registerHeadsetPress(keyEvent.keyCode)
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun registerHeadsetPress(keyCode: Int) {
+        val now = System.currentTimeMillis()
+        if (pendingSinglePressAt > 0L && (now - pendingSinglePressAt) <= DOUBLE_PRESS_WINDOW_MS) {
+            pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingSinglePressRunnable = null
+            pendingSinglePressAt = 0L
+            mainHandler.post {
+                triggerWakeFromHeadsetDoublePress()
+            }
+            return
+        }
+        pendingSinglePressAt = now
+        val forwardSingle = Runnable {
+            pendingSinglePressAt = 0L
+            pendingSinglePressRunnable = null
+            forwardSinglePressToMediaApp(keyCode)
+        }
+        pendingSinglePressRunnable = forwardSingle
+        mainHandler.postDelayed(forwardSingle, DOUBLE_PRESS_WINDOW_MS)
+    }
+
+    private fun triggerWakeFromHeadsetDoublePress() {
         when {
-            data.size <= 125 -> frame.write(0x80 or data.size)
-            data.size <= 65535 -> {
-                frame.write(0x80 or 126)
-                frame.write((data.size shr 8) and 0xFF)
-                frame.write(data.size and 0xFF)
+            isSleeping -> {
+                continuousConversation = true
+                exitSleepMode(startLiveNow = true)
             }
-            else -> {
-                frame.write(0x80 or 127)
-                val l = data.size.toLong()
-                for (shift in 56 downTo 0 step 8) frame.write(((l shr shift) and 0xFF).toInt())
+            isStandby -> {
+                returnToStandbyAfterTurn = false
+                exitStandbyMode(startLiveNow = true)
             }
+            liveSessionActive -> enterStandbyMode()
+            else -> startLiveSession("")
         }
-        frame.write(mask)
-        for (i in data.indices) frame.write(data[i].toInt() xor mask[i % 4].toInt())
-        synchronized(writeLock) {
-            try {
-                out.write(frame.toByteArray())
-                out.flush()
-            } catch (ignored: Exception) {
-                disconnect()
+    }
+
+    private fun forwardSinglePressToMediaApp(keyCode: Int) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val forwardCode = if (keyCode == KeyEvent.KEYCODE_HEADSETHOOK || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            } else {
+                keyCode
             }
+            val now = System.currentTimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, forwardCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, forwardCode, 0))
+        } catch (ignored: Exception) {
         }
     }
 }
