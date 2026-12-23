@@ -64,18 +64,23 @@ class GeminiLiveClient(
     private var frameInFlight = false
     @Volatile
     private var pauseFramesForAudio = false
+    @Volatile
+    private var stealthTurn = false
     private val writeLock = Any()
 
     // Connection & lifecycle
 
     fun isConnected(): Boolean = connected
 
+    fun isStealthTurn(): Boolean = stealthTurn
+
     fun setAudioPriority(speaking: Boolean) {
         pauseFramesForAudio = speaking
     }
 
-    fun connect(initialPrompt: String = "") {
+    fun connect(initialPrompt: String = "", stealth: Boolean = false) {
         if (connected || apiKey.isBlank()) return
+        stealthTurn = stealth && initialPrompt.isNotBlank()
         scope.launch {
             try {
                 val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
@@ -121,7 +126,11 @@ class GeminiLiveClient(
                 }
                 startScreenWatchLoop()
                 if (initialPrompt.isNotBlank()) {
-                    sendClientText(initialPrompt)
+                    if (stealth) {
+                        sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
+                    } else {
+                        sendClientText(initialPrompt)
+                    }
                 }
                 onStatus("connected")
                 readLoop(inp)
@@ -266,6 +275,7 @@ class GeminiLiveClient(
             ""
         }
         val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
+        val wakeWord = ConversationManager.getWakeWord(context)
         val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
         val replyRule = if (autoReplyOn) {
             "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, wait for the user's confirmation. "
@@ -274,6 +284,7 @@ class GeminiLiveClient(
         }
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+            "Stealth mode: if the user starts a command with the wake word \"$wakeWord\" at the very start (for example \"$wakeWord open YouTube\"), run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
             "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
             "For live internet facts, current PHP prices, reviews, or product comparisons, call web_search_and_compare. " +
@@ -352,7 +363,13 @@ class GeminiLiveClient(
                 ?.optString("text")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { transcript ->
-                    ChatUiBridge.addUser(transcript)
+                    val wake = ConversationManager.getWakeWord(context)
+                    if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
+                        stealthTurn = true
+                    }
+                    if (!stealthTurn) {
+                        ChatUiBridge.addUser(transcript)
+                    }
                     onTranscript(transcript)
                 }
             serverContent.optJSONObject("modelTurn")
@@ -360,22 +377,27 @@ class GeminiLiveClient(
                 ?.let { parts ->
                     for (i in 0 until parts.length()) {
                         val part = parts.getJSONObject(i)
-                        part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
-                            ChatUiBridge.addAssistant(
-                                replyText,
-                                links = RichMediaHelper.extractLinksFromReply("", replyText)
-                            )
-                            onTranscript(replyText)
+                        if (!stealthTurn) {
+                            part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
+                                ChatUiBridge.addAssistant(
+                                    replyText,
+                                    links = RichMediaHelper.extractLinksFromReply("", replyText)
+                                )
+                                onTranscript(replyText)
+                            }
                         }
                         val inline = part.optJSONObject("inlineData")
                         if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
                             pauseFramesForAudio = true
-                            onAudioPcm24k(Base64.decode(inline.optString("data"), Base64.DEFAULT))
+                            if (!stealthTurn) {
+                                onAudioPcm24k(Base64.decode(inline.optString("data"), Base64.DEFAULT))
+                            }
                         }
                     }
                 }
             if (serverContent.optBoolean("turnComplete", false)) {
                 pauseFramesForAudio = false
+                stealthTurn = false
                 onTurnComplete()
             }
         }
