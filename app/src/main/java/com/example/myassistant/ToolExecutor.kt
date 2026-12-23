@@ -81,18 +81,40 @@ object ToolExecutor {
                 caption
             }
 
+            "web_search" -> {
+                val query = args.optString("query").trim()
+                if (query.isEmpty()) return "No search query provided."
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("Searching the web...")
+                val (ok, output) = withContext(Dispatchers.IO) {
+                    LlmClient.runGroundedSearch(context, query)
+                }
+                val reply = if (ok) output else "Web search failed: $output"
+                if (!quiet) {
+                    ChatUiBridge.addAssistant(
+                        reply,
+                        links = if (ok) RichMediaHelper.extractLinksFromReply(query, reply) else emptyList()
+                    )
+                    ChatUiBridge.updateStatus("")
+                }
+                reply
+            }
+
             "web_search_and_compare" -> {
                 val query = args.optString("query").trim()
                 if (query.isEmpty()) return "No search query provided."
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("Searching the web...")
                 val (ok, output) = withContext(Dispatchers.IO) {
                     LlmClient.runMultiAgentCompare(context, query)
                 }
-                if (!GeminiLiveClient.isStealthActive()) {
+                if (!quiet) {
                     ChatUiBridge.addUser(query)
                     ChatUiBridge.addAssistant(
                         output,
                         links = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
                     )
+                    ChatUiBridge.updateStatus("")
                 }
                 output
             }
