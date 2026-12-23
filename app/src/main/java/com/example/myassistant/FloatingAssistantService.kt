@@ -507,6 +507,8 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var pendingSinglePressRunnable: Runnable? = null
 
+    // --- Lifecycle ---
+
     override fun onCreate() {
         super.onCreate()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -633,48 +635,7 @@ class FloatingAssistantService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun dpToPx(dp: Float): Int {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics).toInt()
-    }
-
-    private fun computePcmRmsLevel(pcm: ByteArray): Float {
-        if (pcm.size < 2) return 0f
-        var sumSq = 0.0
-        var count = 0
-        var i = 0
-        while (i + 1 < pcm.size) {
-            val lo = pcm[i].toInt() and 0xFF
-            val hi = pcm[i + 1].toInt()
-            val sample = ((hi shl 8) or lo).toShort() / 32768.0
-            sumSq += sample * sample
-            count++
-            i += 4
-        }
-        if (count == 0) return 0f
-        val rms = sqrt(sumSq / count).toFloat()
-        return (rms * 4.2f).coerceIn(0f, 1f)
-    }
-
-    private fun saveStandbyState(enabled: Boolean) {
-        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_IS_STANDBY, enabled)
-            .apply()
-    }
-
-    private fun refreshNotification() {
-        val wakeWord = ConversationManager.getWakeWord(this)
-        val status = when {
-            isSleeping -> "Sleeping — tap Wake in notification"
-            isStandby -> "Silent mode — say $wakeWord to resume"
-            continuousConversation -> "Continuous chat active (say quiet to silence)"
-            else -> "Say $wakeWord once for continuous chat"
-        }
-        try {
-            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(status))
-        } catch (ignored: Exception) {
-        }
-    }
+    // --- Notification & State Helpers ---
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -718,6 +679,27 @@ class FloatingAssistantService : Service() {
             .build()
     }
 
+    private fun refreshNotification() {
+        val wakeWord = ConversationManager.getWakeWord(this)
+        val status = when {
+            isSleeping -> "Sleeping — tap Wake in notification"
+            isStandby -> "Silent mode — say $wakeWord to resume"
+            continuousConversation -> "Continuous chat active (say quiet to silence)"
+            else -> "Say $wakeWord once for continuous chat"
+        }
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(status))
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun saveStandbyState(enabled: Boolean) {
+        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_IS_STANDBY, enabled)
+            .apply()
+    }
+
     private fun getHomeLauncherPackage(): String {
         val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val resolved = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
@@ -736,138 +718,37 @@ class FloatingAssistantService : Service() {
         return true
     }
 
-    private fun syncMediaSessionWithPlayback() {
+    private fun resolveGeminiApiKey(): String {
+        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val primaryUrl = prefs.getString("base_url", "").orEmpty()
+        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
+        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
+            return primaryKey
+        }
+        val poolMatch = ApiPoolManager.getAllEndpoints(this)
+            .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
+        return poolMatch?.apiKey ?: primaryKey
+    }
+
+    private fun wakeScreenIfOff() {
         try {
-            mediaSession?.isActive = liveSessionActive
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            if (!pm.isInteractive) {
+                @Suppress("DEPRECATION")
+                pm.newWakeLock(
+                    PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                    "MyAssistant::ScreenWake"
+                ).acquire(5000L)
+            }
         } catch (ignored: Exception) {
         }
     }
 
-    private fun setupHeadsetMediaSession() {
-        try {
-            val session = MediaSession(this, "MapleHeadsetTrigger")
-            val state = PlaybackState.Builder()
-                .setActions(
-                    PlaybackState.ACTION_PLAY or
-                        PlaybackState.ACTION_PAUSE or
-                        PlaybackState.ACTION_PLAY_PAUSE
-                )
-                .setState(PlaybackState.STATE_PAUSED, 0L, 1.0f)
-                .build()
-            session.setPlaybackState(state)
-            val mediaBtnPending = PendingIntent.getService(
-                this,
-                2,
-                Intent(this, FloatingAssistantService::class.java).apply {
-                    action = Intent.ACTION_MEDIA_BUTTON
-                },
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            session.setMediaButtonReceiver(mediaBtnPending)
-            session.setCallback(object : MediaSession.Callback() {
-                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                    if (!liveSessionActive) {
-                        return false
-                    }
-                    return handleHeadsetKeyIntent(mediaButtonIntent)
-                }
-                override fun onPlay() {
-                    if (liveSessionActive) {
-                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-                    }
-                }
-                override fun onPause() {
-                    if (liveSessionActive) {
-                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-                    }
-                }
-            })
-            session.isActive = false
-            mediaSession = session
-        } catch (ignored: Exception) {
-        }
+    private fun dpToPx(dp: Float): Int {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics).toInt()
     }
 
-    private fun handleHeadsetKeyIntent(intent: Intent): Boolean {
-        if (!liveSessionActive) {
-            return false
-        }
-        val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
-        }
-        if (keyEvent == null || keyEvent.action != KeyEvent.ACTION_DOWN || keyEvent.repeatCount > 0) {
-            return false
-        }
-        return when (keyEvent.keyCode) {
-            KeyEvent.KEYCODE_HEADSETHOOK,
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_PLAY,
-            KeyEvent.KEYCODE_MEDIA_PAUSE,
-            KeyEvent.KEYCODE_VOICE_ASSIST -> {
-                registerHeadsetPress(keyEvent.keyCode)
-                true
-            }
-            else -> false
-        }
-    }
-
-    private fun registerHeadsetPress(keyCode: Int) {
-        val now = System.currentTimeMillis()
-        if (pendingSinglePressAt > 0L && (now - pendingSinglePressAt) <= DOUBLE_PRESS_WINDOW_MS) {
-            pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
-            pendingSinglePressRunnable = null
-            pendingSinglePressAt = 0L
-            mainHandler.post {
-                triggerWakeFromHeadsetDoublePress()
-            }
-            return
-        }
-        pendingSinglePressAt = now
-        val forwardSingle = Runnable {
-            pendingSinglePressAt = 0L
-            pendingSinglePressRunnable = null
-            forwardSinglePressToMediaApp(keyCode)
-        }
-        pendingSinglePressRunnable = forwardSingle
-        mainHandler.postDelayed(forwardSingle, DOUBLE_PRESS_WINDOW_MS)
-    }
-
-    private fun triggerWakeFromHeadsetDoublePress() {
-        when {
-            isSleeping -> {
-                continuousConversation = true
-                exitSleepMode(startLiveNow = true)
-            }
-            isStandby -> {
-                returnToStandbyAfterTurn = false
-                exitStandbyMode(startLiveNow = true)
-            }
-            liveSessionActive -> enterStandbyMode()
-            else -> startLiveSession("")
-        }
-    }
-
-    private fun forwardSinglePressToMediaApp(keyCode: Int) {
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val forwardCode = if (keyCode == KeyEvent.KEYCODE_HEADSETHOOK || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST) {
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
-            } else {
-                keyCode
-            }
-            val now = System.currentTimeMillis()
-            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, forwardCode, 0))
-            am.dispatchMediaKeyEvent(KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, forwardCode, 0))
-        } catch (ignored: Exception) {
-        }
-    }
-
-    private fun routeBluetoothMic(enable: Boolean) {
-        btScoRouted = false
-    }
+    // --- Overlay & Bubble HUD ---
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupTopHudOverlay() {
@@ -1051,58 +932,7 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun releaseSpeechRecognizer() {
-        try {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        } catch (ignored: Exception) {
-        }
-        speechRecognizer = null
-    }
-
-    private fun recreateSpeechRecognizer() {
-        releaseSpeechRecognizer()
-        speechRecognizer = try {
-            SpeechRecognizer.createSpeechRecognizer(this)
-        } catch (ignored: Exception) {
-            null
-        }
-    }
-
-    private fun wakeScreenIfOff() {
-        try {
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            if (!pm.isInteractive) {
-                @Suppress("DEPRECATION")
-                pm.newWakeLock(
-                    PowerManager.FULL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
-                    "MyAssistant::ScreenWake"
-                ).acquire(5000L)
-            }
-        } catch (ignored: Exception) {
-        }
-    }
-
-    private fun resolveGeminiApiKey(): String {
-        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
-        val primaryUrl = prefs.getString("base_url", "").orEmpty()
-        val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
-        if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
-            return primaryKey
-        }
-        val poolMatch = ApiPoolManager.getAllEndpoints(this)
-            .firstOrNull { ep -> ep.baseUrl.contains("googleapis") && ep.apiKey.isNotBlank() }
-        return poolMatch?.apiKey ?: primaryKey
-    }
-
-    private fun requestDuckFocus() {
-        // Intentionally do not request audio focus so music plays uninterrupted at full volume.
-    }
-
-    private fun releaseDuckFocus() {
-        // Nothing to abandon because no audio focus was requested.
-    }
+    // --- Modes (Standby & Sleep) ---
 
     private fun isStandbyCommand(text: String): Boolean {
         val lower = text.trim().lowercase()
@@ -1130,13 +960,13 @@ class FloatingAssistantService : Service() {
         mainHandler.postDelayed({ listenForWakeWord() }, 250L)
     }
 
-    private fun exitStandbyMode(startLiveNow: Boolean = false, initialPrompt: String = "") {
+    private fun exitStandbyMode(startLiveNow: Boolean = false, initialPrompt: String = "", stealth: Boolean = false) {
         isStandby = false
         continuousConversation = true
         saveStandbyState(false)
         refreshNotification()
         if (startLiveNow) {
-            startLiveSession(initialPrompt)
+            startLiveSession(initialPrompt, stealth)
         } else {
             mainHandler.postDelayed({ listenForWakeWord() }, 250L)
         }
@@ -1183,6 +1013,27 @@ class FloatingAssistantService : Service() {
             startLiveSession("")
         } else {
             mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+        }
+    }
+
+    // --- Wake Word & Speech Recognition ---
+
+    private fun releaseSpeechRecognizer() {
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (ignored: Exception) {
+        }
+        speechRecognizer = null
+    }
+
+    private fun recreateSpeechRecognizer() {
+        releaseSpeechRecognizer()
+        speechRecognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (ignored: Exception) {
+            null
         }
     }
 
@@ -1295,6 +1146,7 @@ class FloatingAssistantService : Service() {
             }
             return
         }
+        // Strict silent/quiet mode: ONLY the wake word ("Maple") cancels it
         if (isStandby) {
             val wakeHit = matchesWakeWordAccurate(candidates, wake)
             if (wakeHit == null) {
@@ -1313,8 +1165,9 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val remainder = ConversationManager.stripWakeWord(wakeHit, wake)
+                val stealth = ConversationManager.isStealthCommand(wakeHit, wake)
                 returnToStandbyAfterTurn = false
-                exitStandbyMode(startLiveNow = true, initialPrompt = remainder)
+                exitStandbyMode(startLiveNow = true, initialPrompt = remainder, stealth = stealth)
             }
             return
         }
@@ -1326,6 +1179,7 @@ class FloatingAssistantService : Service() {
             enterSleepMode()
             return
         }
+        // Continuous conversation: once active, no wake word is required for follow-ups
         if (continuousConversation) {
             serviceScope.launch {
                 val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
@@ -1337,7 +1191,8 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val cleaned = ConversationManager.stripWakeWord(first, wake).ifBlank { first }
-                startLiveSession(cleaned)
+                val stealth = ConversationManager.isStealthCommand(first, wake)
+                startLiveSession(cleaned, stealth)
             }
             return
         }
@@ -1358,11 +1213,14 @@ class FloatingAssistantService : Service() {
             }
             continuousConversation = true
             val remainder = ConversationManager.stripWakeWord(matched, wake)
-            startLiveSession(remainder)
+            val stealth = ConversationManager.isStealthCommand(matched, wake)
+            startLiveSession(remainder, stealth)
         }
     }
 
-    private fun startLiveSession(initialPrompt: String) {
+    // --- Live Session & Audio ---
+
+    private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
         if (isDestroying || liveSessionActive) return
         isSleeping = false
         isStandby = false
@@ -1381,7 +1239,11 @@ class FloatingAssistantService : Service() {
         syncMediaSessionWithPlayback()
         releaseSpeechRecognizer()
         AIAvatar.setState("thinking")
-        setHudMode(HudMode.THINKING, "CONNECTING")
+        if (stealth) {
+            setHudMode(HudMode.HIDDEN)
+        } else {
+            setHudMode(HudMode.THINKING, "CONNECTING")
+        }
         requestDuckFocus()
         routeBluetoothMic(true)
         initAudioTrack()
@@ -1433,10 +1295,15 @@ class FloatingAssistantService : Service() {
                 } else if (ConversationManager.isStopPhrase(text)) {
                     mainHandler.post { enterStandbyMode() }
                 } else if (liveSessionActive) {
-                    setHudMode(
-                        if (modelSpeaking) HudMode.RESPONDING else HudMode.LISTENING,
-                        text
-                    )
+                    val wake = ConversationManager.getWakeWord(this@FloatingAssistantService)
+                    if (ConversationManager.hasLeadingWakeWord(text, wake)) {
+                        setHudMode(HudMode.HIDDEN)
+                    } else {
+                        setHudMode(
+                            if (modelSpeaking) HudMode.RESPONDING else HudMode.LISTENING,
+                            text
+                        )
+                    }
                 }
             },
             onStatus = { status ->
@@ -1446,7 +1313,11 @@ class FloatingAssistantService : Service() {
                         liveConnected = true
                         consecutiveCloseCount = 0
                         AIAvatar.setState("listening")
-                        setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
+                        if (liveClient?.isStealthTurn() == true) {
+                            setHudMode(HudMode.HIDDEN)
+                        } else {
+                            setHudMode(HudMode.LISTENING, "SPEAK COMMAND")
+                        }
                         liveClient?.let { active ->
                             if (micJob == null) startMicStreamLoop(active)
                         }
@@ -1470,7 +1341,41 @@ class FloatingAssistantService : Service() {
             }
         )
         liveClient = client
-        client.connect(initialPrompt)
+        client.connect(initialPrompt, stealth)
+    }
+
+    private fun stopLiveSession(unexpectedClose: Boolean = false) {
+        val goBackToStandby = returnToStandbyAfterTurn
+        returnToStandbyAfterTurn = false
+        liveSessionActive = false
+        liveConnected = false
+        modelSpeaking = false
+        hudOverlayView?.setAudioLevel(0f)
+        AIAvatar.setAudioLevel(0f)
+        AIAvatar.setState("idle")
+        if (goBackToStandby) {
+            isStandby = true
+            continuousConversation = false
+            saveStandbyState(true)
+            refreshNotification()
+        }
+        setHudMode(HudMode.HIDDEN)
+        micJob?.cancel()
+        micJob = null
+        liveClient?.disconnect()
+        liveClient = null
+        releaseAudioTrack()
+        routeBluetoothMic(false)
+        releaseDuckFocus()
+        syncMediaSessionWithPlayback()
+        if (!isSleeping && !isDestroying && isRunning) {
+            val restartDelayMs = if (unexpectedClose) {
+                (1800L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(6000L)
+            } else {
+                500L
+            }
+            mainHandler.postDelayed({ listenForWakeWord() }, restartDelayMs)
+        }
     }
 
     private fun initAudioTrack() {
@@ -1560,37 +1465,165 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun stopLiveSession(unexpectedClose: Boolean = false) {
-        val goBackToStandby = returnToStandbyAfterTurn
-        returnToStandbyAfterTurn = false
-        liveSessionActive = false
-        liveConnected = false
-        modelSpeaking = false
-        hudOverlayView?.setAudioLevel(0f)
-        AIAvatar.setAudioLevel(0f)
-        AIAvatar.setState("idle")
-        if (goBackToStandby) {
-            isStandby = true
-            continuousConversation = false
-            saveStandbyState(true)
-            refreshNotification()
+    private fun computePcmRmsLevel(pcm: ByteArray): Float {
+        if (pcm.size < 2) return 0f
+        var sumSq = 0.0
+        var count = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort() / 32768.0
+            sumSq += sample * sample
+            count++
+            i += 4
         }
-        setHudMode(HudMode.HIDDEN)
-        micJob?.cancel()
-        micJob = null
-        liveClient?.disconnect()
-        liveClient = null
-        releaseAudioTrack()
-        routeBluetoothMic(false)
-        releaseDuckFocus()
-        syncMediaSessionWithPlayback()
-        if (!isSleeping && !isDestroying && isRunning) {
-            val restartDelayMs = if (unexpectedClose) {
-                (1800L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(6000L)
-            } else {
-                500L
+        if (count == 0) return 0f
+        val rms = sqrt(sumSq / count).toFloat()
+        return (rms * 4.2f).coerceIn(0f, 1f)
+    }
+
+    private fun requestDuckFocus() {
+        // Intentionally do not request audio focus so music plays uninterrupted at full volume.
+    }
+
+    private fun releaseDuckFocus() {
+        // Nothing to abandon because no audio focus was requested.
+    }
+
+    private fun routeBluetoothMic(enable: Boolean) {
+        // Keep AudioManager in normal A2DP media mode so Bluetooth music stays uninterrupted.
+        btScoRouted = false
+    }
+
+    // --- Headset MediaSession ---
+
+    private fun syncMediaSessionWithPlayback() {
+        try {
+            mediaSession?.isActive = liveSessionActive
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun setupHeadsetMediaSession() {
+        try {
+            val session = MediaSession(this, "MapleHeadsetTrigger")
+            val state = PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or
+                        PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE
+                )
+                .setState(PlaybackState.STATE_PAUSED, 0L, 1.0f)
+                .build()
+            session.setPlaybackState(state)
+            val mediaBtnPending = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, FloatingAssistantService::class.java).apply {
+                    action = Intent.ACTION_MEDIA_BUTTON
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            session.setMediaButtonReceiver(mediaBtnPending)
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    if (!liveSessionActive) {
+                        return false
+                    }
+                    return handleHeadsetKeyIntent(mediaButtonIntent)
+                }
+                override fun onPlay() {
+                    if (liveSessionActive) {
+                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    }
+                }
+                override fun onPause() {
+                    if (liveSessionActive) {
+                        registerHeadsetPress(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    }
+                }
+            })
+            session.isActive = false
+            mediaSession = session
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun handleHeadsetKeyIntent(intent: Intent): Boolean {
+        if (!liveSessionActive) {
+            return false
+        }
+        val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
+        if (keyEvent == null || keyEvent.action != KeyEvent.ACTION_DOWN || keyEvent.repeatCount > 0) {
+            return false
+        }
+        return when (keyEvent.keyCode) {
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_VOICE_ASSIST -> {
+                registerHeadsetPress(keyEvent.keyCode)
+                true
             }
-            mainHandler.postDelayed({ listenForWakeWord() }, restartDelayMs)
+            else -> false
+        }
+    }
+
+    private fun registerHeadsetPress(keyCode: Int) {
+        val now = System.currentTimeMillis()
+        if (pendingSinglePressAt > 0L && (now - pendingSinglePressAt) <= DOUBLE_PRESS_WINDOW_MS) {
+            pendingSinglePressRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingSinglePressRunnable = null
+            pendingSinglePressAt = 0L
+            mainHandler.post {
+                triggerWakeFromHeadsetDoublePress()
+            }
+            return
+        }
+        pendingSinglePressAt = now
+        val forwardSingle = Runnable {
+            pendingSinglePressAt = 0L
+            pendingSinglePressRunnable = null
+            forwardSinglePressToMediaApp(keyCode)
+        }
+        pendingSinglePressRunnable = forwardSingle
+        mainHandler.postDelayed(forwardSingle, DOUBLE_PRESS_WINDOW_MS)
+    }
+
+    private fun triggerWakeFromHeadsetDoublePress() {
+        when {
+            isSleeping -> {
+                continuousConversation = true
+                exitSleepMode(startLiveNow = true)
+            }
+            isStandby -> {
+                returnToStandbyAfterTurn = false
+                exitStandbyMode(startLiveNow = true)
+            }
+            liveSessionActive -> enterStandbyMode()
+            else -> startLiveSession("")
+        }
+    }
+
+    private fun forwardSinglePressToMediaApp(keyCode: Int) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val forwardCode = if (keyCode == KeyEvent.KEYCODE_HEADSETHOOK || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            } else {
+                keyCode
+            }
+            val now = System.currentTimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, forwardCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, forwardCode, 0))
+        } catch (ignored: Exception) {
         }
     }
 }
