@@ -117,6 +117,10 @@ object AgentRouter {
         return tool in allowedToolNames(role)
     }
 
+    // Finds the specialist that owns a tool, so a blocked call can switch agent at once.
+    fun findSpecialistForTool(tool: String): AgentRole? =
+        AgentRole.entries.firstOrNull { !it.isGeneral() && tool in it.allowedTools }
+
     private data class Rule(
         val role: AgentRole,
         val strong: List<String>,
