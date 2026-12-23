@@ -1,520 +1,504 @@
 package com.example.myassistant
 
 import android.content.Context
-import android.util.Base64
-import kotlinx.coroutines.CoroutineScope
+import android.content.Intent
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import org.json.JSONArray
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
-import java.security.SecureRandom
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 
-class GeminiLiveClient(
-    private val context: Context,
-    private val apiKey: String,
-    private val modelId: String = DEFAULT_LIVE_MODEL,
-    private val onAudioPcm24k: (ByteArray) -> Unit,
-    private val onTurnComplete: () -> Unit,
-    private val onTranscript: (String) -> Unit,
-    private val onStatus: (String) -> Unit
-) {
-    companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
-        private val API_HOST = "generativelanguage" + ".googleapis.com"
-        private const val WS_PATH =
-            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+object ToolExecutor {
 
-        @Volatile
-        private var activeInstance: GeminiLiveClient? = null
-
-        fun onScreenRotated() {
-            activeInstance?.handleRotation()
-        }
-
-        fun pushLiveChatUpdate(latestText: String) {
-            val client = activeInstance ?: return
-            if (!client.connected || latestText.isBlank()) return
-            client.lastFrameSig = ""
-            client.lastFrameLen = 0
-            client.sendClientText("Latest visible chat messages (bottom = newest):\n$latestText")
-        }
-    }
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var socket: SSLSocket? = null
-    private var output: OutputStream? = null
-    private var screenJob: Job? = null
-
-    @Volatile
-    private var connected = false
-    @Volatile
-    private var lastFrameSig = ""
-    @Volatile
-    private var lastFrameLen = 0
-    @Volatile
-    private var frameInFlight = false
-    @Volatile
-    private var pauseFramesForAudio = false
-    @Volatile
-    private var stealthTurn = false
-    private val writeLock = Any()
-
-    // Connection & lifecycle
-
-    fun isConnected(): Boolean = connected
-
-    fun isStealthTurn(): Boolean = stealthTurn
-
-    fun setAudioPriority(speaking: Boolean) {
-        pauseFramesForAudio = speaking
-    }
-
-    fun connect(initialPrompt: String = "", stealth: Boolean = false) {
-        if (connected || apiKey.isBlank()) return
-        stealthTurn = stealth
-        scope.launch {
-            try {
-                val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
-                ssl.soTimeout = 0
-                socket = ssl
-                val out = ssl.outputStream
-                val inp = BufferedInputStream(ssl.inputStream)
-                output = out
-
-                val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-                val handshake = buildString {
-                    append("GET $WS_PATH?key=$apiKey HTTP/1.1\r\n")
-                    append("Host: $API_HOST\r\n")
-                    append("Upgrade: websocket\r\n")
-                    append("Connection: Upgrade\r\n")
-                    append("Sec-WebSocket-Key: $wsKey\r\n")
-                    append("Sec-WebSocket-Version: 13\r\n\r\n")
-                }
-                out.write(handshake.toByteArray(Charsets.UTF_8))
-                out.flush()
-
-                val header = readHttpHeaders(inp)
-                if (!header.contains("101")) {
-                    onStatus("Live handshake failed")
-                    disconnect()
-                    return@launch
-                }
-
-                connected = true
-                activeInstance = this@GeminiLiveClient
-                lastFrameSig = ""
-                lastFrameLen = 0
-                frameInFlight = false
-                pauseFramesForAudio = false
-                sendTextFrame(buildSetupJson().toString())
-                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        lastFrameSig = computeQuickSignature(b64)
-                        lastFrameLen = b64.length
-                        sendScreenJpegBase64(b64)
-                    }
-                }
-                startScreenWatchLoop()
-                if (initialPrompt.isNotBlank()) {
-                    if (stealth) {
-                        sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
-                    } else {
-                        sendClientText(initialPrompt)
-                    }
-                }
-                onStatus("connected")
-                readLoop(inp)
-            } catch (e: Exception) {
-                onStatus("error: ${e.message ?: "disconnected"}")
-                disconnect()
-            }
-        }
-    }
-
-    fun disconnect() {
-        connected = false
-        if (activeInstance === this) activeInstance = null
-        lastFrameSig = ""
-        lastFrameLen = 0
-        frameInFlight = false
-        pauseFramesForAudio = false
-        screenJob?.cancel()
-        screenJob = null
-        try {
-            socket?.close()
+    suspend fun executeTool(context: Context, name: String, argsJson: String): String {
+        val args = try {
+            JSONObject(argsJson)
         } catch (ignored: Exception) {
-        }
-        socket = null
-        output = null
-    }
-
-    // Outbound media & text
-
-    fun sendPcm16kChunk(pcmBytes: ByteArray) {
-        if (!connected || pcmBytes.isEmpty()) return
-        val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
-        val msg = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "audio/pcm;rate=16000")
-                        .put("data", b64)
-                )
-            )
-        )
-        scope.launch { sendTextFrame(msg.toString()) }
-    }
-
-    fun sendScreenJpegBase64(jpegBase64: String) {
-        if (!connected || jpegBase64.isBlank()) return
-        val msg = JSONObject().put(
-            "realtimeInput",
-            JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "image/jpeg")
-                        .put("data", jpegBase64)
-                )
-            )
-        )
-        scope.launch { sendTextFrame(msg.toString()) }
-    }
-
-    fun sendClientText(text: String) {
-        if (!connected || text.isBlank()) return
-        val msg = JSONObject().put(
-            "clientContent",
             JSONObject()
-                .put(
-                    "turns",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", text)))
+        }
+
+        return when (name) {
+            // Rich media & search
+            "generate_image" -> {
+                val prompt = args.optString("prompt").trim()
+                if (prompt.isEmpty()) return "No image prompt provided."
+                ChatUiBridge.addUser("Generate image: $prompt")
+                val (bmp, caption) = RichMediaHelper.generateImageBitmap(context, prompt)
+                ChatUiBridge.addAssistant(caption, bitmap = bmp)
+                if (bmp != null) {
+                    withContext(Dispatchers.Main) {
+                        val intent = Intent(context, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                        context.startActivity(intent)
+                    }
+                    "Generated image and displayed it in Maple chat: $prompt"
+                } else {
+                    caption
+                }
+            }
+
+            "edit_photo" -> {
+                val prompt = args.optString("prompt").trim()
+                if (prompt.isEmpty()) return "No edit instruction provided."
+                ChatUiBridge.addUser("Edit photo: $prompt")
+                val (bmp, caption) = RichMediaHelper.editPhotoBitmap(context, prompt)
+                ChatUiBridge.addAssistant(caption, bitmap = bmp)
+                if (bmp != null) {
+                    withContext(Dispatchers.Main) {
+                        val intent = Intent(context, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                        context.startActivity(intent)
+                    }
+                    "Edited photo and displayed it in Maple chat: $prompt"
+                } else {
+                    caption
+                }
+            }
+
+            "generate_video" -> {
+                val prompt = args.optString("prompt").trim()
+                if (prompt.isEmpty()) return "No video prompt provided."
+                ChatUiBridge.addUser("Generate video: $prompt")
+                val (videoUri, caption) = RichMediaHelper.generateShortVideo(context, prompt)
+                val cards = if (videoUri != null) {
+                    listOf(WebLinkCard(title = "Play generated clip", url = videoUri, isVideo = true))
+                } else {
+                    emptyList()
+                }
+                ChatUiBridge.addAssistant(caption, links = cards)
+                if (videoUri != null) {
+                    withContext(Dispatchers.Main) {
+                        val intent = Intent(context, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                        context.startActivity(intent)
+                    }
+                }
+                caption
+            }
+
+            "web_search_and_compare" -> {
+                val query = args.optString("query").trim()
+                if (query.isEmpty()) return "No search query provided."
+                val (ok, output) = withContext(Dispatchers.IO) {
+                    LlmClient.runMultiAgentCompare(context, query)
+                }
+                ChatUiBridge.addUser(query)
+                ChatUiBridge.addAssistant(
+                    output,
+                    links = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
+                )
+                output
+            }
+
+            // Chat & messaging
+            "open_and_read_chat" -> {
+                val appName = args.optString("app_name", "Messenger").trim().ifEmpty { "Messenger" }
+                val sender = args.optString("sender").trim()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                withContext(Dispatchers.Main) { AppIntents.openApp(context, appName) }
+                delay(1400)
+                if (sender.isNotBlank()) {
+                    withContext(Dispatchers.Main) { svc.clickByTextOrDesc(sender) }
+                    delay(1100)
+                }
+                "Visible $appName chat with $sender:\n${svc.readChatThread(20)}"
+            }
+
+            "send_chat_reply" -> {
+                val replyText = args.optString("reply_text").trim()
+                if (replyText.isEmpty()) return "No reply text provided."
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                val autoSendOn = StyleMemoryStore.isAutoReplyEnabled(context)
+                val userConfirmedNow = args.optString("user_confirmed", "false").equals("true", ignoreCase = true)
+
+                withContext(Dispatchers.Main) { svc.focusChatInputBox() }
+                delay(350)
+                val typed = svc.typeTextFluidly(replyText)
+                if (!typed) return "Could not type reply into chat box."
+                delay(450)
+
+                val hitsProtectedKeyword =
+                    SafetyGuard.isSensitiveAction(context, replyText) ||
+                        SafetyGuard.isSensitiveAction(context, "send messenger reply")
+
+                if (hitsProtectedKeyword) {
+                    val approved = SafetyGuard.requestUserConfirmation(
+                        context,
+                        "Send Messenger reply: $replyText"
                     )
-                )
-                .put("turnComplete", true)
-        )
-        scope.launch { sendTextFrame(msg.toString()) }
-    }
-
-    // Screen watching & rotation
-
-    private fun handleRotation() {
-        if (!connected) return
-        lastFrameSig = ""
-        lastFrameLen = 0
-        val svc = AssistantAccessibilityService.instance ?: return
-        val (w, h) = svc.getLiveScreenSize()
-        val orient = svc.getOrientationLabel()
-        sendClientText("Screen rotated to $orient (${w}x${h}). Use coordinates within 0..$w by 0..$h.")
-        svc.captureScreenJpegBase64 { b64 ->
-            if (b64 != null && connected) {
-                lastFrameSig = computeQuickSignature(b64)
-                lastFrameLen = b64.length
-                sendScreenJpegBase64(b64)
-            }
-        }
-    }
-
-    private fun computeQuickSignature(b64: String): String {
-        val sb = StringBuilder(32)
-        val step = (b64.length / 32).coerceAtLeast(1)
-        var i = 0
-        while (i < b64.length && sb.length < 32) {
-            sb.append(b64[i])
-            i += step
-        }
-        return sb.toString()
-    }
-
-    private fun startScreenWatchLoop() {
-        screenJob?.cancel()
-        screenJob = scope.launch {
-            while (connected) {
-                delay(1050L)
-                if (frameInFlight || pauseFramesForAudio) continue
-                val svc = AssistantAccessibilityService.instance ?: continue
-                frameInFlight = true
-                svc.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        val sig = computeQuickSignature(b64)
-                        val lenDiff = Math.abs(b64.length - lastFrameLen)
-                        if (sig != lastFrameSig && lenDiff > 24) {
-                            lastFrameSig = sig
-                            lastFrameLen = b64.length
-                            sendScreenJpegBase64(b64)
-                        }
+                    if (!approved) {
+                        return "Blocked by protected keyword guard. Reply left as draft: $replyText"
                     }
-                    frameInFlight = false
+                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                    delay(500)
+                    return if (sent) "Confirmed and sent reply: $replyText"
+                    else "Confirmed, but could not tap Send. Drafted: $replyText"
+                }
+
+                if (!autoSendOn && !userConfirmedNow) {
+                    return "Auto-reply is OFF. Drafted in chat box without sending: $replyText. Ask the user to confirm before sending."
+                }
+
+                val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                delay(500)
+                if (sent) "Sent reply: $replyText" else "Drafted reply (tap Send manually): $replyText"
+            }
+
+            // Maps & navigation
+            "analyze_active_maps_route" -> {
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Route options", "Alternate routes", "Overview", "Directions") }
+                delay(550)
+                svc.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                svc.readActiveGoogleMapsRoutes()
+            }
+
+            "pick_maps_route_in_place" -> {
+                val hint = args.optString("route_hint").trim()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                val picked = withContext(Dispatchers.Main) { svc.selectGoogleMapsRouteInPlace(hint) }
+                delay(550)
+                if (picked) {
+                    withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start", "Go", "Resume") }
+                    delay(450)
+                    "Switched active Maps route to $hint without reopening Maps. ${svc.readActiveGoogleMapsRoutes()}"
+                } else {
+                    "Could not tap route $hint directly. ${svc.readActiveGoogleMapsRoutes()}"
                 }
             }
-        }
-    }
 
-    // Setup & tool declarations
+            "switch_to_motorcycle_route" -> {
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                val ok = svc.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                val status = svc.readActiveGoogleMapsRoutes()
+                if (ok) "Switched Maps to Two-wheeler motorcycle route (tolls avoided). $status"
+                else "Two-wheeler tab not visible yet; open Directions or Overview in Maps. $status"
+            }
 
-    private fun buildSetupJson(): JSONObject {
-        val mem = MemoryStore.buildPromptMemoryBlock(context)
-        val apps = try {
-            AppIntents.listInstalledAppNames(context)
-        } catch (ignored: Exception) {
-            ""
-        }
-        val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
-        val wakeWord = ConversationManager.getWakeWord(context)
-        val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
-        val replyRule = if (autoReplyOn) {
-            "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, wait for the user's confirmation. "
-        } else {
-            "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user explicitly confirms. "
-        }
-        val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
-            "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
-            "Stealth mode: if the user starts a command with the wake word \"$wakeWord\" at the very start (for example \"$wakeWord open YouTube\"), run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
-            "If the user says \"stealth off\", \"cancel stealth\", or \"$wakeWord stealth off\", stealth mode is canceled: confirm with one short spoken sentence and continue normally. " +
-            "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
-            "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
-            "For live internet facts, current PHP prices, reviews, or product comparisons, call web_search_and_compare. " +
-            "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
-            "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
-            "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +
-            "Always use motorcycle-only (Two-wheeler) routes with Avoid tolls enabled when analyzing or picking Google Maps routes, and never suggest expressways restricted to cars. " +
-            "Google Maps expert playbook: To go somewhere, open Maps, tap the search box, type_text the destination, submit_search, tap the matching place, tap Directions, tap Two-wheeler, open Route options to enable Avoid tolls, then tap Start. " +
-            "During live navigation, tap the search icon or Search along route and Add stop to change the destination; tap the route ETA bar to see alternatives and tap the better route; tap the speaker icon to mute or unmute voice; tap the recenter button to follow the vehicle again. " +
-            "To explore the map, slide the map with swipe_xy or drag_map_pin, long_press_xy on the map to drop a pin, tap the pin card for details, pinch_xy with scale above 1.3 to zoom in and below 0.7 to zoom out, double_tap_xy on the map to zoom in, and multi_touch_xy with two fingers to pan or rotate the map. " +
-            "After every Maps action, check the fresh screenshot or read_screen before the next step. " +
-            "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread (bottom = newest). " +
-            replyRule +
-            "$mem Installed apps: $apps. Current screen: $screen"
-        val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
-        return JSONObject().put(
-            "setup",
-            JSONObject()
-                .put("model", normalizedModel)
-                .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
-                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
-                .put("tools", JSONObject().put("functionDeclarations", buildDeclarations()))
-        )
-    }
-
-    private fun buildDeclarations(): JSONArray {
-        fun fn(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject()
-            .put("name", name)
-            .put("description", desc)
-            .put(
-                "parameters",
-                JSONObject()
-                    .put("type", "OBJECT")
-                    .put("properties", props)
-                    .put("required", JSONArray(req))
-            )
-        fun str(d: String) = JSONObject().put("type", "STRING").put("description", d)
-        return JSONArray()
-            .put(fn("generate_image", "Generate an image with Gemini and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed image description")), listOf("prompt")))
-            .put(fn("web_search_and_compare", "Search the live web for current facts, PHP prices, reviews, and multi-product comparisons", JSONObject().put("query", str("Search query or products to compare")), listOf("query")))
-            .put(fn("open_and_read_chat", "Open a Messenger, Viber, or Messages SMS thread and read visible Me and Them messages", JSONObject().put("app_name", str("Messenger, Viber, or Messages")).put("sender", str("Contact name or phone number")), listOf("app_name", "sender")))
-            .put(fn("send_chat_reply", "Type a reply inside the open chat based strictly on what was discussed; respects auto-reply setting and protected keyword checks", JSONObject().put("reply_text", str("Relevant reply based on the chat content")).put("user_confirmed", str("true only after the user explicitly says yes/send it; otherwise false")), listOf("reply_text")))
-            .put(fn("analyze_active_maps_route", "Inspect the currently open Google Maps route and alternate ETA options in Two-wheeler mode without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("pick_maps_route_in_place", "Tap an alternate route label or road name directly inside the open Google Maps screen", JSONObject().put("route_hint", str("Road name, ETA text, or faster")), listOf("route_hint")))
-            .put(fn("switch_to_motorcycle_route", "Switch the open Google Maps screen to Two-wheeler motorcycle mode and enable Avoid tolls without reopening Maps", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("read_screen", "Capture a live screenshot and read TopElements and BottomElements labels and coordinates", JSONObject().put("max_items", str("60")), listOf("max_items")))
-            .put(fn("open_app", "Open any installed app by name or package", JSONObject().put("package_name", str("App name")), listOf("package_name")))
-            .put(fn("search_in_app", "Search inside Netflix, YouTube, Facebook, TikTok, Lazada, or Shopee", JSONObject().put("app", str("App")).put("query", str("Query")), listOf("app", "query")))
-            .put(fn("close_app", "Close active or named app", JSONObject().put("app_name", str("App or empty")), listOf("app_name")))
-            .put(fn("resume_last_activity", "Resume the last Netflix movie, YouTube video, or browser article", JSONObject().put("category", str("netflix, youtube, article, or any")).put("day", str("yesterday, today, or any")), listOf("category", "day")))
-            .put(fn("change_maps_destination_on_screen", "Tap Google Maps UI mid-trip to type and start a new destination", JSONObject().put("destination", str("New destination")), listOf("destination")))
-            .put(fn("navigate_google_maps", "Start navigation in Google Maps", JSONObject().put("destination", str("Place")), listOf("destination")))
-            .put(fn("media_control", "Control playback or volume", JSONObject().put("action", str("play, pause, toggle, next, previous, volume_up, volume_down, mute")), listOf("action")))
-            .put(fn("click_by_text", "Tap visible button, text, or icon description on screen", JSONObject().put("text", str("Visible text or icon label")), listOf("text")))
-            .put(fn("tap_xy", "Tap exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
-            .put(fn("long_press_xy", "Press and hold at exact screen coordinates", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time in milliseconds, default 650")), listOf("x", "y")))
-            .put(fn("double_tap_xy", "Double-tap exact screen coordinates, for example to zoom in Google Maps", JSONObject().put("x", str("X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Y pixel, 0..1000 norm, or 0..1 ratio")), listOf("x", "y")))
-            .put(fn("swipe_screen", "Swipe up, down, left, or right in any app", JSONObject().put("direction", str("up, down, left, or right")), listOf("direction")))
-            .put(fn("swipe_xy", "Slide one finger from a start point to an end point, for example to pan the Google Maps map", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("duration_ms", str("Slide time in milliseconds, default 350")), listOf("start_x", "start_y", "end_x", "end_y")))
-            .put(fn("hold_drag_xy", "Press and hold at a point, then slide to another point without lifting the finger", JSONObject().put("start_x", str("Start X pixel, 0..1000 norm, or 0..1 ratio")).put("start_y", str("Start Y pixel, 0..1000 norm, or 0..1 ratio")).put("end_x", str("End X pixel, 0..1000 norm, or 0..1 ratio")).put("end_y", str("End Y pixel, 0..1000 norm, or 0..1 ratio")).put("hold_ms", str("Hold time before dragging in milliseconds, default 600")).put("drag_ms", str("Drag time in milliseconds, default 500")), listOf("start_x", "start_y", "end_x", "end_y")))
-            .put(fn("pinch_xy", "Two-finger pinch zoom and optional rotate at a screen point; use for Google Maps zoom", JSONObject().put("x", str("Center X pixel, 0..1000 norm, or 0..1 ratio")).put("y", str("Center Y pixel, 0..1000 norm, or 0..1 ratio")).put("scale", str("Above 1 zooms in, below 1 zooms out; default 1.5")).put("rotate_deg", str("Optional rotation in degrees, default 0")).put("duration_ms", str("Gesture time in milliseconds, default 450")), listOf("x", "y", "scale")))
-            .put(fn("multi_touch_xy", "Run up to 5 simultaneous finger slides (multi-touch) for two-finger pan, rotate, or multi-finger gestures", JSONObject().put("fingers", str("JSON array of fingers: [{\\\"x1\\\":0.3,\\\"y1\\\":0.5,\\\"x2\\\":0.7,\\\"y2\\\":0.5,\\\"start_ms\\\":0,\\\"duration_ms\\\":400}]")).put("duration_ms", str("Default time per finger in milliseconds, default 400")), listOf("fingers")))
-            .put(fn("system_action", "Run Android global action", JSONObject().put("action", str("home, back, recents, notifications, or quick_settings")), listOf("action")))
-            .put(fn("drag_map_pin", "Pan the map to reposition the pin", JSONObject().put("dx", str("Horizontal pixels")).put("dy", str("Vertical pixels")), listOf("dx", "dy")))
-            .put(fn("type_text", "Type text into the focused input field", JSONObject().put("text", str("Text")), listOf("text")))
-            .put(fn("submit_search", "Press keyboard Enter or Search key", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("go_back", "Press Android Back button", JSONObject().put("confirm", str("true")), listOf("confirm")))
-            .put(fn("swipe_up", "Swipe up to scroll or advance video", JSONObject().put("direction", str("up")), listOf("direction")))
-            .put(fn("wait_and_read_screen", "Wait 1-5 seconds then read the screen", JSONObject().put("seconds", str("2")), listOf("seconds")))
-            .put(fn("remember_fact", "Save user preference, contact, or habit", JSONObject().put("fact", str("Fact")), listOf("fact")))
-            .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
-    }
-
-    // WebSocket I/O & server messages
-
-    private fun handleServerMessage(raw: String) {
-        val json = try {
-            JSONObject(raw)
-        } catch (ignored: Exception) {
-            return
-        }
-        val serverContent = json.optJSONObject("serverContent")
-        if (serverContent != null) {
-            serverContent.optJSONObject("inputTranscription")
-                ?.optString("text")
-                ?.takeIf { it.isNotBlank() }
-                ?.let { transcript ->
-                    val wake = ConversationManager.getWakeWord(context)
-                    if (ConversationManager.isStealthOffCommand(transcript, wake)) {
-                        stealthTurn = false
-                    } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
-                        stealthTurn = true
-                    }
-                    if (!stealthTurn) {
-                        ChatUiBridge.addUser(transcript)
-                    }
-                    onTranscript(transcript)
+            "change_maps_destination_on_screen" -> {
+                val newDest = args.optString("destination").trim()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search along route", "Add stop", "Exit navigation", "Exit", "Close") }
+                delay(850)
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search here", "Choose destination", "Search") }
+                delay(650)
+                if (svc.typeTextFluidly(newDest)) {
+                    withContext(Dispatchers.Main) { svc.submitSearchAction() }
                 }
-            serverContent.optJSONObject("modelTurn")
-                ?.optJSONArray("parts")
-                ?.let { parts ->
-                    for (i in 0 until parts.length()) {
-                        val part = parts.getJSONObject(i)
-                        if (!stealthTurn) {
-                            part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
-                                ChatUiBridge.addAssistant(
-                                    replyText,
-                                    links = RichMediaHelper.extractLinksFromReply("", replyText)
-                                )
-                                onTranscript(replyText)
-                            }
-                        }
-                        val inline = part.optJSONObject("inlineData")
-                        if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
-                            pauseFramesForAudio = true
-                            if (!stealthTurn) {
-                                onAudioPcm24k(Base64.decode(inline.optString("data"), Base64.DEFAULT))
+                delay(1500)
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc(newDest, "Directions", "Add stop") }
+                delay(1200)
+                svc.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start") }
+                delay(900)
+                "Updated Google Maps motorcycle destination on screen to $newDest. ${svc.dumpScreenSnapshot(60)}"
+            }
+
+            "navigate_google_maps" -> {
+                val dest = args.optString("destination")
+                val ok = AppIntents.navigateGoogleMaps(context, dest)
+                delay(1600)
+                val svc = AssistantAccessibilityService.instance
+                svc?.selectMotorcycleRouteInPlace(avoidTolls = true)
+                delay(450)
+                val screen = svc?.dumpScreenSnapshot(60) ?: ""
+                if (ok) "Launched Google Maps motorcycle navigation to $dest. $screen" else "Failed to open Google Maps."
+            }
+
+            "drag_map_pin" -> {
+                val dx = args.optString("dx").toFloatOrNull() ?: args.optDouble("dx", 0.0).toFloat()
+                val dy = args.optString("dy").toFloatOrNull() ?: args.optDouble("dy", 0.0).toFloat()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
+                val (liveW, liveH) = svc.getLiveScreenSize()
+                val cx = liveW / 2f
+                val cy = liveH / 2f
+                withContext(Dispatchers.Main) { svc.dragOnScreen(cx, cy, cx - dx, cy - dy, 550) }
+                delay(1000)
+                "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot(60)}"
+            }
+
+            // App & media actions
+            "resume_last_activity", "play_last_netflix" -> {
+                val category = if (name == "play_last_netflix") "netflix" else args.optString("category", "any").lowercase().trim()
+                val found = WatchHistoryStore.findLastItem(context, category, args.optString("day", "yesterday"))
+                    ?: return "No saved $category activity found yet."
+                val (title, pkg) = found
+                val svc = AssistantAccessibilityService.instance
+                when {
+                    pkg.contains("netflix", ignoreCase = true) -> {
+                        withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "Netflix", title) }
+                        delay(1700)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
+                        delay(1200)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Resume", "Play") == true }
+                    }
+                    pkg.contains("youtube", ignoreCase = true) -> {
+                        withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "YouTube", title) }
+                        delay(1700)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
+                    }
+                    else -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
+                        delay(1200)
+                        val clicked = withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
+                        if (!clicked) {
+                            withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search or type web address", "Search") == true }
+                            delay(600)
+                            if (svc?.typeTextFluidly(title) == true) {
+                                withContext(Dispatchers.Main) { svc.submitSearchAction() }
                             }
                         }
                     }
                 }
-            if (serverContent.optBoolean("turnComplete", false)) {
-                pauseFramesForAudio = false
-                onTurnComplete()
+                delay(1000)
+                "Reopened $title ($category). ${svc?.dumpScreenSnapshot(60).orEmpty()}"
             }
-        }
-        json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
-            scope.launch {
-                val responses = JSONArray()
-                for (i in 0 until calls.length()) {
-                    val c = calls.getJSONObject(i)
-                    val id = c.optString("id")
-                    val name = c.getString("name")
-                    val args = c.optJSONObject("args")?.toString() ?: "{}"
-                    val result = ToolExecutor.executeTool(context, name, args)
-                    responses.put(
-                        JSONObject()
-                            .put("id", id)
-                            .put("name", name)
-                            .put("response", JSONObject().put("result", result))
+
+            "open_app" -> {
+                val targetApp = args.optString("package_name")
+                val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, targetApp) }
+                delay(1600)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                if (ok) "Opened $targetApp. $screen" else "App $targetApp not found."
+            }
+
+            "search_in_app" -> {
+                val app = args.optString("app")
+                val query = args.optString("query")
+                val ok = withContext(Dispatchers.Main) { AppIntents.searchInApp(context, app, query) }
+                delay(1800)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                if (ok) "Searched $query in $app. $screen" else "Could not find app $app."
+            }
+
+            "close_app" -> {
+                val appName = args.optString("app_name", "").trim()
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
+                if (appName.isNotEmpty()) {
+                    withContext(Dispatchers.Main) { AppIntents.openApp(context, appName) }
+                    delay(900)
+                }
+                if (svc.closeCurrentApp(true)) "Closed ${appName.ifEmpty { "current app" }}." else "Returned Home."
+            }
+
+            "media_control" -> MediaControllerHelper.controlMedia(context, args.optString("action", "toggle"))
+
+            "set_alarm" -> {
+                val h = args.optInt("hour", 7)
+                val m = args.optInt("minute", 0)
+                val ok = withContext(Dispatchers.Main) { AppIntents.setAlarm(context, h, m, args.optString("label", "Alarm")) }
+                if (ok) "Alarm set for $h:${m.toString().padStart(2, '0')}." else "Could not set alarm."
+            }
+
+            // Accessibility & UI gestures
+            "read_screen" -> {
+                val max = args.optString("max_items").toIntOrNull() ?: 60
+                AssistantAccessibilityService.instance?.dumpScreenSnapshot(max) ?: "Accessibility inactive."
+            }
+
+            "click_by_text" -> {
+                val target = args.optString("text")
+                if (SafetyGuard.isSensitiveAction(context, target) && !SafetyGuard.requestUserConfirmation(context, target)) {
+                    return "Cancelled by user safety prompt for $target."
+                }
+                val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true }
+                delay(1100)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                if (clicked) "Clicked $target. $screen" else "Could not find $target. $screen"
+            }
+
+            "tap_xy" -> {
+                val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
+                val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true }
+                delay(1000)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
+            }
+
+            "long_press_xy" -> {
+                val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
+                val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
+                val holdMs = longArg(args, "hold_ms", 650L)
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.longPressAt(x, y, holdMs) == true }
+                delay(holdMs + 250L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Long-pressed ($x, $y). $screen" else "Long-press failed."
+            }
+
+            "double_tap_xy" -> {
+                val x = numArg(args, "x", 0f)
+                val y = numArg(args, "y", 0f)
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.doubleTapAt(x, y) == true }
+                delay(800)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Double-tapped ($x, $y). $screen" else "Double-tap failed."
+            }
+
+            "swipe_xy" -> {
+                val sx = numArg(args, "start_x", 0f)
+                val sy = numArg(args, "start_y", 0f)
+                val ex = numArg(args, "end_x", 0f)
+                val ey = numArg(args, "end_y", 0f)
+                val dur = longArg(args, "duration_ms", 350L).coerceIn(80L, 10000L)
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeBetween(sx, sy, ex, ey, dur) == true }
+                delay(dur + 300L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Slid finger from ($sx, $sy) to ($ex, $ey) in ${dur}ms. $screen" else "Slide failed."
+            }
+
+            "hold_drag_xy" -> {
+                val sx = numArg(args, "start_x", 0f)
+                val sy = numArg(args, "start_y", 0f)
+                val ex = numArg(args, "end_x", 0f)
+                val ey = numArg(args, "end_y", 0f)
+                val holdMs = longArg(args, "hold_ms", 600L).coerceIn(100L, 5000L)
+                val dragMs = longArg(args, "drag_ms", 500L).coerceIn(80L, 10000L)
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.holdAndDrag(sx, sy, ex, ey, holdMs, dragMs) == true
+                }
+                delay(holdMs + dragMs + 300L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Held at ($sx, $sy) for ${holdMs}ms then slid to ($ex, $ey). $screen" else "Hold and drag failed."
+            }
+
+            "pinch_xy" -> {
+                val x = numArg(args, "x", 0.5f)
+                val y = numArg(args, "y", 0.5f)
+                val scale = numArg(args, "scale", 1.5f)
+                val rotate = numArg(args, "rotate_deg", 0f)
+                val dur = longArg(args, "duration_ms", 450L).coerceIn(100L, 5000L)
+                val ok = withContext(Dispatchers.Main) {
+                    AssistantAccessibilityService.instance?.pinchAt(x, y, scale, rotate, dur) == true
+                }
+                delay(dur + 350L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Pinched at ($x, $y) with scale $scale and rotation ${rotate}deg. $screen" else "Pinch failed."
+            }
+
+            "multi_touch_xy" -> {
+                val defaultDur = longArg(args, "duration_ms", 400L).coerceIn(40L, 10000L)
+                val raw = args.optString("fingers").trim()
+                val array = try {
+                    org.json.JSONArray(raw)
+                } catch (ignored: Exception) {
+                    null
+                }
+                if (array == null || array.length() == 0) {
+                    return "Invalid fingers JSON. Example: [{\"x1\":0.3,\"y1\":0.5,\"x2\":0.7,\"y2\":0.5,\"duration_ms\":400}]"
+                }
+                val strokes = mutableListOf<AssistantAccessibilityService.MultiFingerStroke>()
+                for (i in 0 until array.length()) {
+                    val o = array.optJSONObject(i) ?: continue
+                    val x1 = numArg(o, "x1", Float.NaN)
+                    val y1 = numArg(o, "y1", Float.NaN)
+                    val x2 = numArg(o, "x2", Float.NaN)
+                    val y2 = numArg(o, "y2", Float.NaN)
+                    if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) continue
+                    strokes.add(
+                        AssistantAccessibilityService.MultiFingerStroke(
+                            x1, y1, x2, y2,
+                            longArg(o, "start_ms", 0L).coerceAtLeast(0L),
+                            longArg(o, "duration_ms", defaultDur).coerceIn(40L, 10000L)
+                        )
                     )
                 }
-                sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
-                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        lastFrameSig = computeQuickSignature(b64)
-                        lastFrameLen = b64.length
-                        sendScreenJpegBase64(b64)
-                    }
-                }
+                if (strokes.isEmpty()) return "No valid finger strokes found in fingers JSON."
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.multiTouch(strokes) == true }
+                delay(defaultDur + 350L)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Ran multi-touch gesture with ${strokes.size} fingers. $screen" else "Multi-touch gesture failed."
             }
+
+            "swipe_screen" -> {
+                val dir = args.optString("direction", "up")
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeDirection(dir) == true }
+                delay(750)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Swiped $dir. $screen" else "Swipe failed."
+            }
+
+            "swipe_up" -> {
+                withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeUp() }
+                delay(1000)
+                "Swiped up. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
+            }
+
+            "type_text" -> {
+                val text = args.optString("text")
+                val typed = AssistantAccessibilityService.instance?.typeTextFluidly(text) == true
+                delay(600)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                if (typed) "Typed $text. $screen" else "No input field found. $screen"
+            }
+
+            "submit_search" -> {
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.submitSearchAction() == true }
+                delay(1400)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                if (ok) "Submitted search. $screen" else "Press search button manually. $screen"
+            }
+
+            "go_back" -> {
+                withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.navigateBack() }
+                delay(900)
+                "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
+            }
+
+            "system_action" -> {
+                val act = args.optString("action")
+                val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.performSystemAction(act) == true }
+                delay(750)
+                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
+                if (ok) "Ran $act. $screen" else "Could not run $act."
+            }
+
+            "wait_and_read_screen" -> {
+                val s = (args.optString("seconds").toIntOrNull() ?: args.optInt("seconds", 2)).coerceIn(1, 5)
+                delay(s * 1000L)
+                "Waited $s seconds. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
+            }
+
+            // Memory & wake word
+            "set_wake_word" -> {
+                val w = args.optString("wake_word")
+                if (w.isNotBlank()) {
+                    ConversationManager.setWakeWord(context, w)
+                    "Wake word updated to ${ConversationManager.getWakeWord(context)}."
+                } else "No wake word provided."
+            }
+
+            "remember_fact" -> {
+                val fact = args.optString("fact")
+                MemoryStore.addFact(context, fact)
+                "Learned: $fact."
+            }
+
+            "save_custom_routine" -> {
+                val trig = args.optString("trigger_phrase")
+                val steps = args.optString("steps")
+                MemoryStore.saveRoutine(context, trig, steps)
+                "Saved routine $trig -> $steps."
+            }
+
+            else -> "Unknown tool: $name"
         }
     }
 
-    private fun readHttpHeaders(inp: InputStream): String {
-        val buf = ByteArrayOutputStream()
-        var state = 0
-        while (true) {
-            val b = inp.read()
-            if (b == -1) break
-            buf.write(b)
-            state = when {
-                b == '\r'.code && (state == 0 || state == 2) -> state + 1
-                b == '\n'.code && (state == 1 || state == 3) -> state + 1
-                else -> 0
-            }
-            if (state == 4) break
-        }
-        return buf.toString("UTF-8")
+    private fun numArg(args: JSONObject, key: String, fallback: Float): Float {
+        args.optString(key).toFloatOrNull()?.let { if (it.isFinite()) return it }
+        val d = args.optDouble(key, fallback.toDouble()).toFloat()
+        return if (d.isFinite()) d else fallback
     }
 
-    private fun readLoop(inp: InputStream) {
-        while (connected) {
-            val b0 = inp.read()
-            val b1 = inp.read()
-            if (b0 == -1 || b1 == -1) break
-            val opcode = b0 and 0x0F
-            var len = (b1 and 0x7F).toLong()
-            if (len == 126L) {
-                len = (((inp.read() and 0xFF) shl 8) or (inp.read() and 0xFF)).toLong()
-            } else if (len == 127L) {
-                len = 0L
-                repeat(8) { len = (len shl 8) or (inp.read() and 0xFF).toLong() }
-            }
-            val payload = ByteArray(len.toInt())
-            var off = 0
-            while (off < payload.size) {
-                val r = inp.read(payload, off, payload.size - off)
-                if (r <= 0) break
-                off += r
-            }
-            if (opcode == 0x8) break
-            if (opcode == 0x1 || opcode == 0x2) {
-                handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
-            }
-        }
-        val wasConnected = connected
-        disconnect()
-        if (wasConnected) onStatus("closed")
-    }
-
-    private fun sendTextFrame(text: String) {
-        val out = output ?: return
-        val data = text.toByteArray(Charsets.UTF_8)
-        val mask = ByteArray(4).also { SecureRandom().nextBytes(it) }
-        val frame = ByteArrayOutputStream()
-        frame.write(0x81)
-        when {
-            data.size <= 125 -> frame.write(0x80 or data.size)
-            data.size <= 65535 -> {
-                frame.write(0x80 or 126)
-                frame.write((data.size shr 8) and 0xFF)
-                frame.write(data.size and 0xFF)
-            }
-            else -> {
-                frame.write(0x80 or 127)
-                val l = data.size.toLong()
-                for (shift in 56 downTo 0 step 8) frame.write(((l shr shift) and 0xFF).toInt())
-            }
-        }
-        frame.write(mask)
-        for (i in data.indices) frame.write(data[i].toInt() xor mask[i % 4].toInt())
-        synchronized(writeLock) {
-            try {
-                out.write(frame.toByteArray())
-                out.flush()
-            } catch (ignored: Exception) {
-                disconnect()
-            }
-        }
+    private fun longArg(args: JSONObject, key: String, fallback: Long): Long {
+        args.optString(key).toLongOrNull()?.let { return it }
+        args.optString(key).toDoubleOrNull()?.let { if (it.isFinite()) return it.toLong() }
+        return args.optLong(key, fallback)
     }
 }
