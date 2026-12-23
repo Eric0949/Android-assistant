@@ -315,6 +315,122 @@ class AssistantAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    data class MultiFingerStroke(
+        val fromX: Float,
+        val fromY: Float,
+        val toX: Float,
+        val toY: Float,
+        val startMs: Long = 0L,
+        val durationMs: Long = 400L
+    )
+
+    fun doubleTapAt(x: Float, y: Float): Boolean {
+        val (tx, ty) = normalizeTapCoordinates(x, y)
+        TouchRippleOverlay.showTapRipple(this, tx, ty)
+        val path = Path().apply { moveTo(tx, ty) }
+        val first = GestureDescription.StrokeDescription(path, 0, 60)
+        val second = GestureDescription.StrokeDescription(path, 190, 60)
+        val gesture = GestureDescription.Builder()
+            .addStroke(first)
+            .addStroke(second)
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun swipeBetween(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 350L): Boolean {
+        val ms = durationMs.coerceIn(80L, 10000L)
+        val (sx, sy) = normalizeTapCoordinates(startX, startY)
+        val (ex, ey) = normalizeTapCoordinates(endX, endY)
+        TouchRippleOverlay.showTapRipple(this, sx, sy)
+        val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, ms))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun holdAndDrag(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        holdMs: Long = 600L,
+        dragMs: Long = 500L
+    ): Boolean {
+        val hold = holdMs.coerceIn(100L, 5000L)
+        val drag = dragMs.coerceIn(80L, 10000L)
+        val (sx, sy) = normalizeTapCoordinates(startX, startY)
+        val (ex, ey) = normalizeTapCoordinates(endX, endY)
+        TouchRippleOverlay.showTapRipple(this, sx, sy)
+        val holdPath = Path().apply { moveTo(sx, sy) }
+        val dragPath = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+        val holdStroke = GestureDescription.StrokeDescription(holdPath, 0, hold, true)
+        val dragStroke = holdStroke.continueStroke(dragPath, 0, drag, false)
+        val gesture = GestureDescription.Builder()
+            .addStroke(holdStroke)
+            .addStroke(dragStroke)
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun pinchAt(
+        centerX: Float,
+        centerY: Float,
+        scale: Float,
+        rotationDeg: Float = 0f,
+        durationMs: Long = 450L
+    ): Boolean {
+        val ms = durationMs.coerceIn(100L, 5000L)
+        val (liveW, liveH) = getLiveScreenSize()
+        val (cx, cy) = normalizeTapCoordinates(centerX, centerY)
+        val minSide = minOf(liveW, liveH).toFloat()
+        val startOff = minSide * 0.10f
+        val endOff = (startOff * scale.coerceIn(0.2f, 4f)).coerceIn(minSide * 0.02f, minSide * 0.42f)
+        val rad = Math.toRadians(rotationDeg.toDouble())
+        val dx = (Math.cos(rad) * endOff).toFloat()
+        val dy = (Math.sin(rad) * endOff).toFloat()
+        fun clampX(v: Float) = v.coerceIn(1f, (liveW - 1).toFloat())
+        fun clampY(v: Float) = v.coerceIn(1f, (liveH - 1).toFloat())
+        val firstPath = Path().apply {
+            moveTo(clampX(cx - startOff), clampY(cy))
+            lineTo(clampX(cx - dx), clampY(cy - dy))
+        }
+        val secondPath = Path().apply {
+            moveTo(clampX(cx + startOff), clampY(cy))
+            lineTo(clampX(cx + dx), clampY(cy + dy))
+        }
+        TouchRippleOverlay.showTapRipple(this, cx, cy)
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(firstPath, 0, ms))
+            .addStroke(GestureDescription.StrokeDescription(secondPath, 0, ms))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun multiTouch(fingers: List<MultiFingerStroke>): Boolean {
+        if (fingers.isEmpty()) return false
+        val builder = GestureDescription.Builder()
+        var added = 0
+        var firstX = 0f
+        var firstY = 0f
+        for (finger in fingers.take(5)) {
+            val start = finger.startMs.coerceIn(0L, 30000L)
+            val dur = finger.durationMs.coerceIn(40L, 10000L)
+            val (sx, sy) = normalizeTapCoordinates(finger.fromX, finger.fromY)
+            val (ex, ey) = normalizeTapCoordinates(finger.toX, finger.toY)
+            if (added == 0) {
+                firstX = sx
+                firstY = sy
+            }
+            val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+            builder.addStroke(GestureDescription.StrokeDescription(path, start, dur))
+            added++
+        }
+        if (added == 0) return false
+        TouchRippleOverlay.showTapRipple(this, firstX, firstY)
+        return dispatchGesture(builder.build(), null, null)
+    }
+
     fun swipeUp() { swipeDirection("up") }
 
     fun swipeDirection(direction: String): Boolean {
@@ -435,20 +551,32 @@ class AssistantAccessibilityService : AccessibilityService() {
         val (liveW, liveH) = getLiveScreenSize()
         val rect = Rect()
         val routeHints = mutableListOf<String>()
+        val controlHints = mutableListOf<String>()
         val routeKeywords = listOf("min", "hr", "km", "via ", "faster", "slower", "similar eta", "avoid", "toll", "traffic", "route", "steps", "re-center")
+        val controlKeywords = listOf(
+            "search box", "search here", "search along route", "directions", "start", "resume", "exit",
+            "cancel", "two-wheeler", "motorcycle", "motorbike", "avoid tolls", "route options", "trip options",
+            "add stop", "recenter", "re-center", "mute", "unmute", "speaker", "layers", "save", "share",
+            "explore", "nearby", "go", "done", "overview"
+        )
         fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null || routeHints.size >= 40) return
+            if (node == null || (routeHints.size >= 40 && controlHints.size >= 30)) return
             val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            if (label != null && routeKeywords.any { label.lowercase().contains(it) }) {
+            if (label != null) {
                 node.getBoundsInScreen(rect)
                 val entry = "$label@(${rect.centerX()},${rect.centerY()})"
-                if (!routeHints.contains(entry)) routeHints.add(entry)
+                val lower = label.lowercase()
+                if (routeHints.size < 40 && routeKeywords.any { lower.contains(it) }) {
+                    if (!routeHints.contains(entry)) routeHints.add(entry)
+                } else if (controlHints.size < 30 && controlKeywords.any { lower.contains(it) }) {
+                    if (!controlHints.contains(entry)) controlHints.add(entry)
+                }
             }
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
         for (r in getAllWindowRoots()) walk(r)
-        return "Maps ${liveW}x${liveH} (${getOrientationLabel()}) | Route items: ${routeHints.joinToString(" | ")}"
+        return "Maps ${liveW}x${liveH} (${getOrientationLabel()}) | Route items: ${routeHints.joinToString(" | ")} | Maps controls: ${controlHints.joinToString(" | ")}"
     }
 
     fun selectGoogleMapsRouteInPlace(routeHint: String): Boolean {
