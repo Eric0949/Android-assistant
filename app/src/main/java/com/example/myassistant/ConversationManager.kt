@@ -78,6 +78,34 @@ object ConversationManager {
         return rest.isNotBlank()
     }
 
+    private val stealthOffPhrases = setOf(
+        "stealth off",
+        "stealth mode off",
+        "cancel stealth",
+        "cancel stealth mode",
+        "disable stealth",
+        "disable stealth mode",
+        "deactivate stealth",
+        "deactivate stealth mode",
+        "stop stealth",
+        "stop stealth mode",
+        "exit stealth",
+        "exit stealth mode",
+        "turn off stealth",
+        "turn off stealth mode"
+    )
+
+    fun isStealthOffCommand(spoken: String, wakeWord: String): Boolean {
+        val trimChars = charArrayOf('.', '!', '?', ',', ':', ';', '-')
+        val normalized = spoken.trim().lowercase().trim(*trimChars)
+        if (normalized in stealthOffPhrases) return true
+        val rest = stripLeadingWakeWord(spoken, wakeWord)
+            ?.lowercase()
+            ?.trim(*trimChars)
+            ?: return false
+        return rest in stealthOffPhrases
+    }
+
     fun extractTrainedWakeWord(spoken: String): String? {
         val lower = spoken.lowercase().trim()
         val prefixes = listOf(
