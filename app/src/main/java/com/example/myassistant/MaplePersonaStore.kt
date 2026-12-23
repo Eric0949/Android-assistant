@@ -130,6 +130,7 @@ object MaplePersonaStore {
     private const val KEY_AVATAR = "maple_avatar_style"
     private const val KEY_VOICE = "maple_voice_style"
     private const val KEY_LIVE_HUD = "maple_live_hud_style"
+    private const val KEY_LIVE_OBSERVE = "maple_live_screen_observe"
 
     private const val COMB_MAX_SAMPLES = 256
     private const val DECIMATE_FACTOR = 3
@@ -295,6 +296,17 @@ object MaplePersonaStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LIVE_HUD, style.id)
+            .apply()
+    }
+
+    fun isLiveObserveEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LIVE_OBSERVE, true)
+
+    fun setLiveObserveEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LIVE_OBSERVE, enabled)
             .apply()
     }
 
