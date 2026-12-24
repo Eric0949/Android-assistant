@@ -131,15 +131,68 @@ object ConversationManager {
     }
 
     fun isStopPhrase(spoken: String): Boolean {
-        val lower = spoken.lowercase().trim().trim('.', '!', '?')
+        val lower = spoken.lowercase().trim().trim('.', '!', '?', ',')
         return lower in setOf(
             "stop",
+            "stop it",
+            "stop now",
+            "stop command",
+            "stop everything",
             "goodbye",
             "bye",
             "cancel",
+            "cancel it",
+            "cancel command",
+            "abort",
             "go to sleep",
             "stop listening",
-            "never mind"
+            "never mind",
+            "tigil",
+            "tigil na",
+            "hinto"
+        )
+    }
+
+    private val noPrefixes = setOf(
+        "maple", "mapel", "maypel", "mabel", "maipel", "hey maple", "ok maple",
+        "hey", "ok", "okay"
+    )
+
+    private fun normalizeCancelText(spoken: String): String {
+        var lower = spoken.lowercase().trim().trim('.', '!', '?', ',', ';', ':')
+        for (prefix in noPrefixes) {
+            if (lower.startsWith("$prefix ")) {
+                lower = lower.removePrefix("$prefix ").trim()
+                break
+            }
+        }
+        return lower
+    }
+
+    // Words that always mean: stop the current command.
+    fun isCancelCommand(spoken: String): Boolean {
+        return isStopPhrase(normalizeCancelText(spoken))
+    }
+
+    // Words that mean no / cancel only while a command is running.
+    fun isNoCancelCommand(spoken: String): Boolean {
+        val lower = normalizeCancelText(spoken)
+        return lower in setOf(
+            "no",
+            "no no",
+            "nope",
+            "no stop",
+            "no cancel",
+            "don't",
+            "dont",
+            "do not",
+            "do not do it",
+            "don't do it",
+            "no thanks",
+            "no thank you",
+            "huwag",
+            "huwag na",
+            "ayaw ko"
         )
     }
 }

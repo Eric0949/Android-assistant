@@ -9,7 +9,32 @@ import org.json.JSONObject
 
 object ToolExecutor {
 
+    private class CommandCancelledException : Exception()
+
     suspend fun executeTool(context: Context, name: String, argsJson: String): String {
+        if (CommandCancel.isCancelled()) return "Cancelled by the user. The command was stopped."
+        CommandCancel.beginTool()
+        return try {
+            executeToolInner(context, name, argsJson)
+        } catch (e: CommandCancelledException) {
+            "Cancelled by the user. The command was stopped."
+        } finally {
+            CommandCancel.endTool()
+        }
+    }
+
+    private suspend fun toolDelay(ms: Long) {
+        val end = System.currentTimeMillis() + ms
+        while (true) {
+            if (CommandCancel.isCancelled()) throw CommandCancelledException()
+            val left = end - System.currentTimeMillis()
+            if (left <= 0L) break
+            delay(minOf(50L, left))
+        }
+    }
+
+    private suspend fun executeToolInner(context: Context, name: String, argsJson: String): String {
+        if (CommandCancel.isCancelled()) throw CommandCancelledException()
         val args = try {
             JSONObject(argsJson)
         } catch (ignored: Exception) {
@@ -148,10 +173,10 @@ object ToolExecutor {
                 val sender = args.optString("sender").trim()
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
                 withContext(Dispatchers.Main) { AppIntents.openApp(context, appName) }
-                delay(1400)
+                toolDelay(1400)
                 if (sender.isNotBlank()) {
                     withContext(Dispatchers.Main) { svc.clickByTextOrDesc(sender) }
-                    delay(1100)
+                    toolDelay(1100)
                 }
                 "Visible $appName chat with $sender:\n${svc.readChatThread(20)}"
             }
@@ -164,10 +189,10 @@ object ToolExecutor {
                 val userConfirmedNow = args.optString("user_confirmed", "false").equals("true", ignoreCase = true)
 
                 withContext(Dispatchers.Main) { svc.focusChatInputBox() }
-                delay(350)
+                toolDelay(350)
                 val typed = svc.typeTextFluidly(replyText)
                 if (!typed) return "Could not type reply into chat box."
-                delay(450)
+                toolDelay(450)
 
                 val hitsProtectedKeyword =
                     SafetyGuard.isSensitiveAction(context, replyText) ||
@@ -182,7 +207,7 @@ object ToolExecutor {
                         return "Blocked by protected keyword guard. Reply left as draft: $replyText"
                     }
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
-                    delay(500)
+                    toolDelay(500)
                     return if (sent) "Confirmed and sent reply: $replyText"
                     else "Confirmed, but could not tap Send. Drafted: $replyText"
                 }
@@ -192,7 +217,7 @@ object ToolExecutor {
                 }
 
                 val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
-                delay(500)
+                toolDelay(500)
                 if (sent) "Sent reply: $replyText" else "Drafted reply (tap Send manually): $replyText"
             }
 
@@ -200,9 +225,9 @@ object ToolExecutor {
             "analyze_active_maps_route" -> {
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
                 withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Route options", "Alternate routes", "Overview", "Directions") }
-                delay(550)
+                toolDelay(550)
                 svc.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
+                toolDelay(450)
                 svc.readActiveGoogleMapsRoutes()
             }
 
@@ -210,10 +235,10 @@ object ToolExecutor {
                 val hint = args.optString("route_hint").trim()
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
                 val picked = withContext(Dispatchers.Main) { svc.selectGoogleMapsRouteInPlace(hint) }
-                delay(550)
+                toolDelay(550)
                 if (picked) {
                     withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start", "Go", "Resume") }
-                    delay(450)
+                    toolDelay(450)
                     "Switched active Maps route to $hint without reopening Maps. ${svc.readActiveGoogleMapsRoutes()}"
                 } else {
                     "Could not tap route $hint directly. ${svc.readActiveGoogleMapsRoutes()}"
@@ -223,7 +248,7 @@ object ToolExecutor {
             "switch_to_motorcycle_route" -> {
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
                 val ok = svc.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
+                toolDelay(450)
                 val status = svc.readActiveGoogleMapsRoutes()
                 if (ok) "Switched Maps to Two-wheeler motorcycle route (tolls avoided). $status"
                 else "Two-wheeler tab not visible yet; open Directions or Overview in Maps. $status"
@@ -233,29 +258,29 @@ object ToolExecutor {
                 val newDest = args.optString("destination").trim()
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."
                 withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search along route", "Add stop", "Exit navigation", "Exit", "Close") }
-                delay(850)
+                toolDelay(850)
                 withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Search here", "Choose destination", "Search") }
-                delay(650)
+                toolDelay(650)
                 if (svc.typeTextFluidly(newDest)) {
                     withContext(Dispatchers.Main) { svc.submitSearchAction() }
                 }
-                delay(1500)
+                toolDelay(1500)
                 withContext(Dispatchers.Main) { svc.clickByTextOrDesc(newDest, "Directions", "Add stop") }
-                delay(1200)
+                toolDelay(1200)
                 svc.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
+                toolDelay(450)
                 withContext(Dispatchers.Main) { svc.clickByTextOrDesc("Start") }
-                delay(900)
+                toolDelay(900)
                 "Updated Google Maps motorcycle destination on screen to $newDest. ${svc.dumpScreenSnapshot(60)}"
             }
 
             "navigate_google_maps" -> {
                 val dest = args.optString("destination")
                 val ok = AppIntents.navigateGoogleMaps(context, dest)
-                delay(1600)
+                toolDelay(1600)
                 val svc = AssistantAccessibilityService.instance
                 svc?.selectMotorcycleRouteInPlace(avoidTolls = true)
-                delay(450)
+                toolDelay(450)
                 val screen = svc?.dumpScreenSnapshot(60) ?: ""
                 if (ok) "Launched Google Maps motorcycle navigation to $dest. $screen" else "Failed to open Google Maps."
             }
@@ -268,7 +293,7 @@ object ToolExecutor {
                 val cx = liveW / 2f
                 val cy = liveH / 2f
                 withContext(Dispatchers.Main) { svc.dragOnScreen(cx, cy, cx - dx, cy - dy, 550) }
-                delay(1000)
+                toolDelay(1000)
                 "Dragged map by ($dx, $dy). ${svc.dumpScreenSnapshot(60)}"
             }
 
@@ -282,37 +307,37 @@ object ToolExecutor {
                 when {
                     pkg.contains("netflix", ignoreCase = true) -> {
                         withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "Netflix", title) }
-                        delay(1700)
+                        toolDelay(1700)
                         withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
-                        delay(1200)
+                        toolDelay(1200)
                         withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Resume", "Play") == true }
                     }
                     pkg.contains("youtube", ignoreCase = true) -> {
                         withContext(Dispatchers.Main) { AppIntents.searchInApp(context, "YouTube", title) }
-                        delay(1700)
+                        toolDelay(1700)
                         withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
                     }
                     else -> {
                         withContext(Dispatchers.Main) { AppIntents.openApp(context, pkg) }
-                        delay(1200)
+                        toolDelay(1200)
                         val clicked = withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(title) == true }
                         if (!clicked) {
                             withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search or type web address", "Search") == true }
-                            delay(600)
+                            toolDelay(600)
                             if (svc?.typeTextFluidly(title) == true) {
                                 withContext(Dispatchers.Main) { svc.submitSearchAction() }
                             }
                         }
                     }
                 }
-                delay(1000)
+                toolDelay(1000)
                 "Reopened $title ($category). ${svc?.dumpScreenSnapshot(60).orEmpty()}"
             }
 
             "open_app" -> {
                 val targetApp = args.optString("package_name")
                 val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, targetApp) }
-                delay(1600)
+                toolDelay(1600)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (ok) "Opened $targetApp. $screen" else "App $targetApp not found."
             }
@@ -321,7 +346,7 @@ object ToolExecutor {
                 val app = args.optString("app")
                 val query = args.optString("query")
                 val ok = withContext(Dispatchers.Main) { AppIntents.searchInApp(context, app, query) }
-                delay(1800)
+                toolDelay(1800)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (ok) "Searched $query in $app. $screen" else "Could not find app $app."
             }
@@ -331,7 +356,7 @@ object ToolExecutor {
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
                 if (appName.isNotEmpty()) {
                     withContext(Dispatchers.Main) { AppIntents.openApp(context, appName) }
-                    delay(900)
+                    toolDelay(900)
                 }
                 if (svc.closeCurrentApp(true)) "Closed ${appName.ifEmpty { "current app" }}." else "Returned Home."
             }
@@ -357,7 +382,7 @@ object ToolExecutor {
                     return "Cancelled by user safety prompt for $target."
                 }
                 val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true }
-                delay(1100)
+                toolDelay(1100)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (clicked) "Clicked $target. $screen" else "Could not find $target. $screen"
             }
@@ -366,7 +391,7 @@ object ToolExecutor {
                 val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
                 val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true }
-                delay(1000)
+                toolDelay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
             }
@@ -376,7 +401,7 @@ object ToolExecutor {
                 val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
                 val holdMs = longArg(args, "hold_ms", 650L)
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.longPressAt(x, y, holdMs) == true }
-                delay(holdMs + 250L)
+                toolDelay(holdMs + 250L)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Long-pressed ($x, $y). $screen" else "Long-press failed."
             }
@@ -385,7 +410,7 @@ object ToolExecutor {
                 val x = numArg(args, "x", 0f)
                 val y = numArg(args, "y", 0f)
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.doubleTapAt(x, y) == true }
-                delay(800)
+                toolDelay(800)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Double-tapped ($x, $y). $screen" else "Double-tap failed."
             }
@@ -397,7 +422,7 @@ object ToolExecutor {
                 val ey = numArg(args, "end_y", 0f)
                 val dur = longArg(args, "duration_ms", 350L).coerceIn(80L, 10000L)
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeBetween(sx, sy, ex, ey, dur) == true }
-                delay(dur + 300L)
+                toolDelay(dur + 300L)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Slid finger from ($sx, $sy) to ($ex, $ey) in ${dur}ms. $screen" else "Slide failed."
             }
@@ -412,12 +437,13 @@ object ToolExecutor {
                 val ok = withContext(Dispatchers.Main) {
                     AssistantAccessibilityService.instance?.holdAndDrag(sx, sy, ex, ey, holdMs, dragMs) == true
                 }
-                delay(holdMs + dragMs + 300L)
+                toolDelay(holdMs + dragMs + 300L)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Held at ($sx, $sy) for ${holdMs}ms then slid to ($ex, $ey). $screen" else "Hold and drag failed."
             }
 
             "pinch_xy" -> {
+                if (CommandCancel.isCancelled()) throw CommandCancelledException()
                 val x = numArg(args, "x", 0.5f)
                 val y = numArg(args, "y", 0.5f)
                 val scale = numArg(args, "scale", 1.5f)
@@ -426,7 +452,7 @@ object ToolExecutor {
                 val ok = withContext(Dispatchers.Main) {
                     AssistantAccessibilityService.instance?.pinchAt(x, y, scale, rotate, dur) == true
                 }
-                delay(dur + 350L)
+                toolDelay(dur + 350L)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Pinched at ($x, $y) with scale $scale and rotation ${rotate}deg. $screen" else "Pinch failed."
             }
@@ -460,7 +486,7 @@ object ToolExecutor {
                 }
                 if (strokes.isEmpty()) return "No valid finger strokes found in fingers JSON."
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.multiTouch(strokes) == true }
-                delay(defaultDur + 350L)
+                toolDelay(defaultDur + 350L)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Ran multi-touch gesture with ${strokes.size} fingers. $screen" else "Multi-touch gesture failed."
             }
@@ -468,49 +494,49 @@ object ToolExecutor {
             "swipe_screen" -> {
                 val dir = args.optString("direction", "up")
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeDirection(dir) == true }
-                delay(750)
+                toolDelay(750)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Swiped $dir. $screen" else "Swipe failed."
             }
 
             "swipe_up" -> {
                 withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.swipeUp() }
-                delay(1000)
+                toolDelay(1000)
                 "Swiped up. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
             }
 
             "type_text" -> {
                 val text = args.optString("text")
                 val typed = AssistantAccessibilityService.instance?.typeTextFluidly(text) == true
-                delay(600)
+                toolDelay(600)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (typed) "Typed $text. $screen" else "No input field found. $screen"
             }
 
             "submit_search" -> {
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.submitSearchAction() == true }
-                delay(1400)
+                toolDelay(1400)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (ok) "Submitted search. $screen" else "Press search button manually. $screen"
             }
 
             "go_back" -> {
                 withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.navigateBack() }
-                delay(900)
+                toolDelay(900)
                 "Navigated back. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
             }
 
             "system_action" -> {
                 val act = args.optString("action")
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.performSystemAction(act) == true }
-                delay(750)
+                toolDelay(750)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60).orEmpty()
                 if (ok) "Ran $act. $screen" else "Could not run $act."
             }
 
             "wait_and_read_screen" -> {
                 val s = (args.optString("seconds").toIntOrNull() ?: args.optInt("seconds", 2)).coerceIn(1, 5)
-                delay(s * 1000L)
+                toolDelay(s * 1000L)
                 "Waited $s seconds. ${AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""}"
             }
 

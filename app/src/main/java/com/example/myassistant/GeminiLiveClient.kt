@@ -26,7 +26,8 @@ class GeminiLiveClient(
     private val onTurnComplete: () -> Unit,
     private val onTranscript: (String) -> Unit,
     private val onStatus: (String) -> Unit,
-    private val takeTurnPcm: () -> ByteArray = { ByteArray(0) }
+    private val takeTurnPcm: () -> ByteArray = { ByteArray(0) },
+    private val onUserCancel: () -> Unit = {}
 ) {
     companion object {
         const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
@@ -77,6 +78,8 @@ class GeminiLiveClient(
     private var lastObserveWhileSpeakAt = 0L
     @Volatile
     private var stealthTurn = false
+    @Volatile
+    private var cancelRequested = false
     private val replyBuffer = StringBuilder()
     private val replyLock = Any()
     private val writeLock = Any()
@@ -132,6 +135,8 @@ class GeminiLiveClient(
                 }
 
                 connected = true
+                cancelRequested = false
+                CommandCancel.reset()
                 activeInstance = this@GeminiLiveClient
                 AgentRouter.clearActiveRole()
                 lastFrameSig = ""
@@ -407,6 +412,7 @@ class GeminiLiveClient(
                 ?.optString("text")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { transcript ->
+                    if (handleCancelSpeech(transcript)) return
                     val alreadyDecided = synchronized(turnLock) { turnDecided }
                     if (!alreadyDecided) {
                         val wake = ConversationManager.getWakeWord(context)
@@ -450,6 +456,7 @@ class GeminiLiveClient(
                     for (i in 0 until parts.length()) {
                         val part = parts.getJSONObject(i)
                         part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
+                            if (cancelRequested) return@let
                             val show = synchronized(turnLock) {
                                 when {
                                     stealthTurn -> false
@@ -471,6 +478,7 @@ class GeminiLiveClient(
                         }
                         val inline = part.optJSONObject("inlineData")
                         if (inline != null && inline.optString("mimeType").startsWith("audio/pcm")) {
+                            if (cancelRequested) return@let
                             pauseFramesForAudio = true
                             val pcm = Base64.decode(inline.optString("data"), Base64.DEFAULT)
                             val play = synchronized(turnLock) {
@@ -537,6 +545,7 @@ class GeminiLiveClient(
             }
         }
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
+            if (cancelRequested || CommandCancel.isCancelled()) return
             var runNow = true
             if (VoiceProfileManager.isVoiceLockEnabled(context)) {
                 synchronized(turnLock) {
@@ -598,10 +607,26 @@ class GeminiLiveClient(
         for (calls in callsToRun) executeToolCalls(calls)
     }
 
+    private fun handleCancelSpeech(transcript: String): Boolean {
+        if (cancelRequested) return true
+        val hardStop = ConversationManager.isCancelCommand(transcript)
+        val softNo = ConversationManager.isNoCancelCommand(transcript)
+        if (!hardStop && !(softNo && CommandCancel.isBusy())) return false
+        cancelRequested = true
+        CommandCancel.requestCancel()
+        val rejected = synchronized(turnLock) { turnOwnerRejected }
+        if (!rejected) {
+            if (!stealthTurn) ChatUiBridge.addUser(transcript)
+        }
+        onUserCancel()
+        return true
+    }
+
     private fun executeToolCalls(calls: JSONArray) {
         scope.launch {
             val responses = JSONArray()
             for (i in 0 until calls.length()) {
+                if (CommandCancel.isCancelled()) break
                 val c = calls.getJSONObject(i)
                 val id = c.optString("id")
                 val name = c.getString("name")

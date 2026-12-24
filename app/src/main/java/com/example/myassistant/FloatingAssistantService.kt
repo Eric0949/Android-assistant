@@ -1575,6 +1575,7 @@ class FloatingAssistantService : Service() {
             return
         }
         wakeScreenIfOff()
+        CommandCancel.reset()
         liveSessionActive = true
         liveConnected = false
         modelSpeaking = false
@@ -1596,7 +1597,9 @@ class FloatingAssistantService : Service() {
             apiKey = apiKey,
             modelId = GeminiLiveClient.DEFAULT_LIVE_MODEL,
             onAudioPcm24k = { pcm ->
-                if (liveClient?.isStealthTurn() == true) {
+                if (CommandCancel.isCancelled()) {
+                    // User stopped the command: stay silent.
+                } else if (liveClient?.isStealthTurn() == true) {
                     // Stealth mode: never play model voice.
                 } else {
                     modelSpeaking = true
@@ -1645,6 +1648,7 @@ class FloatingAssistantService : Service() {
                 } else if (isSleepCommand(text)) {
                     mainHandler.post { enterSleepMode() }
                 } else if (ConversationManager.isStopPhrase(text)) {
+                    CommandCancel.requestCancel()
                     mainHandler.post { enterStandbyMode() }
                 } else if (liveSessionActive) {
                     if (liveClient?.isStealthTurn() == true) {
@@ -1696,6 +1700,10 @@ class FloatingAssistantService : Service() {
                     turnPcm.reset()
                     bytes
                 }
+            },
+            onUserCancel = {
+                CommandCancel.requestCancel()
+                mainHandler.post { enterStandbyMode() }
             }
         )
         liveClient = client
