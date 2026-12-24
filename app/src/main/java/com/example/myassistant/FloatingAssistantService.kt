@@ -835,7 +835,17 @@ class FloatingAssistantService : Service() {
         val notif = buildNotification(initialText)
         try {
             if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                try {
+                    // Microphone type lets Maple hear the user while another app is open.
+                    startForeground(
+                        NOTIF_ID,
+                        notif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                } catch (ignored: Exception) {
+                    // Background start: keep the overlay service without the microphone type.
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                }
             } else {
                 startForeground(NOTIF_ID, notif)
             }
