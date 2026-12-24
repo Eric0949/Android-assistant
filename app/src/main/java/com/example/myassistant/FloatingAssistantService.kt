@@ -1725,6 +1725,10 @@ class FloatingAssistantService : Service() {
         val clean = text.trim()
         if (clean.isEmpty()) return
         if (liveClient?.isStealthTurn() == true) return
+        if (MaplePersonaStore.isCommandPromptHidden(this)) {
+            hideLiveCard()
+            return
+        }
         val card = ensureLiveCardView() ?: return
         if (!status && clean == lastLiveCardText) return
         lastLiveCardText = if (status) lastLiveCardText else clean

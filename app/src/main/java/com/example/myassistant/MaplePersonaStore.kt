@@ -131,6 +131,7 @@ object MaplePersonaStore {
     private const val KEY_VOICE = "maple_voice_style"
     private const val KEY_LIVE_HUD = "maple_live_hud_style"
     private const val KEY_LIVE_OBSERVE = "maple_live_screen_observe"
+    private const val KEY_HIDE_COMMAND_PROMPT = "maple_hide_command_prompt"
 
     private const val COMB_MAX_SAMPLES = 256
     private const val DECIMATE_FACTOR = 3
@@ -307,6 +308,17 @@ object MaplePersonaStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_LIVE_OBSERVE, enabled)
+            .apply()
+    }
+
+    fun isCommandPromptHidden(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HIDE_COMMAND_PROMPT, false)
+
+    fun setCommandPromptHidden(context: Context, hidden: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HIDE_COMMAND_PROMPT, hidden)
             .apply()
     }
 

@@ -185,6 +185,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
     private var liveScreenObserve by mutableStateOf(true)
+    private var hideCommandPrompt by mutableStateOf(false)
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
@@ -225,6 +226,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         voiceStyle = MaplePersonaStore.getVoice(this)
         liveHudStyle = MaplePersonaStore.getLiveHud(this)
         liveScreenObserve = MaplePersonaStore.isLiveObserveEnabled(this)
+        hideCommandPrompt = MaplePersonaStore.isCommandPromptHidden(this)
         installedAppsList = AppIntents.listInstalledApps(this)
         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
@@ -435,7 +437,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             ChatUiBridge.isResponding -> "Responding..."
                             else -> ""
                         }
-                        AnimatedVisibility(visible = busyStatus.isNotBlank()) {
+                        AnimatedVisibility(visible = busyStatus.isNotBlank() && !hideCommandPrompt) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -628,6 +630,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 val next = !liveScreenObserve
                                 MaplePersonaStore.setLiveObserveEnabled(this@MainActivity, next)
                                 liveScreenObserve = next
+                            },
+                            currentHidePrompt = hideCommandPrompt,
+                            onToggleHidePrompt = {
+                                val next = !hideCommandPrompt
+                                MaplePersonaStore.setCommandPromptHidden(this@MainActivity, next)
+                                hideCommandPrompt = next
                             },
                             onSelectAvatar = { chosen ->
                                 avatarStyle = chosen
@@ -1233,6 +1241,8 @@ fun AvatarAndVoiceDialog(
     currentLiveHud: MapleLiveHudStyle,
     currentLiveObserve: Boolean,
     onToggleLiveObserve: () -> Unit,
+    currentHidePrompt: Boolean,
+    onToggleHidePrompt: () -> Unit,
     onSelectAvatar: (MapleAvatarStyle) -> Unit,
     onSelectVoice: (MapleVoiceStyle) -> Unit,
     onSelectLiveHud: (MapleLiveHudStyle) -> Unit,
@@ -1288,6 +1298,17 @@ fun AvatarAndVoiceDialog(
                     Text(
                         if (currentLiveObserve) "Live Screen Observe: ON (tap to turn off)"
                         else "Live Screen Observe: OFF (tap to turn on)"
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Command Prompt", style = MaterialTheme.typography.titleSmall)
+                OutlinedButton(
+                    onClick = onToggleHidePrompt,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (currentHidePrompt) "Hide Command Prompt: ON (tap to show)"
+                        else "Hide Command Prompt: OFF (tap to hide)"
                     )
                 }
                 Spacer(modifier = Modifier.height(4.dp))
