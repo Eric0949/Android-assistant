@@ -62,9 +62,9 @@ enum class AgentRole(
     SYSTEM(
         "system",
         "System Agent",
-        "You are the System Specialist. Open or close apps, set alarms, change the wake word, save facts and routines, run system actions, and run ADB shell commands with adb_shell when Embedded ADB is paired.",
-        listOf("system", "settings", "alarm", "wake word", "routine", "adb", "shell", "terminal"),
-        setOf("close_app", "set_alarm", "set_wake_word", "save_custom_routine", "system_action", "adb_shell")
+        "You are the System Specialist. Open or close apps, set alarms, change the wake word, save facts and routines, and run system actions.",
+        listOf("system", "settings", "alarm", "wake word", "routine"),
+        setOf("close_app", "set_alarm", "set_wake_word", "save_custom_routine", "system_action")
     ),
     GENERAL(
         "general",
@@ -205,7 +205,7 @@ object AgentRouter {
             AgentRole.SYSTEM,
             strong = listOf(
                 "alarm", "wake word", "close app", "exit app", "open settings", "remember",
-                "routine", "github", "upgrade", "system", "flashlight", "wifi", "adb", "shell", "terminal",
+                "routine", "github", "upgrade", "system", "flashlight", "wifi",
                 "bluetooth", "airplane", "brightness", "settings", "notification",
                 "notifications", "isara", "patayin", "screenshot", "timer", "stopwatch"
             ),

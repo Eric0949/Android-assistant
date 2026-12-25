@@ -615,20 +615,6 @@ object ToolExecutor {
                 msg
             }
 
-            // Built-in ADB shell (no root, no separate Shizuku app)
-            "adb_shell" -> {
-                val command = args.optString("command").trim()
-                if (command.isEmpty()) return "No shell command provided."
-                if (!EmbeddedAdb.isPaired(context)) {
-                    return "Embedded ADB shell is not paired. Open Maple Settings > ADB Shell, tap Start Pairing, and enter the 6-digit code from Wireless Debugging."
-                }
-                if (EmbeddedAdb.isDangerousCommand(command)) {
-                    val approved = SafetyGuard.requestUserConfirmation(context, "Run ADB shell command: $command")
-                    if (!approved) return "Cancelled by user safety prompt for shell command: $command"
-                }
-                EmbeddedAdb.runShell(context, command)
-            }
-
             else -> "Unknown tool: $name"
         }
     }
