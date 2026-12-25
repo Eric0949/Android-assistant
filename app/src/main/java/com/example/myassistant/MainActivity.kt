@@ -59,6 +59,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -315,6 +317,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             MaterialTheme(colorScheme = themeColors) {
                 Surface(modifier = Modifier.fillMaxSize(), color = themeColors.background) {
                     val listState = rememberLazyListState()
+                    var showAttachMenu by remember { mutableStateOf(false) }
                     LaunchedEffect(messages.size, isGenerating) {
                         if (messages.isNotEmpty()) {
                             listState.animateScrollToItem(messages.size - 1)
@@ -525,40 +528,50 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            FilledTonalButton(
-                                onClick = { capturePhotoLauncher.launch(null) },
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Text("Cam", style = MaterialTheme.typography.labelSmall)
-                            }
-                            FilledTonalButton(
-                                onClick = { pickPhotoLauncher.launch("image/*") },
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Text("Pic", style = MaterialTheme.typography.labelSmall)
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    pickDocLauncher.launch(
-                                        arrayOf(
-                                            "application/pdf",
-                                            "text/*",
-                                            "application/msword",
-                                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                            "application/vnd.ms-excel",
-                                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                                        )
+                            Box {
+                                FilledTonalButton(
+                                    onClick = { showAttachMenu = true },
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(0.dp),
+                                    modifier = Modifier.size(42.dp)
+                                ) {
+                                    Text("+", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                }
+                                DropdownMenu(
+                                    expanded = showAttachMenu,
+                                    onDismissRequest = { showAttachMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Camera") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            capturePhotoLauncher.launch(null)
+                                        }
                                     )
-                                },
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Text("Doc", style = MaterialTheme.typography.labelSmall)
+                                    DropdownMenuItem(
+                                        text = { Text("Photo") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            pickPhotoLauncher.launch("image/*")
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Document") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            pickDocLauncher.launch(
+                                                arrayOf(
+                                                    "application/pdf",
+                                                    "text/*",
+                                                    "application/msword",
+                                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                                    "application/vnd.ms-excel",
+                                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                                                )
+                                            )
+                                        }
+                                    )
+                                }
                             }
                             OutlinedTextField(
                                 value = promptInput,
@@ -568,23 +581,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 shape = RoundedCornerShape(28.dp),
                                 maxLines = 4
                             )
-                            FilledTonalButton(
-                                onClick = {
-                                    if (isListening) {
-                                        isListening = false
-                                        speechRecognizer?.cancel()
-                                    } else {
-                                        isListening = true
-                                        speakReplies = true
-                                        startListening()
-                                    }
-                                },
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(0.dp),
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Text(if (isListening) "..." else "Mic", style = MaterialTheme.typography.labelSmall)
-                            }
                             Button(
                                 onClick = {
                                     val text = promptInput.trim()

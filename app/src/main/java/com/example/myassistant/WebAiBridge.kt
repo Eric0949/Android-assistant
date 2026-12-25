@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
@@ -369,12 +370,29 @@ object WebAiBridge {
 
     // --- Agent Prompting & Polling ---
 
+    // Show the Maple chat screen so the user can see the search result.
+    private fun bringChatToFront(context: Context) {
+        if (GeminiLiveClient.isStealthActive()) return
+        try {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
+
     suspend fun askWebsiteAgent(
         context: Context,
         prompt: String,
         jpegBytes: ByteArray? = null,
         onProgress: (String) -> Unit = {}
     ): WebAiResult {
+        withContext(Dispatchers.Main) { bringChatToFront(context) }
         val cfg = loadConfig(context)
         var attachedByBridge = false
         var attachedOk = false
