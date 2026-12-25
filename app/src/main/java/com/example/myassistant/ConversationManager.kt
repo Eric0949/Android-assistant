@@ -78,9 +78,43 @@ object ConversationManager {
         return trimmed.substring(match.range.last + 1).trim()
     }
 
+    // Stealth is opt-in: the user must say a stealth word on purpose, e.g.
+    // "Maple stealth open camera" or "Maple, go into stealth mode, ...".
+    private val stealthOnPrefix = Regex(
+        "^(?:go\\s+(?:into\\s+)?|enter\\s+|use\\s+|activate\\s+)?(?:stealth(?:\\s+mode)?|quiet\\s+mode|incognito(?:\\s+mode)?)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun stealthPrefixMatch(text: String): MatchResult? {
+        val lead = text.takeWhile { it in ".,:;- " }.length
+        return stealthOnPrefix.find(text.substring(lead))
+    }
+
     fun isStealthCommand(spoken: String, wakeWord: String): Boolean {
-        val rest = stripLeadingWakeWord(spoken, wakeWord) ?: return false
-        return rest.isNotBlank()
+        if (isStealthOffCommand(spoken, wakeWord)) return false
+        val candidates = ArrayList<String>()
+        candidates.add(spoken.trim())
+        stripLeadingWakeWord(spoken, wakeWord)?.let { candidates.add(it.trim()) }
+        for (raw in candidates) {
+            if (raw.isEmpty()) continue
+            val lead = raw.takeWhile { it in ".,:;- " }.length
+            val body = raw.substring(lead)
+            val m = stealthOnPrefix.find(body) ?: continue
+            val rest = body.substring(m.range.last + 1).trimStart(' ', ',', ':', ';', '-')
+            if (rest.startsWith("off", ignoreCase = true) || rest.startsWith("cancel", ignoreCase = true)) continue
+            return true
+        }
+        return false
+    }
+
+    // Removes the wake word and the stealth word from the command text.
+    fun stripStealthKeyword(spoken: String, wakeWord: String): String {
+        val stripped = stripLeadingWakeWord(spoken, wakeWord)
+        val raw = (stripped ?: spoken).trim()
+        if (raw.isEmpty()) return ""
+        val lead = raw.takeWhile { it in ".,:;- " }.length
+        val m = stealthOnPrefix.find(raw.substring(lead)) ?: return raw
+        return raw.substring(lead + m.range.last + 1).trimStart(' ', ',', ':', ';', '-').trim()
     }
 
     private val stealthOffPhrases = setOf(

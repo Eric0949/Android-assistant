@@ -1672,10 +1672,10 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val remainder = ConversationManager.stripWakeWord(wakeHit, wake)
-                val stealth = ConversationManager.isStealthCommand(wakeHit, wake) &&
-                    !ConversationManager.isStealthOffCommand(wakeHit, wake)
+                val stealth = ConversationManager.isStealthCommand(wakeHit, wake)
+                val prompt = if (stealth) ConversationManager.stripStealthKeyword(wakeHit, wake) else remainder
                 returnToStandbyAfterTurn = false
-                exitStandbyMode(startLiveNow = true, initialPrompt = remainder, stealth = stealth)
+                exitStandbyMode(startLiveNow = true, initialPrompt = prompt, stealth = stealth)
             }
             return
         }
@@ -1699,9 +1699,9 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val cleaned = ConversationManager.stripWakeWord(first, wake).ifBlank { first }
-                val stealth = ConversationManager.isStealthCommand(first, wake) &&
-                    !ConversationManager.isStealthOffCommand(first, wake)
-                startLiveSession(cleaned, stealth)
+                val stealth = ConversationManager.isStealthCommand(first, wake)
+                val prompt = if (stealth) ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned } else cleaned
+                startLiveSession(prompt, stealth)
             }
             return
         }
@@ -1722,9 +1722,9 @@ class FloatingAssistantService : Service() {
             }
             continuousConversation = true
             val remainder = ConversationManager.stripWakeWord(matched, wake)
-            val stealth = ConversationManager.isStealthCommand(matched, wake) &&
-                !ConversationManager.isStealthOffCommand(matched, wake)
-            startLiveSession(remainder, stealth)
+            val stealth = ConversationManager.isStealthCommand(matched, wake)
+            val prompt = if (stealth) ConversationManager.stripStealthKeyword(matched, wake) else remainder
+            startLiveSession(prompt, stealth)
         }
     }
 

@@ -80,6 +80,7 @@ class GeminiLiveClient(
     private var lastObserveWhileSpeakAt = 0L
     @Volatile
     private var stealthTurn = false
+    private var initialStealthPromptActive = false
     @Volatile
     private var activeModelId: String = modelId
     @Volatile
@@ -212,6 +213,7 @@ class GeminiLiveClient(
             if (initialPrompt.isNotBlank()) {
                 // The wake-word owner check already passed for this command.
                 synchronized(turnLock) { turnDecided = true }
+                initialStealthPromptActive = stealth
                 if (stealth) {
                     sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
                 } else {
@@ -406,7 +408,7 @@ class GeminiLiveClient(
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
             "Voice style: ${voice.speakingStyleInstruction} " +
-            "Stealth mode: if the user starts a command with the wake word \"$wakeWord\" at the very start (for example \"$wakeWord open YouTube\"), run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
+            "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth open YouTube\" or \"go into stealth mode\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "If the user says \"stealth off\", \"cancel stealth\", or \"$wakeWord stealth off\", stealth mode is canceled: confirm with one short spoken sentence and continue normally. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
             "You are the coordinator of Maple multi-agent team: Navigation Agent (maps and routes), Shopping Agent (prices and Shopee/Lazada), Web Search Agent (web facts and news), Creative Agent (images and videos), Media Control Agent (music, Netflix, YouTube, volume), Messaging Agent, and System Agent. " +
@@ -482,8 +484,11 @@ class GeminiLiveClient(
                         val wake = ConversationManager.getWakeWord(context)
                         if (ConversationManager.isStealthOffCommand(transcript, wake)) {
                             stealthTurn = false
-                        } else if (ConversationManager.hasLeadingWakeWord(transcript, wake)) {
+                        } else if (ConversationManager.isStealthCommand(transcript, wake)) {
                             stealthTurn = true
+                        } else if (!initialStealthPromptActive) {
+                            // Stealth is not default: a normal turn speaks and shows text again.
+                            stealthTurn = false
                         }
                         var startCheck = false
                         val gen = synchronized(turnLock) {
@@ -642,6 +647,7 @@ class GeminiLiveClient(
             onTranscript(fullReply)
         }
         pauseFramesForAudio = false
+        initialStealthPromptActive = false
         onTurnComplete()
     }
 
