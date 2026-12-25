@@ -39,9 +39,11 @@ object VoiceProfileManager {
     private const val SAMPLE_RATE = 16000
     private const val FRAME_SIZE = 512
     private const val HOP_SIZE = 256
-    private const val NUM_BANDS = 20
-    private const val ENROLL_TAKES = 3
-    private const val ENROLL_TAKE_MS = 2600
+    private const val NUM_BANDS = 24
+    private const val ENROLL_TAKES = 5
+    private const val ENROLL_MIN_TAKES = 3
+    private const val ENROLL_MAX_ATTEMPTS = 8
+    private const val ENROLL_TAKE_MS = 2800
     private const val VERIFY_CAPTURE_MS = 2000
     private const val MAX_VERIFY_SECONDS = 4
     private const val MAX_TURN_BUFFER_BYTES = 192000
@@ -115,8 +117,10 @@ object VoiceProfileManager {
     ): String = withContext(Dispatchers.IO) {
         val takes = ArrayList<VoiceFeatures>()
         var lastProblem = "Not enough clear speech detected. Speak closer to the mic and retry."
-        for (take in 0 until ENROLL_TAKES) {
-            if (take > 0) Thread.sleep(220L)
+        var attempts = 0
+        while (takes.size < ENROLL_TAKES && attempts < ENROLL_MAX_ATTEMPTS) {
+            if (attempts > 0) Thread.sleep(220L)
+            attempts++
             val pcm = capturePcmSamples(durationMs = ENROLL_TAKE_MS)
             if (pcm == null) {
                 lastProblem = "Microphone busy or permission denied. Try enrolling again."
@@ -130,8 +134,9 @@ object VoiceProfileManager {
             }
             takes.add(features)
         }
-        if (takes.isEmpty()) {
-            return@withContext lastProblem
+        if (takes.size < ENROLL_MIN_TAKES) {
+            return@withContext if (takes.isEmpty()) lastProblem
+            else "Only ${takes.size} clear samples captured. Need at least $ENROLL_MIN_TAKES. Re-enroll in a quiet place."
         }
 
         val embeddingsJson = JSONArray()
@@ -282,31 +287,45 @@ object VoiceProfileManager {
         }
         var bestSimilarity = -1f
         var dimensionMismatch = false
+        val centroid = FloatArray(live.embedding.size)
+        var matchedCount = 0
         for (enrolledVec in profile.embeddings) {
             if (enrolledVec.size != live.embedding.size) {
                 dimensionMismatch = true
                 continue
             }
+            matchedCount++
+            for (i in centroid.indices) centroid[i] += enrolledVec[i]
             val sim = cosineSimilarity(enrolledVec, live.embedding)
             if (sim > bestSimilarity) bestSimilarity = sim
         }
-        if (bestSimilarity < -0.5f) {
+        if (matchedCount == 0) {
             return if (dimensionMismatch) {
                 VerificationResult(false, 0f, true, "Voiceprint format changed. Re-enroll owner voice.")
             } else {
                 VerificationResult(false, 0f, true, "Corrupted voiceprint vector.")
             }
         }
-        val similarity = bestSimilarity
+        if (bestSimilarity < -0.5f) {
+            return VerificationResult(false, 0f, true, "Corrupted voiceprint vector.")
+        }
+        // Average all enrollment samples into one stable voice template and blend
+        // it with the best single sample score.
+        var centroidNormSq = 0f
+        for (i in centroid.indices) centroidNormSq += centroid[i] * centroid[i]
+        val centroidNorm = sqrt(centroidNormSq).coerceAtLeast(1e-6f)
+        for (i in centroid.indices) centroid[i] /= centroidNorm
+        val centroidSimilarity = cosineSimilarity(centroid, live.embedding)
+        val similarity = (bestSimilarity * 0.6f + centroidSimilarity * 0.4f).coerceIn(-1f, 1f)
 
         val validPitches = profile.pitches.filter { it > 40f }
         val pitchOk = if (live.pitchHz <= 40f || validPitches.isEmpty()) {
             true
         } else {
-            val minP = validPitches.min()
-            val maxP = validPitches.max()
-            val lowBound = maxOf(minP * 0.78f, minP - 30f)
-            val highBound = maxOf(maxP * 1.26f, maxP + 30f)
+            val sorted = validPitches.sorted()
+            val medianPitch = sorted[sorted.size / 2]
+            val lowBound = maxOf(medianPitch * 0.80f, medianPitch - 28f)
+            val highBound = maxOf(medianPitch * 1.22f, medianPitch + 28f)
             live.pitchHz in lowBound..highBound
         }
 
