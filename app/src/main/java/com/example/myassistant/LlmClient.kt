@@ -55,7 +55,7 @@ class LlmClient(
         for ((epUrl, epKey, epModel) in pool) {
             val key = epKey.trim()
             if (key.isBlank()) continue
-            val cleanModel = epModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
+            val cleanModel = normalizeModel(epModel)
             val result = if (epUrl.contains("googleapis", ignoreCase = true) || epUrl.isBlank()) {
                 val agentResult = runAgentWithTools(context, key, cleanModel, userText, screenContext, agentRole, onToolCall)
                 if (agentResult.first) agentResult
@@ -113,8 +113,19 @@ class LlmClient(
     companion object {
         private val GEMINI_HOST = "generativelanguage" + ".googleapis.com"
         val DEFAULT_BASE_URL = "https://$GEMINI_HOST/v1beta/openai"
-        const val DEFAULT_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+        private val FALLBACK_MODELS = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
         private const val MAX_AGENT_TOOL_ROUNDS = 6
+
+        // Old model names return HTTP 404. Map them to the current replacements.
+        fun normalizeModel(raw: String): String {
+            val name = raw.trim().removePrefix("models/")
+            return when (name.lowercase()) {
+                "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite" -> "gemini-3.5-flash-lite"
+                "gemini-2.5-pro", "gemini-3.8-flash" -> "gemini-3.8-flash"
+                else -> name.ifBlank { DEFAULT_MODEL }
+            }
+        }
 
         private val chatHistory = ArrayList<Pair<String, String>>()
 
@@ -148,7 +159,7 @@ class LlmClient(
             val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
             val url = prefs.getString("base_url", DEFAULT_BASE_URL).orEmpty().ifBlank { DEFAULT_BASE_URL }
             val key = prefs.getString("api_key", "").orEmpty().trim()
-            val mod = prefs.getString("model", DEFAULT_MODEL).orEmpty().ifBlank { DEFAULT_MODEL }
+            val mod = normalizeModel(prefs.getString("model", DEFAULT_MODEL).orEmpty())
             return LlmClient(url, key, mod)
         }
 
@@ -158,7 +169,7 @@ class LlmClient(
             context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE).edit()
                 .putString("base_url", cleanedUrl)
                 .putString("api_key", apiKey.trim())
-                .putString("model", model.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL })
+                .putString("model", normalizeModel(model))
                 .apply()
         }
 
@@ -238,9 +249,8 @@ class LlmClient(
         ): Pair<Boolean, String> {
             val modelQueue = ArrayList<String>()
             cachedWorkingModel?.let { modelQueue.add(it) }
-            modelQueue.add(preferredModel)
-            modelQueue.add("gemini-2.5-flash")
-            modelQueue.add("gemini-2.5-flash-lite")
+            modelQueue.add(normalizeModel(preferredModel))
+            modelQueue.addAll(FALLBACK_MODELS)
 
             val declarations = ToolSchema.declarations(AgentRouter.exposedTools(role) - "assign_agent")
             val tools = JSONArray().put(JSONObject().put("functionDeclarations", declarations))
@@ -408,18 +418,16 @@ class LlmClient(
             if (key.isBlank()) {
                 return false to "No Gemini API key found. Open Settings > API Pool and tap Save."
             }
-            val savedModel = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
-                .getString("model", DEFAULT_MODEL)
-                .orEmpty()
-                .trim()
-                .removePrefix("models/")
-                .ifBlank { DEFAULT_MODEL }
+            val savedModel = normalizeModel(
+                context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+                    .getString("model", DEFAULT_MODEL)
+                    .orEmpty()
+            )
 
             val queue = ArrayList<String>()
-            cachedWorkingModel?.let { queue.add(it) }
+            cachedWorkingModel?.let { queue.add(normalizeModel(it)) }
             queue.add(savedModel)
-            queue.add("gemini-2.5-flash")
-            queue.add("gemini-2.5-flash-lite")
+            queue.addAll(FALLBACK_MODELS)
 
             val tried = HashSet<String>()
             var discoveredAdded = false

@@ -1722,7 +1722,7 @@ fun ApiSettingsDialog(onDismiss: () -> Unit) {
     val prefs = remember { ctx.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE) }
     var baseUrl by remember { mutableStateOf(prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL) ?: "") }
     var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
-    var model by remember { mutableStateOf(prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: "") }
+    var model by remember { mutableStateOf(LlmClient.normalizeModel(prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: "")) }
     var bUrl by remember { mutableStateOf("") }
     var bKey by remember { mutableStateOf("") }
     var bModel by remember { mutableStateOf("") }

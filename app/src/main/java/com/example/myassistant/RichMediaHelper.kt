@@ -73,12 +73,11 @@ object RichMediaHelper {
         if (key.isBlank()) {
             return@withContext false to "No Gemini API key configured. Open Settings > API Pool."
         }
-        val savedModel = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
-            .getString("model", LlmClient.DEFAULT_MODEL)
-            .orEmpty()
-            .trim()
-            .removePrefix("models/")
-            .ifBlank { LlmClient.DEFAULT_MODEL }
+        val savedModel = LlmClient.normalizeModel(
+            context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+                .getString("model", LlmClient.DEFAULT_MODEL)
+                .orEmpty()
+        )
 
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val parts = JSONArray()
@@ -95,7 +94,7 @@ object RichMediaHelper {
             .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
             .toString()
 
-        val candidates = listOf(savedModel, "gemini-2.5-flash", "gemini-2.5-flash-lite").distinct()
+        val candidates = listOf(savedModel, "gemini-3.5-flash-lite", "gemini-3.8-flash").distinct()
         var lastError = "Photo analysis failed."
         for (modelName in candidates) {
             try {
