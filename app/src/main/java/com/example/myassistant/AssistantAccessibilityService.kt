@@ -295,32 +295,76 @@ class AssistantAccessibilityService : AccessibilityService() {
         } else false
     }
 
+    // Human-like gesture helpers
+
+    private val humanRng = java.util.Random()
+
+    private fun humanOffset(maxPx: Float = 3f): Float = (humanRng.nextFloat() * 2f - 1f) * maxPx
+
+    private fun humanMs(baseMs: Long, spread: Float = 0.22f): Long {
+        val factor = 1f + (humanRng.nextFloat() * 2f - 1f) * spread
+        return (baseMs * factor).toLong().coerceAtLeast(40L)
+    }
+
+    private fun humanTapMs(): Long = 70L + humanRng.nextInt(45).toLong()
+
+    private fun clampToScreen(x: Float, y: Float): Pair<Float, Float> {
+        val (liveW, liveH) = getLiveScreenSize()
+        return x.coerceIn(0f, (liveW - 1).toFloat()) to y.coerceIn(0f, (liveH - 1).toFloat())
+    }
+
+    private fun jitteredPoint(x: Float, y: Float, maxPx: Float = 3f): Pair<Float, Float> {
+        val (nx, ny) = normalizeTapCoordinates(x, y)
+        return clampToScreen(nx + humanOffset(maxPx), ny + humanOffset(maxPx))
+    }
+
+    // Curved swipe path, like a real thumb moving on glass.
+    private fun humanSwipePath(sx: Float, sy: Float, ex: Float, ey: Float): Path {
+        val dx = ex - sx
+        val dy = ey - sy
+        val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+        val bendMag = (len * (0.025f + humanRng.nextFloat() * 0.05f)).coerceAtMost(60f)
+        val side = if (humanRng.nextBoolean()) 1f else -1f
+        val nx = -dy / len
+        val ny = dx / len
+        val (ctrlX, ctrlY) = clampToScreen(
+            (sx + ex) / 2f + nx * bendMag * side,
+            (sy + ey) / 2f + ny * bendMag * side
+        )
+        return Path().apply {
+            moveTo(sx, sy)
+            quadTo(ctrlX, ctrlY, ex, ey)
+        }
+    }
+
     // Gestures & system actions
 
     fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
-        val (tx, ty) = normalizeTapCoordinates(x, y)
+        val (tx, ty) = jitteredPoint(x, y, 2.5f)
         TouchRippleOverlay.showTapRipple(this, tx, ty)
         val path = Path().apply { moveTo(tx, ty) }
-        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 80)).build()
+        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, humanTapMs())).build()
         return dispatchGesture(gesture, null, null)
     }
 
     fun longPressAt(x: Float, y: Float, holdMs: Long = 650L): Boolean {
-        val (tx, ty) = normalizeTapCoordinates(x, y)
-        TouchRippleOverlay.showTapRipple(this, tx, ty)
+        val (tx, ty) = jitteredPoint(x, y, 2.5f)
+        val hold = holdMs + humanRng.nextInt(60).toLong()
+        TouchRippleOverlay.showHold(this, tx, ty, hold)
         val path = Path().apply { moveTo(tx, ty) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, holdMs)
+        val stroke = GestureDescription.StrokeDescription(path, 0, hold)
         return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     fun dragOnScreen(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 500): Boolean {
-        val (sx, sy) = normalizeTapCoordinates(startX, startY)
-        val (ex, ey) = normalizeTapCoordinates(endX, endY)
-        TouchRippleOverlay.showTapRipple(this, sx, sy)
-        val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
-        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, durationMs)).build()
+        val (sx, sy) = jitteredPoint(startX, startY, 3f)
+        val (ex, ey) = jitteredPoint(endX, endY, 4f)
+        val ms = humanMs(durationMs)
+        val path = humanSwipePath(sx, sy, ex, ey)
+        TouchRippleOverlay.showSwipe(this, path, ms)
+        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build()
         return dispatchGesture(gesture, null, null)
     }
 
@@ -334,11 +378,14 @@ class AssistantAccessibilityService : AccessibilityService() {
     )
 
     fun doubleTapAt(x: Float, y: Float): Boolean {
-        val (tx, ty) = normalizeTapCoordinates(x, y)
-        TouchRippleOverlay.showTapRipple(this, tx, ty)
-        val path = Path().apply { moveTo(tx, ty) }
-        val first = GestureDescription.StrokeDescription(path, 0, 60)
-        val second = GestureDescription.StrokeDescription(path, 190, 60)
+        val (tx1, ty1) = jitteredPoint(x, y, 2.5f)
+        val (tx2, ty2) = clampToScreen(tx1 + humanOffset(4f), ty1 + humanOffset(4f))
+        val gap = 160L + humanRng.nextInt(50).toLong()
+        TouchRippleOverlay.showDoubleTap(this, tx1, ty1, tx2, ty2, gap)
+        val firstPath = Path().apply { moveTo(tx1, ty1) }
+        val secondPath = Path().apply { moveTo(tx2, ty2) }
+        val first = GestureDescription.StrokeDescription(firstPath, 0, humanTapMs())
+        val second = GestureDescription.StrokeDescription(secondPath, gap, humanTapMs())
         val gesture = GestureDescription.Builder()
             .addStroke(first)
             .addStroke(second)
@@ -347,11 +394,11 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun swipeBetween(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long = 350L): Boolean {
-        val ms = durationMs.coerceIn(80L, 10000L)
-        val (sx, sy) = normalizeTapCoordinates(startX, startY)
-        val (ex, ey) = normalizeTapCoordinates(endX, endY)
-        TouchRippleOverlay.showTapRipple(this, sx, sy)
-        val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+        val ms = humanMs(durationMs.coerceIn(80L, 10000L))
+        val (sx, sy) = jitteredPoint(startX, startY, 3f)
+        val (ex, ey) = jitteredPoint(endX, endY, 4f)
+        val path = humanSwipePath(sx, sy, ex, ey)
+        TouchRippleOverlay.showSwipe(this, path, ms)
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, ms))
             .build()
@@ -366,13 +413,13 @@ class AssistantAccessibilityService : AccessibilityService() {
         holdMs: Long = 600L,
         dragMs: Long = 500L
     ): Boolean {
-        val hold = holdMs.coerceIn(100L, 5000L)
-        val drag = dragMs.coerceIn(80L, 10000L)
-        val (sx, sy) = normalizeTapCoordinates(startX, startY)
-        val (ex, ey) = normalizeTapCoordinates(endX, endY)
-        TouchRippleOverlay.showTapRipple(this, sx, sy)
+        val hold = (holdMs + humanRng.nextInt(60).toLong()).coerceIn(100L, 5000L)
+        val drag = humanMs(dragMs.coerceIn(80L, 10000L))
+        val (sx, sy) = jitteredPoint(startX, startY, 2.5f)
+        val (ex, ey) = jitteredPoint(endX, endY, 4f)
         val holdPath = Path().apply { moveTo(sx, sy) }
-        val dragPath = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
+        val dragPath = humanSwipePath(sx, sy, ex, ey)
+        TouchRippleOverlay.showSwipe(this, dragPath, drag, hold)
         val holdStroke = GestureDescription.StrokeDescription(holdPath, 0, hold, true)
         val dragStroke = holdStroke.continueStroke(dragPath, 0, drag, false)
         val gesture = GestureDescription.Builder()
@@ -391,7 +438,7 @@ class AssistantAccessibilityService : AccessibilityService() {
     ): Boolean {
         val ms = durationMs.coerceIn(100L, 5000L)
         val (liveW, liveH) = getLiveScreenSize()
-        val (cx, cy) = normalizeTapCoordinates(centerX, centerY)
+        val (cx, cy) = jitteredPoint(centerX, centerY, 3f)
         val minSide = minOf(liveW, liveH).toFloat()
         val startOff = minSide * 0.10f
         val endOff = (startOff * scale.coerceIn(0.2f, 4f)).coerceIn(minSide * 0.02f, minSide * 0.42f)
@@ -408,7 +455,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             moveTo(clampX(cx + startOff), clampY(cy))
             lineTo(clampX(cx + dx), clampY(cy + dy))
         }
-        TouchRippleOverlay.showTapRipple(this, cx, cy)
+        TouchRippleOverlay.showTouch(this, cx, cy)
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(firstPath, 0, ms))
             .addStroke(GestureDescription.StrokeDescription(secondPath, 0, ms))
@@ -436,7 +483,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             added++
         }
         if (added == 0) return false
-        TouchRippleOverlay.showTapRipple(this, firstX, firstY)
+        TouchRippleOverlay.showTouch(this, firstX, firstY)
         return dispatchGesture(builder.build(), null, null)
     }
 
