@@ -397,13 +397,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    StarterChip("Generate an image of a neon motorcycle at night", primaryAccent) {
+                                    StarterChip("$currentWakeWord generate an image of a neon motorcycle at night", primaryAccent) {
                                         submitUserPrompt(it)
                                     }
-                                    StarterChip("Generate a short video of a motorcycle ride at sunrise", primaryAccent) {
+                                    StarterChip("$currentWakeWord generate a short video of a motorcycle ride at sunrise", primaryAccent) {
                                         submitUserPrompt(it)
                                     }
-                                    StarterChip("Honda Click 125 vs Yamaha Mio Gear vs Suzuki Burgman", primaryAccent) {
+                                    StarterChip("$currentWakeWord compare Honda Click 125 vs Yamaha Mio Gear vs Suzuki Burgman", primaryAccent) {
                                         submitUserPrompt(it)
                                     }
                                 }
@@ -617,8 +617,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                         speakReplies = false
                                         val autoText = when {
                                             text.isNotEmpty() -> text
-                                            attachedDocName.isNotBlank() -> "Summarize this document."
-                                            else -> "Analyze this photo and read any visible text."
+                                            attachedDocName.isNotBlank() -> "$currentWakeWord summarize this document."
+                                            else -> "$currentWakeWord analyze this photo and read any visible text."
                                         }
                                         submitUserPrompt(autoText)
                                     }
@@ -885,9 +885,20 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val stealthOnCommand = ConversationManager.isStealthCommand(text, wakeWord)
         if (stealthOnCommand) ConversationManager.setStealthMode(this, true)
         val stealth = ConversationManager.isStealthModeOn(this)
-        val command = if (stealthOnCommand) ConversationManager.stripStealthKeyword(text, wakeWord) else text
-        if (stealth && command.isBlank()) {
-            appendAssistantMessage("Stealth mode is on.")
+        val hasLeadingWake = ConversationManager.hasLeadingWakeWord(text, wakeWord)
+        if (!stealthOnCommand && !hasLeadingWake) {
+            ChatUiBridge.addUser(text)
+            appendAssistantMessage("Start the command with \"$wakeWord\". Example: \"$wakeWord open Google Maps\".")
+            return
+        }
+        val command = if (stealthOnCommand) {
+            ConversationManager.stripStealthKeyword(text, wakeWord)
+        } else {
+            ConversationManager.stripLeadingWakeWord(text, wakeWord).orEmpty()
+        }
+        if (command.isBlank()) {
+            if (stealth) appendAssistantMessage("Stealth mode is on.")
+            else appendAssistantMessage("Add the command after \"$wakeWord\". Example: \"$wakeWord open Google Maps\".")
             return
         }
         val trained = ConversationManager.extractTrainedWakeWord(command)

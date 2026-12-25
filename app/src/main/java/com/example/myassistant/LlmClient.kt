@@ -209,10 +209,13 @@ class LlmClient(
                         lower.contains("embedding") ||
                         lower.contains("image")
                     ) continue
+                    // Skip retired models that still appear in the model list.
+                    if (lower == "gemini-2.5-flash" || lower == "gemini-2.5-flash-lite" || lower == "gemini-2.5-pro") continue
                     val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
                     if (methods.contains("generateContent")) {
-                        cachedWorkingModel = name
-                        return name
+                        val normalized = normalizeModel(name)
+                        cachedWorkingModel = normalized
+                        return normalized
                     }
                 }
                 null
@@ -248,7 +251,7 @@ class LlmClient(
             onToolCall: suspend (String, String) -> String
         ): Pair<Boolean, String> {
             val modelQueue = ArrayList<String>()
-            cachedWorkingModel?.let { modelQueue.add(it) }
+            cachedWorkingModel?.let { modelQueue.add(normalizeModel(it)) }
             modelQueue.add(normalizeModel(preferredModel))
             modelQueue.addAll(FALLBACK_MODELS)
 
@@ -488,7 +491,8 @@ class LlmClient(
                 if (!discoveredAdded) {
                     discoveredAdded = true
                     findWorkingGenerateContentModel(key)?.let { found ->
-                        if (!tried.contains(found)) queue.add(0, found)
+                        val cleanFound = normalizeModel(found)
+                        if (!tried.contains(cleanFound)) queue.add(0, cleanFound)
                     }
                 }
             }
