@@ -201,6 +201,7 @@ class FloatingAssistantService : Service() {
             val src = when {
                 stealthLook -> modeColors(ModeLookStore.stealthColor)
                 silentLook -> modeColors(ModeLookStore.silentColor, 0.90f)
+                !ModeLookStore.isNormalDefault() -> modeColors(ModeLookStore.normalColor)
                 else -> intArrayOf(
                     Color.rgb(10, 132, 255),
                     Color.rgb(191, 90, 242),
@@ -235,7 +236,9 @@ class FloatingAssistantService : Service() {
                 base = ModeLookStore.silentColor
                 bright = 0.95f
             } else {
-                return
+                mark = ModeLookStore.normalMark
+                base = ModeLookStore.normalColor
+                bright = 1f
             }
             if (mark == ModeMark.NONE) return
             val markColor = ModeLookStore.tone(base, 0.45f, bright)
@@ -343,6 +346,7 @@ class FloatingAssistantService : Service() {
             val auraColor = when {
                 stealthLook -> withAlpha(ModeLookStore.stealthColor, 70)
                 silentLook -> withAlpha(ModeLookStore.silentColor, 50)
+                !ModeLookStore.isNormalDefault() -> withAlpha(ModeLookStore.normalColor, 70)
                 else -> Color.argb(70, 120, 120, 255)
             }
             auraPaint.shader = RadialGradient(
@@ -456,6 +460,7 @@ class FloatingAssistantService : Service() {
             val primary = when {
                 stealthLook -> ModeLookStore.stealthColor
                 silentLook -> ModeLookStore.silentColor
+                !ModeLookStore.isNormalDefault() -> ModeLookStore.normalColor
                 isDataMesh && thinking -> Color.parseColor("#A292FF")
                 isDataMesh && responding -> Color.parseColor("#78E1FF")
                 isDataMesh -> Color.parseColor("#58E8FF")
@@ -465,6 +470,7 @@ class FloatingAssistantService : Service() {
             val accent = when {
                 stealthLook -> ModeLookStore.tone(ModeLookStore.stealthColor, 0.85f, 1f)
                 silentLook -> ModeLookStore.tone(ModeLookStore.silentColor, 0.85f, 1f)
+                !ModeLookStore.isNormalDefault() -> ModeLookStore.tone(ModeLookStore.normalColor, 0.85f, 1f)
                 isDataMesh -> Color.WHITE
                 else -> Color.parseColor("#FFF4D2")
             }
@@ -498,6 +504,7 @@ class FloatingAssistantService : Service() {
             val auraBase = when {
                 stealthLook -> ModeLookStore.stealthColor
                 silentLook -> ModeLookStore.silentColor
+                !ModeLookStore.isNormalDefault() -> ModeLookStore.normalColor
                 else -> Color.rgb(120, 120, 255)
             }
             auraPaint.shader = RadialGradient(
@@ -544,6 +551,7 @@ class FloatingAssistantService : Service() {
             val color = when {
                 stealthLook -> ModeLookStore.stealthColor
                 silentLook -> ModeLookStore.silentColor
+                !ModeLookStore.isNormalDefault() -> ModeLookStore.normalColor
                 thinking -> Color.rgb(191, 90, 242)
                 responding -> Color.rgb(255, 55, 95)
                 else -> Color.rgb(10, 132, 255)
@@ -585,6 +593,7 @@ class FloatingAssistantService : Service() {
             val auraBase = when {
                 stealthLook -> ModeLookStore.stealthColor
                 silentLook -> ModeLookStore.silentColor
+                !ModeLookStore.isNormalDefault() -> ModeLookStore.normalColor
                 else -> Color.rgb(140, 140, 255)
             }
             coreGlowPaint.shader = RadialGradient(

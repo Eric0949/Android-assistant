@@ -55,6 +55,7 @@ enum class HudDisplayStyle(val id: String, val label: String) {
 }
 
 enum class ModeColorPreset(val id: String, val label: String, val rgb: Int) {
+    DEFAULT("default", "Siri Default", Color.rgb(10, 132, 255)),
     CRIMSON("crimson", "Crimson", Color.rgb(255, 45, 85)),
     AMBER("amber", "Amber", Color.rgb(255, 170, 20)),
     CYAN("cyan", "Cyan", Color.rgb(30, 190, 235)),
@@ -80,6 +81,8 @@ object ModeLookStore {
     private const val KEY_STEALTH_MARK = "stealth_mark"
     private const val KEY_SILENT_COLOR = "silent_color"
     private const val KEY_SILENT_MARK = "silent_mark"
+    private const val KEY_NORMAL_COLOR = "normal_color"
+    private const val KEY_NORMAL_MARK = "normal_mark"
 
     @Volatile var stealthColor: Int = ModeColorPreset.CRIMSON.rgb
         private set
@@ -89,6 +92,10 @@ object ModeLookStore {
         private set
     @Volatile var silentMark: ModeMark = ModeMark.BAR
         private set
+    @Volatile var normalColor: Int = ModeColorPreset.DEFAULT.rgb
+        private set
+    @Volatile var normalMark: ModeMark = ModeMark.NONE
+        private set
 
     fun load(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -96,7 +103,25 @@ object ModeLookStore {
         stealthMark = markOf(prefs.getString(KEY_STEALTH_MARK, null), ModeMark.SLASH)
         silentColor = colorOf(prefs.getString(KEY_SILENT_COLOR, null), ModeColorPreset.SLATE)
         silentMark = markOf(prefs.getString(KEY_SILENT_MARK, null), ModeMark.BAR)
+        normalColor = colorOf(prefs.getString(KEY_NORMAL_COLOR, null), ModeColorPreset.DEFAULT)
+        normalMark = markOf(prefs.getString(KEY_NORMAL_MARK, null), ModeMark.NONE)
     }
+
+    fun getNormalColor(context: Context): ModeColorPreset = presetOf(prefs(context).getString(KEY_NORMAL_COLOR, null), ModeColorPreset.DEFAULT)
+    fun getNormalMark(context: Context): ModeMark = markOf(prefs(context).getString(KEY_NORMAL_MARK, null), ModeMark.NONE)
+
+    fun setNormalColor(context: Context, preset: ModeColorPreset) {
+        prefs(context).edit().putString(KEY_NORMAL_COLOR, preset.id).apply()
+        normalColor = preset.rgb
+    }
+
+    fun setNormalMark(context: Context, mark: ModeMark) {
+        prefs(context).edit().putString(KEY_NORMAL_MARK, mark.id).apply()
+        normalMark = mark
+    }
+
+    /** True when the user has not chosen a normal mode color. */
+    fun isNormalDefault(): Boolean = normalColor == ModeColorPreset.DEFAULT.rgb
 
     fun getStealthColor(context: Context): ModeColorPreset = presetOf(prefs(context).getString(KEY_STEALTH_COLOR, null), ModeColorPreset.CRIMSON)
     fun getSilentColor(context: Context): ModeColorPreset = presetOf(prefs(context).getString(KEY_SILENT_COLOR, null), ModeColorPreset.SLATE)

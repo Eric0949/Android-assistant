@@ -185,6 +185,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var stealthMark by mutableStateOf(ModeMark.SLASH)
     private var silentColor by mutableStateOf(ModeColorPreset.SLATE)
     private var silentMark by mutableStateOf(ModeMark.BAR)
+    private var normalColor by mutableStateOf(ModeColorPreset.DEFAULT)
+    private var normalMark by mutableStateOf(ModeMark.NONE)
     private var avatarStyle by mutableStateOf(MapleAvatarStyle.HOLO)
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
@@ -231,6 +233,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         stealthMark = ModeLookStore.getStealthMark(this)
         silentColor = ModeLookStore.getSilentColor(this)
         silentMark = ModeLookStore.getSilentMark(this)
+        normalColor = ModeLookStore.getNormalColor(this)
+        normalMark = ModeLookStore.getNormalMark(this)
         avatarStyle = MaplePersonaStore.getAvatar(this)
         voiceStyle = MaplePersonaStore.getVoice(this)
         liveHudStyle = MaplePersonaStore.getLiveHud(this)
@@ -671,6 +675,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             currentStealthMark = stealthMark,
                             currentSilentColor = silentColor,
                             currentSilentMark = silentMark,
+                            currentNormalColor = normalColor,
+                            currentNormalMark = normalMark,
                             onSelectPalette = {
                                 hudPalette = it
                                 HudStyleStore.setPalette(this@MainActivity, it)
@@ -694,6 +700,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onSelectSilentMark = {
                                 silentMark = it
                                 ModeLookStore.setSilentMark(this@MainActivity, it)
+                            },
+                            onSelectNormalColor = {
+                                normalColor = it
+                                ModeLookStore.setNormalColor(this@MainActivity, it)
+                            },
+                            onSelectNormalMark = {
+                                normalMark = it
+                                ModeLookStore.setNormalMark(this@MainActivity, it)
                             },
                             onDismiss = { showHudCustomDialog = false }
                         )
@@ -1380,12 +1394,16 @@ private fun HudCustomizeDialog(
     currentStealthMark: ModeMark,
     currentSilentColor: ModeColorPreset,
     currentSilentMark: ModeMark,
+    currentNormalColor: ModeColorPreset,
+    currentNormalMark: ModeMark,
     onSelectPalette: (String) -> Unit,
     onSelectDisplay: (String) -> Unit,
     onSelectStealthColor: (ModeColorPreset) -> Unit,
     onSelectStealthMark: (ModeMark) -> Unit,
     onSelectSilentColor: (ModeColorPreset) -> Unit,
     onSelectSilentMark: (ModeMark) -> Unit,
+    onSelectNormalColor: (ModeColorPreset) -> Unit,
+    onSelectNormalMark: (ModeMark) -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -1421,7 +1439,7 @@ private fun HudCustomizeDialog(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text("Stealth Mode Color", style = MaterialTheme.typography.titleSmall)
-                ModeColorPreset.entries.forEach { preset ->
+                ModeColorPreset.entries.filter { it != ModeColorPreset.DEFAULT }.forEach { preset ->
                     val selected = preset == currentStealthColor
                     OutlinedButton(
                         onClick = { onSelectStealthColor(preset) },
@@ -1443,7 +1461,7 @@ private fun HudCustomizeDialog(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text("Silent Mode Color", style = MaterialTheme.typography.titleSmall)
-                ModeColorPreset.entries.forEach { preset ->
+                ModeColorPreset.entries.filter { it != ModeColorPreset.DEFAULT }.forEach { preset ->
                     val selected = preset == currentSilentColor
                     OutlinedButton(
                         onClick = { onSelectSilentColor(preset) },
@@ -1458,6 +1476,28 @@ private fun HudCustomizeDialog(
                     val selected = mark == currentSilentMark
                     OutlinedButton(
                         onClick = { onSelectSilentMark(mark) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "${mark.label} (Active)" else mark.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Normal Mode Color", style = MaterialTheme.typography.titleSmall)
+                ModeColorPreset.entries.forEach { preset ->
+                    val selected = preset == currentNormalColor
+                    OutlinedButton(
+                        onClick = { onSelectNormalColor(preset) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "${preset.label} (Active)" else preset.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Normal Mode Mark", style = MaterialTheme.typography.titleSmall)
+                ModeMark.entries.forEach { mark ->
+                    val selected = mark == currentNormalMark
+                    OutlinedButton(
+                        onClick = { onSelectNormalMark(mark) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(if (selected) "${mark.label} (Active)" else mark.label)

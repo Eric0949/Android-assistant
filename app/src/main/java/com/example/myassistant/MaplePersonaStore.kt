@@ -748,6 +748,7 @@ object MaplePersonaStore {
     private fun paletteFor(state: AvatarState, isSpeaking: Boolean): Palette = when {
         AIAvatar.stealthMode -> modePalette(ModeLookStore.stealthColor)
         AIAvatar.silentMode -> modePalette(ModeLookStore.silentColor, 0.9f)
+        !ModeLookStore.isNormalDefault() -> modePalette(ModeLookStore.normalColor)
         state == AvatarState.THINKING -> PAL_THINKING
         state == AvatarState.LISTENING -> PAL_LISTENING
         isSpeaking || state == AvatarState.RESPONDING -> PAL_RESPONDING
