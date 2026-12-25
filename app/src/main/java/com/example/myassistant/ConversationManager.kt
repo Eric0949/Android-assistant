@@ -7,6 +7,7 @@ object ConversationManager {
     private const val PREFS_NAME = "assistant_prefs"
     private const val KEY_WAKE_WORD = "wake_word"
     private const val KEY_LOCALE = "locale"
+    private const val KEY_STEALTH_MODE = "stealth_mode"
 
     fun getWakeWord(context: Context): String {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -78,71 +79,85 @@ object ConversationManager {
         return trimmed.substring(match.range.last + 1).trim()
     }
 
-    // Stealth is opt-in: the user must say a stealth word on purpose, e.g.
-    // "Maple stealth open camera" or "Maple, go into stealth mode, ...".
-    private val stealthOnPrefix = Regex(
-        "^(?:go\\s+(?:into\\s+)?|enter\\s+|use\\s+|activate\\s+)?(?:stealth(?:\\s+mode)?|quiet\\s+mode|incognito(?:\\s+mode)?)\\b",
+    // Stealth is opt-in and sticky. The user turns it on with a stealth word,
+    // e.g. "Maple stealth mode activate" or "Maple stealth open camera".
+    // It stays on until the user says "cancel stealth mode" or "stealth off".
+    private const val STEALTH_WORD = "(?:stealth(?:\\s+mode)?|quiet\\s+mode|incognito(?:\\s+mode)?)"
+
+    private val stealthOnToggle = Regex(
+        "^(?:please\\s+)?(?:(?:turn\\s+on|switch\\s+on|enable|activate|start|enter|go\\s+(?:into\\s+)?|use)\\s+)?(?:the\\s+)?$STEALTH_WORD(?:\\s+(?:activate|on|enabled|activated|now|please)){0,3}[\\s.!?,;:-]*$",
         RegexOption.IGNORE_CASE
     )
 
-    private fun stealthPrefixMatch(text: String): MatchResult? {
-        val lead = text.takeWhile { it in ".,:;- " }.length
-        return stealthOnPrefix.find(text.substring(lead))
+    private val stealthOffToggle = Regex(
+        "^(?:please\\s+)?(?:(?:turn\\s+off|switch\\s+off|deactivate|disable|stop|exit|cancel|end)\\s+)?(?:the\\s+)?$STEALTH_WORD(?:\\s+(?:off|cancel|cancelled|canceled|deactivate|deactivated|disabled|now|please)){0,3}[\\s.!?,;:-]*$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val stealthOnPrefix = Regex(
+        "^(?:please\\s+)?(?:(?:go\\s+(?:into\\s+)?|enter\\s+|use\\s+|activate\\s+|turn\\s+on\\s+|switch\\s+on\\s+|enable\\s+|start\\s+))?(?:the\\s+)?$STEALTH_WORD\\b[\\s,.:;-]*",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val stealthOnVerb = Regex(
+        "^(?:activate|turn\\s+on|switch\\s+on|enable|start)\\b[\\s,.:;-]*",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun stealthCandidates(spoken: String, wakeWord: String): List<String> {
+        fun norm(s: String) = s.trim().trimStart('.', ',', ':', ';', '-', ' ').trim()
+        val list = ArrayList<String>()
+        val trimmed = norm(spoken)
+        if (trimmed.isNotEmpty()) list.add(trimmed)
+        stripLeadingWakeWord(spoken, wakeWord)?.let { rest ->
+            val r = norm(rest)
+            if (r.isNotEmpty() && r != trimmed) list.add(r)
+        }
+        return list
     }
 
     fun isStealthCommand(spoken: String, wakeWord: String): Boolean {
         if (isStealthOffCommand(spoken, wakeWord)) return false
-        val candidates = ArrayList<String>()
-        candidates.add(spoken.trim())
-        stripLeadingWakeWord(spoken, wakeWord)?.let { candidates.add(it.trim()) }
-        for (raw in candidates) {
-            if (raw.isEmpty()) continue
-            val lead = raw.takeWhile { it in ".,:;- " }.length
-            val body = raw.substring(lead)
-            val m = stealthOnPrefix.find(body) ?: continue
-            val rest = body.substring(m.range.last + 1).trimStart(' ', ',', ':', ';', '-')
-            if (rest.startsWith("off", ignoreCase = true) || rest.startsWith("cancel", ignoreCase = true)) continue
-            return true
+        return stealthCandidates(spoken, wakeWord).any { body ->
+            stealthOnToggle.matches(body) || stealthOnPrefix.containsMatchIn(body)
         }
-        return false
     }
 
-    // Removes the wake word and the stealth word from the command text.
+    // Removes the wake word and the stealth words from the command text.
+    // Returns "" when the user only toggled stealth mode.
     fun stripStealthKeyword(spoken: String, wakeWord: String): String {
-        val stripped = stripLeadingWakeWord(spoken, wakeWord)
-        val raw = (stripped ?: spoken).trim()
-        if (raw.isEmpty()) return ""
-        val lead = raw.takeWhile { it in ".,:;- " }.length
-        val m = stealthOnPrefix.find(raw.substring(lead)) ?: return raw
-        return raw.substring(lead + m.range.last + 1).trimStart(' ', ',', ':', ';', '-').trim()
+        val candidates = stealthCandidates(spoken, wakeWord)
+        for (body in candidates) {
+            if (stealthOnToggle.matches(body) || stealthOffToggle.matches(body)) return ""
+            val m = stealthOnPrefix.find(body)
+            if (m != null && m.range.first == 0) {
+                var rest = body.substring(m.range.last + 1)
+                rest = rest.replaceFirst(stealthOnVerb, "")
+                rest = rest.trimStart(' ', ',', ':', ';', '-')
+                rest = rest.replace(Regex("(?i)\\b(?:now|please)[\\s.!?]*$"), "")
+                rest = rest.trim().trimEnd('.', '!', '?', ',', ';', ':')
+                if (stealthOnToggle.matches(rest) || stealthOffToggle.matches(rest)) return ""
+                return rest
+            }
+        }
+        return stripLeadingWakeWord(spoken, wakeWord)?.trim() ?: spoken.trim()
     }
-
-    private val stealthOffPhrases = setOf(
-        "stealth off",
-        "stealth mode off",
-        "cancel stealth",
-        "cancel stealth mode",
-        "disable stealth",
-        "disable stealth mode",
-        "deactivate stealth",
-        "deactivate stealth mode",
-        "stop stealth",
-        "stop stealth mode",
-        "exit stealth",
-        "exit stealth mode",
-        "turn off stealth",
-        "turn off stealth mode"
-    )
 
     fun isStealthOffCommand(spoken: String, wakeWord: String): Boolean {
-        val trimChars = charArrayOf('.', '!', '?', ',', ':', ';', '-')
-        val normalized = spoken.trim().lowercase().trim(*trimChars)
-        if (normalized in stealthOffPhrases) return true
-        val rest = stripLeadingWakeWord(spoken, wakeWord)
-            ?.lowercase()
-            ?.trim(*trimChars)
-            ?: return false
-        return rest in stealthOffPhrases
+        return stealthCandidates(spoken, wakeWord).any { body -> stealthOffToggle.matches(body) }
+    }
+
+    // Sticky stealth mode state. It stays on until the user cancels it.
+    fun isStealthModeOn(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_STEALTH_MODE, false)
+    }
+
+    fun setStealthMode(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_STEALTH_MODE, enabled)
+            .apply()
     }
 
     fun extractTrainedWakeWord(spoken: String): String? {

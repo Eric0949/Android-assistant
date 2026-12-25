@@ -1672,8 +1672,10 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val remainder = ConversationManager.stripWakeWord(wakeHit, wake)
-                val stealth = ConversationManager.isStealthCommand(wakeHit, wake)
-                val prompt = if (stealth) ConversationManager.stripStealthKeyword(wakeHit, wake) else remainder
+                val stealth = applyStealthCommand(wakeHit, wake)
+                val prompt = if (stealth || ConversationManager.isStealthOffCommand(wakeHit, wake)) {
+                    ConversationManager.stripStealthKeyword(wakeHit, wake).ifBlank { remainder }
+                } else remainder
                 returnToStandbyAfterTurn = false
                 exitStandbyMode(startLiveNow = true, initialPrompt = prompt, stealth = stealth)
             }
@@ -1699,8 +1701,10 @@ class FloatingAssistantService : Service() {
                     return@launch
                 }
                 val cleaned = ConversationManager.stripWakeWord(first, wake).ifBlank { first }
-                val stealth = ConversationManager.isStealthCommand(first, wake)
-                val prompt = if (stealth) ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned } else cleaned
+                val stealth = applyStealthCommand(first, wake)
+                val prompt = if (stealth || ConversationManager.isStealthOffCommand(first, wake)) {
+                    ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned }
+                } else cleaned
                 startLiveSession(prompt, stealth)
             }
             return
@@ -1722,16 +1726,33 @@ class FloatingAssistantService : Service() {
             }
             continuousConversation = true
             val remainder = ConversationManager.stripWakeWord(matched, wake)
-            val stealth = ConversationManager.isStealthCommand(matched, wake)
-            val prompt = if (stealth) ConversationManager.stripStealthKeyword(matched, wake) else remainder
+            val stealth = applyStealthCommand(matched, wake)
+            val prompt = if (stealth || ConversationManager.isStealthOffCommand(matched, wake)) {
+                ConversationManager.stripStealthKeyword(matched, wake).ifBlank { remainder }
+            } else remainder
             startLiveSession(prompt, stealth)
         }
+    }
+
+    // Turns sticky stealth mode on or off from the spoken command.
+    // Returns true when stealth is active for this turn.
+    private fun applyStealthCommand(spoken: String, wake: String): Boolean {
+        if (ConversationManager.isStealthOffCommand(spoken, wake)) {
+            ConversationManager.setStealthMode(this, false)
+            return false
+        }
+        if (ConversationManager.isStealthCommand(spoken, wake)) {
+            ConversationManager.setStealthMode(this, true)
+            return true
+        }
+        return ConversationManager.isStealthModeOn(this)
     }
 
     // --- Live Session & Audio ---
 
     private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
         if (isDestroying || liveSessionActive) return
+        val stealthNow = stealth || ConversationManager.isStealthModeOn(this)
         isSleeping = false
         isStandby = false
         continuousConversation = true
@@ -1751,7 +1772,7 @@ class FloatingAssistantService : Service() {
         syncMediaSessionWithPlayback()
         releaseSpeechRecognizer()
         AIAvatar.setState("thinking")
-        if (stealth) {
+        if (stealthNow) {
             setHudMode(HudMode.STEALTH)
         } else {
             setHudMode(HudMode.THINKING, "CONNECTING")
@@ -1884,7 +1905,7 @@ class FloatingAssistantService : Service() {
                 mainHandler.post { showLiveCard(status, status = true) }
             }
         }
-        client.connect(initialPrompt, stealth)
+        client.connect(initialPrompt, stealthNow)
     }
 
     private fun showLiveCard(text: String, status: Boolean = false) {

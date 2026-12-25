@@ -876,11 +876,18 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val text = rawText.trim()
         if (text.isEmpty() || isGenerating) return
         val wakeWord = ConversationManager.getWakeWord(this)
-        val stealth = ConversationManager.isStealthCommand(text, wakeWord)
-        val command = if (stealth) ConversationManager.stripStealthKeyword(text, wakeWord) else text
         if (ConversationManager.isStealthOffCommand(text, wakeWord)) {
+            ConversationManager.setStealthMode(this, false)
             ChatUiBridge.addUser(text)
             appendAssistantMessage("Stealth mode is off.")
+            return
+        }
+        val stealthOnCommand = ConversationManager.isStealthCommand(text, wakeWord)
+        if (stealthOnCommand) ConversationManager.setStealthMode(this, true)
+        val stealth = ConversationManager.isStealthModeOn(this)
+        val command = if (stealthOnCommand) ConversationManager.stripStealthKeyword(text, wakeWord) else text
+        if (stealth && command.isBlank()) {
+            appendAssistantMessage("Stealth mode is on.")
             return
         }
         val trained = ConversationManager.extractTrainedWakeWord(command)
