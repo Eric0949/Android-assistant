@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -362,12 +363,15 @@ class LlmClient(
             query: String,
             explicitItems: List<String> = emptyList()
         ): Pair<Boolean, String> = coroutineScope {
+            val bridged = WebAiBridge.trySearch(context, query)
+            if (bridged != null) return@coroutineScope true to bridged.reply
             val isLyricQuery = Regex("(?i)\\b(song|lyrics?|kanta|awit|title of|who sings|kumanta)\\b")
                 .containsMatchIn(query)
             if (isLyricQuery) {
                 return@coroutineScope runGroundedSearch(
                     context,
-                    "Identify the exact song title, artist, release year, and matching lyric line for: $query"
+                    "Identify the exact song title, artist, release year, and matching lyric line for: $query",
+                    tryBridge = false
                 )
             }
 
@@ -377,7 +381,7 @@ class LlmClient(
                 .take(4)
 
             if (items.size < 2) {
-                return@coroutineScope runGroundedSearch(context, query)
+                return@coroutineScope runGroundedSearch(context, query, tryBridge = false)
             }
 
             val agentReports = items.mapIndexed { idx, item ->
@@ -385,7 +389,7 @@ class LlmClient(
                     val researchPrompt = "Research Agent ${idx + 1}: Find accurate current details for \"$item\" in the Philippines. " +
                         "Include: (1) current price range in PHP (SRP and street price), (2) key specifications, " +
                         "(3) top 3 strengths, (4) top 3 weaknesses, and (5) availability/warranty notes."
-                    val (ok, data) = runGroundedSearch(context, researchPrompt)
+                    val (ok, data) = runGroundedSearch(context, researchPrompt, tryBridge = false)
                     item to (if (ok) data else "Lookup note: $data")
                 }
             }.awaitAll()
@@ -402,7 +406,7 @@ class LlmClient(
                 append("3. Best pick by priority (budget, daily use, top performance).")
             }
 
-            runGroundedSearch(context, mergedEvidence)
+            runGroundedSearch(context, mergedEvidence, tryBridge = false)
         }
 
         // Grounded search
@@ -412,8 +416,14 @@ class LlmClient(
             query: String,
             screenContext: String = "",
             includeHistory: Boolean = false,
-            extraSystem: String = ""
+            extraSystem: String = "",
+            tryBridge: Boolean = true
         ): Pair<Boolean, String> {
+            // All searches go to the Web AI bridge first.
+            if (tryBridge) {
+                val bridged = runBlocking { WebAiBridge.trySearch(context, query) }
+                if (bridged != null) return true to bridged.reply
+            }
             val key = resolveGeminiKey(context)
             if (key.isBlank()) {
                 return false to "No Gemini API key found. Open Settings > API Pool and tap Save."

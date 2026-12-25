@@ -6,10 +6,15 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.PixelFormat
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.util.Base64
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -65,6 +70,8 @@ object WebAiBridge {
 
     @Volatile
     private var hostActivityRef: java.lang.ref.WeakReference<Activity>? = null
+    @Volatile
+    private var overlayAttached: Boolean = false
     @Volatile
     private var sharedWebView: WebView? = null
     @Volatile
@@ -286,6 +293,46 @@ object WebAiBridge {
         return true
     }
 
+    // Attach the WebView to an invisible overlay window so the bridge also works
+    // when the Maple chat activity is closed (for example during live voice).
+    private fun attachToOverlayWindow(context: Context, wv: WebView): Boolean {
+        val appCtx = context.applicationContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(appCtx)) return false
+        return try {
+            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.alpha = 0f
+            wv.isClickable = false
+            wv.isFocusable = false
+            wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val dm = appCtx.resources.displayMetrics
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+            val lp = WindowManager.LayoutParams(
+                dm.widthPixels.coerceAtLeast(1),
+                dm.heightPixels.coerceAtLeast(1),
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            wm.addView(wv, lp)
+            overlayAttached = true
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     fun restoreWebViewForDialog(wv: WebView) {
         wv.alpha = 1f
         wv.isClickable = true
@@ -293,7 +340,21 @@ object WebAiBridge {
         wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
 
-    private fun detachFromWindow(wv: WebView) {
+    // Remove the WebView from any window before the settings dialog shows it.
+    fun prepareForDialog(context: Context, wv: WebView) {
+        detachFromWindow(context, wv)
+    }
+
+    private fun detachFromWindow(context: Context, wv: WebView) {
+        if (overlayAttached) {
+            overlayAttached = false
+            try {
+                val wm = context.applicationContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                wm.removeView(wv)
+            } catch (ignored: Exception) {
+            }
+            return
+        }
         (wv.parent as? ViewGroup)?.removeView(wv)
     }
 
@@ -321,8 +382,11 @@ object WebAiBridge {
             val view = getOrCreateWebView(context)
             if (!view.isAttachedToWindow) {
                 attachedByBridge = attachToActivityWindow(context, view)
+                if (!attachedByBridge || !view.isAttachedToWindow) {
+                    attachedByBridge = attachToOverlayWindow(context, view)
+                }
             }
-            attachedOk = view.isAttachedToWindow
+            attachedOk = view.isAttachedToWindow || attachedByBridge
             val current = view.url.orEmpty()
             if (isUnexpectedUrl(current, cfg.siteUrl) || lastLoadError.isNotBlank()) {
                 lastLoadedConfigUrl = cfg.siteUrl
@@ -336,12 +400,12 @@ object WebAiBridge {
         }
         suspend fun release() {
             if (attachedByBridge) {
-                withContext(Dispatchers.Main) { detachFromWindow(wv) }
+                withContext(Dispatchers.Main) { detachFromWindow(context, wv) }
             }
         }
         if (!attachedOk) {
             release()
-            return WebAiResult(false, "Open Maple chat first, then try again. Web AI needs the Maple window.")
+            return WebAiResult(false, "Web AI window is not available. Allow Display over other apps, or open Maple chat, then try again.")
         }
         if (attachedByBridge) delay(600L)
         try {
@@ -349,6 +413,16 @@ object WebAiBridge {
         } finally {
             release()
         }
+    }
+
+    // Search helper: send the query to the Web AI page and return null when it fails.
+    suspend fun trySearch(
+        context: Context,
+        query: String,
+        onProgress: (String) -> Unit = {}
+    ): WebAiResult? {
+        val res = askWebsiteAgent(context, query, null, onProgress)
+        return if (res.ok && res.reply.isNotBlank()) res else null
     }
 
     private suspend fun askWebsiteAgentInner(

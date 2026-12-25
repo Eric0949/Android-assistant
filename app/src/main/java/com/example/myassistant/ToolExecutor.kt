@@ -244,42 +244,32 @@ object ToolExecutor {
                 if (query.isEmpty()) return "No search query provided."
                 val quiet = GeminiLiveClient.isStealthActive()
                 if (!quiet) ChatUiBridge.updateStatus("Searching the web...")
-                val webCfg = WebAiBridge.loadConfig(context)
-                var ok = false
-                var output = ""
                 var webResult: WebAiResult? = null
-                if (!quiet && webCfg.enabled) {
-                    val res = WebAiBridge.askWebsiteAgent(
-                        context = context,
-                        prompt = query,
-                        onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) }
-                    )
-                    if (res.ok && res.reply.isNotBlank()) {
-                        ok = true
-                        output = res.reply
-                        webResult = res
-                    }
+                var failure = ""
+                val res = WebAiBridge.askWebsiteAgent(
+                    context = context,
+                    prompt = query,
+                    onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) }
+                )
+                if (res.ok && res.reply.isNotBlank()) {
+                    webResult = res
+                } else {
+                    failure = res.reply.ifBlank { "Could not get a reply from Web AI." }
                 }
-                if (!ok) {
-                    val fallback = withContext(Dispatchers.IO) {
-                        LlmClient.runGroundedSearch(context, query)
-                    }
-                    ok = fallback.first
-                    output = fallback.second
-                }
-                val reply = if (ok) output else "Web search failed: $output"
+                val ok = webResult != null
+                val reply = if (ok) webResult!!.reply else "Web search failed: $failure"
                 if (!quiet) {
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(query, reply) else emptyList()
-                    val res = webResult
-                    if (res != null) {
-                        val mediaCards = cards + res.videos.map { uri ->
+                    val out = webResult
+                    if (out != null) {
+                        val mediaCards = cards + out.videos.map { uri ->
                             WebLinkCard(title = "Play Web AI video", url = uri, isVideo = true)
                         }
                         ChatUiBridge.addAssistant(
                             reply,
-                            bitmap = res.images.firstOrNull(),
+                            bitmap = out.images.firstOrNull(),
                             links = mediaCards,
-                            images = if (res.images.size > 1) res.images.drop(1) else emptyList()
+                            images = if (out.images.size > 1) out.images.drop(1) else emptyList()
                         )
                     } else {
                         ChatUiBridge.addAssistant(reply, links = cards)
@@ -294,42 +284,33 @@ object ToolExecutor {
                 if (query.isEmpty()) return "No search query provided."
                 val quiet = GeminiLiveClient.isStealthActive()
                 if (!quiet) ChatUiBridge.updateStatus("Searching the web...")
-                val webCfg = WebAiBridge.loadConfig(context)
-                var ok = false
-                var output = ""
                 var webResult: WebAiResult? = null
-                if (!quiet && webCfg.enabled) {
-                    val res = WebAiBridge.askWebsiteAgent(
-                        context = context,
-                        prompt = query,
-                        onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) }
-                    )
-                    if (res.ok && res.reply.isNotBlank()) {
-                        ok = true
-                        output = res.reply
-                        webResult = res
-                    }
+                var failure = ""
+                val res = WebAiBridge.askWebsiteAgent(
+                    context = context,
+                    prompt = query,
+                    onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) }
+                )
+                if (res.ok && res.reply.isNotBlank()) {
+                    webResult = res
+                } else {
+                    failure = res.reply.ifBlank { "Could not get a reply from Web AI." }
                 }
-                if (!ok) {
-                    val fallback = withContext(Dispatchers.IO) {
-                        LlmClient.runMultiAgentCompare(context, query)
-                    }
-                    ok = fallback.first
-                    output = fallback.second
-                }
+                val ok = webResult != null
+                val output = if (ok) webResult!!.reply else "Web search failed: $failure"
                 if (!quiet) {
                     ChatUiBridge.addUser(query)
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
-                    val res = webResult
-                    if (res != null) {
-                        val mediaCards = cards + res.videos.map { uri ->
+                    val out = webResult
+                    if (out != null) {
+                        val mediaCards = cards + out.videos.map { uri ->
                             WebLinkCard(title = "Play Web AI video", url = uri, isVideo = true)
                         }
                         ChatUiBridge.addAssistant(
                             output,
-                            bitmap = res.images.firstOrNull(),
+                            bitmap = out.images.firstOrNull(),
                             links = mediaCards,
-                            images = if (res.images.size > 1) res.images.drop(1) else emptyList()
+                            images = if (out.images.size > 1) out.images.drop(1) else emptyList()
                         )
                     } else {
                         ChatUiBridge.addAssistant(output, links = cards)

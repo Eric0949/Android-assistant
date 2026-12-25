@@ -926,7 +926,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 }
             }
             val webCfg = WebAiBridge.loadConfig(this@MainActivity)
-            if (!stealth && webCfg.enabled && !RichMediaHelper.isVideoGenerationPrompt(command)) {
+            val searchIntent = AgentRouter.selectAgentForQuery(command) == AgentRole.WEB_SEARCH
+            if (!stealth && (webCfg.enabled || searchIntent) && !RichMediaHelper.isVideoGenerationPrompt(command)) {
                 val jpegBytes = currentPhoto?.let { bitmapToUploadJpeg(it) }
                 val result = WebAiBridge.askWebsiteAgent(
                     context = this@MainActivity,
@@ -1987,7 +1988,7 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
                 AndroidView(
                     factory = { c ->
                         val wv = WebAiBridge.getOrCreateWebView(c)
-                        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                        WebAiBridge.prepareForDialog(c, wv)
                         WebAiBridge.restoreWebViewForDialog(wv)
                         wv
                     },
