@@ -129,6 +129,99 @@ object ToolExecutor {
                 caption
             }
 
+            "cleanup_photo" -> {
+                val action = args.optString("action", "remove_background").lowercase().trim()
+                val size = args.optString("size", "2x2").trim()
+                val extra = args.optString("prompt", "").trim()
+                if (RichMediaHelper.pendingPhotoBitmap == null) {
+                    return "Attach or capture a photo first, then ask to clean it up."
+                }
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.addUser("Clean up photo: $action")
+                val (bmp, caption) = MediaTools.cleanupPhoto(context, action, size, extra)
+                if (!quiet) ChatUiBridge.addAssistant(caption, bitmap = bmp)
+                if (bmp != null) {
+                    openMapleChat(context)
+                    "Photo cleaned up ($action) and shown in Maple chat."
+                } else {
+                    caption
+                }
+            }
+
+            "edit_video" -> {
+                val pathArg = args.optString("path", "").trim()
+                val startSec = args.optString("start_sec").toDoubleOrNull() ?: args.optDouble("start_sec", 0.0)
+                val endSec = args.optString("end_sec").toDoubleOrNull() ?: args.optDouble("end_sec", 0.0)
+                val mute = args.optString("mute", "false").equals("true", ignoreCase = true)
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.addUser("Edit video: cut ${startSec}s to ${endSec}s")
+                val (videoUri, caption) = MediaTools.trimVideo(context, pathArg, startSec, endSec, mute)
+                val cards = if (videoUri != null) {
+                    listOf(WebLinkCard(title = "Play edited clip", url = videoUri, isVideo = true))
+                } else {
+                    emptyList()
+                }
+                if (!quiet) ChatUiBridge.addAssistant(caption, links = cards)
+                if (videoUri != null) openMapleChat(context)
+                caption
+            }
+
+            "generate_audio" -> {
+                val type = args.optString("type", "voiceover").lowercase().trim()
+                val prompt = args.optString("prompt").trim()
+                val voice = args.optString("voice", "Kore").trim()
+                if (prompt.isEmpty()) return "No audio description or text provided."
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.addUser("Generate ${type}: $prompt")
+                val (path, caption) = MediaTools.generateAudio(context, type, prompt, voice)
+                if (path != null) MediaTools.playAudio(path)
+                if (!quiet) ChatUiBridge.addAssistant(caption)
+                caption
+            }
+
+            "translate_photo" -> {
+                val language = args.optString("language", "English").trim().ifEmpty { "English" }
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("Translating photo text...")
+                val (ok, out) = MediaTools.translatePhoto(context, language)
+                val reply = if (ok) out else out
+                if (!quiet) {
+                    if (ok) ChatUiBridge.addUser("Translate photo text to $language")
+                    ChatUiBridge.addAssistant(reply)
+                    ChatUiBridge.updateStatus("")
+                }
+                reply
+            }
+
+            "read_document" -> {
+                val question = args.optString("question", "summarize").trim()
+                val pathArg = args.optString("path", "").trim()
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("Reading document...")
+                val (ok, out) = MediaTools.readDocument(context, question, pathArg)
+                if (!quiet) {
+                    if (ok) ChatUiBridge.addUser("Document: $question")
+                    ChatUiBridge.addAssistant(out)
+                    ChatUiBridge.updateStatus("")
+                }
+                out
+            }
+
+            "edit_document" -> {
+                val instruction = args.optString("instruction").trim()
+                if (instruction.isEmpty()) return "No edit instruction provided."
+                val pathArg = args.optString("path", "").trim()
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("Editing document...")
+                val (reply, _) = MediaTools.editDocument(context, instruction, pathArg)
+                if (!quiet) {
+                    ChatUiBridge.addUser("Edit document: $instruction")
+                    ChatUiBridge.addAssistant(reply)
+                    ChatUiBridge.updateStatus("")
+                }
+                reply
+            }
+
             "web_search" -> {
                 val query = args.optString("query").trim()
                 if (query.isEmpty()) return "No search query provided."
@@ -616,6 +709,18 @@ object ToolExecutor {
             }
 
             else -> "Unknown tool: $name"
+        }
+    }
+
+    private suspend fun openMapleChat(context: Context) {
+        withContext(Dispatchers.Main) {
+            try {
+                val intent = Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+            }
         }
     }
 

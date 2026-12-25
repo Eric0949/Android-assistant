@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var speakReplies by mutableStateOf(false)
     private var activeVideoUrl by mutableStateOf<String?>(null)
     private var attachedPhoto by mutableStateOf<Bitmap?>(null)
+    private var attachedDocName by mutableStateOf("")
 
     private var showControlsSheet by mutableStateOf(false)
     private var showPersonaDialog by mutableStateOf(false)
@@ -218,6 +219,36 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     attachedPhoto = bmp
                     RichMediaHelper.pendingPhotoBitmap = bmp
                     ChatUiBridge.addAssistant("Photo attached. Ask me to analyze it, read its text, or edit it.", bitmap = bmp)
+                }
+            }
+        }
+
+    private val pickDocLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val name = try {
+                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                } catch (ignored: Exception) {
+                    null
+                } ?: "document"
+                val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "document" }
+                val dest = java.io.File(cacheDir, "maple_input_$safe")
+                val ok = try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    true
+                } catch (ignored: Exception) {
+                    false
+                }
+                if (ok) {
+                    DocumentStore.pendingPath = dest.absolutePath
+                    DocumentStore.pendingName = name
+                    attachedDocName = name
+                    ChatUiBridge.addAssistant("Document attached: $name. Ask me to summarize it, read it, translate, or edit it.")
+                } else {
+                    ChatUiBridge.addAssistant("Could not open that file.")
                 }
             }
         }
@@ -409,6 +440,42 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 )
                             }
                         }
+                        if (attachedDocName.isNotBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(themeColors.surfaceVariant)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "DOC",
+                                        fontFamily = FontFamily.Monospace,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = primaryAccent
+                                    )
+                                    Text(
+                                        text = attachedDocName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = themeColors.onSurface,
+                                        maxLines = 1
+                                    )
+                                }
+                                TextButton(onClick = {
+                                    attachedDocName = ""
+                                    DocumentStore.pendingPath = null
+                                    DocumentStore.pendingName = ""
+                                }) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
                         attachedPhoto?.let { thumb ->
                             Row(
                                 modifier = Modifier
@@ -498,6 +565,25 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             ) {
                                 Text("Pic", style = MaterialTheme.typography.labelSmall)
                             }
+                            FilledTonalButton(
+                                onClick = {
+                                    pickDocLauncher.launch(
+                                        arrayOf(
+                                            "application/pdf",
+                                            "text/*",
+                                            "application/msword",
+                                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                            "application/vnd.ms-excel",
+                                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                                        )
+                                    )
+                                },
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(42.dp)
+                            ) {
+                                Text("Doc", style = MaterialTheme.typography.labelSmall)
+                            }
                             OutlinedTextField(
                                 value = promptInput,
                                 onValueChange = { promptInput = it },
@@ -526,10 +612,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             Button(
                                 onClick = {
                                     val text = promptInput.trim()
-                                    if (!isGenerating && (text.isNotEmpty() || attachedPhoto != null)) {
+                                    if (!isGenerating && (text.isNotEmpty() || attachedPhoto != null || attachedDocName.isNotBlank())) {
                                         promptInput = ""
                                         speakReplies = false
-                                        submitUserPrompt(text.ifEmpty { "Analyze this photo and read any visible text." })
+                                        val autoText = when {
+                                            text.isNotEmpty() -> text
+                                            attachedDocName.isNotBlank() -> "Summarize this document."
+                                            else -> "Analyze this photo and read any visible text."
+                                        }
+                                        submitUserPrompt(autoText)
                                     }
                                 },
                                 shape = CircleShape,
