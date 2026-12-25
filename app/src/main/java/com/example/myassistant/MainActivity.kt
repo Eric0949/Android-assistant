@@ -260,6 +260,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WebAiBridge.registerHostActivity(this)
         currentWakeWord = ConversationManager.getWakeWord(this)
         currentLocale = ConversationManager.getLocale(this)
         hudPalette = HudStyleStore.getPalette(this)
@@ -1125,6 +1126,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        WebAiBridge.registerHostActivity(null)
         speechRecognizer?.destroy()
         speechRecognizer = null
         tts.shutdown()

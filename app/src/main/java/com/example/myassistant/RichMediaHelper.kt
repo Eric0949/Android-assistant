@@ -94,7 +94,7 @@ object RichMediaHelper {
             .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
             .toString()
 
-        val candidates = listOf(savedModel, "gemini-3.5-flash-lite", "gemini-3.8-flash").distinct()
+        val candidates = listOf(savedModel, LlmClient.DEFAULT_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash").distinct()
         var lastError = "Photo analysis failed."
         for (modelName in candidates) {
             try {

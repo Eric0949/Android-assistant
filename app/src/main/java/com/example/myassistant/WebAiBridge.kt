@@ -64,6 +64,8 @@ object WebAiBridge {
     private val cookieExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile
+    private var hostActivityRef: java.lang.ref.WeakReference<Activity>? = null
+    @Volatile
     private var sharedWebView: WebView? = null
     @Volatile
     private var lastLoadedConfigUrl: String = ""
@@ -77,6 +79,10 @@ object WebAiBridge {
     var lastLoadError: String = ""
 
     // --- File Chooser & Config ---
+
+    fun registerHostActivity(activity: Activity?) {
+        hostActivityRef = activity?.let { java.lang.ref.WeakReference(it) }
+    }
 
     fun registerFilePicker(launcher: ((mimeType: String) -> Boolean)?) {
         externalFilePicker = launcher
@@ -259,14 +265,15 @@ object WebAiBridge {
 
     // Attach the WebView to the real activity window so layout, innerText and
     // input events work even when the Web AI settings dialog is closed.
-    private fun attachToActivityWindow(context: Context, wv: WebView) {
-        if (wv.isAttachedToWindow) return
+    private fun attachToActivityWindow(context: Context, wv: WebView): Boolean {
+        if (wv.isAttachedToWindow) return true
         var ctx: Context? = context
         while (ctx is ContextWrapper && ctx !is Activity) {
             ctx = ctx.baseContext
         }
-        val activity = ctx as? Activity ?: return
-        val decor = activity.window?.decorView as? ViewGroup ?: return
+        val host = hostActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+        val activity = (ctx as? Activity) ?: host ?: return false
+        val decor = activity.window?.decorView as? ViewGroup ?: return false
         (wv.parent as? ViewGroup)?.removeView(wv)
         wv.alpha = 0f
         wv.isClickable = false
@@ -276,6 +283,7 @@ object WebAiBridge {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
+        return true
     }
 
     fun restoreWebViewForDialog(wv: WebView) {
@@ -308,12 +316,13 @@ object WebAiBridge {
     ): WebAiResult {
         val cfg = loadConfig(context)
         var attachedByBridge = false
+        var attachedOk = false
         val wv = withContext(Dispatchers.Main) {
             val view = getOrCreateWebView(context)
             if (!view.isAttachedToWindow) {
-                attachToActivityWindow(context, view)
-                attachedByBridge = true
+                attachedByBridge = attachToActivityWindow(context, view)
             }
+            attachedOk = view.isAttachedToWindow
             val current = view.url.orEmpty()
             if (isUnexpectedUrl(current, cfg.siteUrl) || lastLoadError.isNotBlank()) {
                 lastLoadedConfigUrl = cfg.siteUrl
@@ -329,6 +338,10 @@ object WebAiBridge {
             if (attachedByBridge) {
                 withContext(Dispatchers.Main) { detachFromWindow(wv) }
             }
+        }
+        if (!attachedOk) {
+            release()
+            return WebAiResult(false, "Open Maple chat first, then try again. Web AI needs the Maple window.")
         }
         if (attachedByBridge) delay(600L)
         try {

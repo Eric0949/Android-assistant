@@ -767,7 +767,7 @@ object MediaTools {
                 .getString("model", LlmClient.DEFAULT_MODEL)
                 .orEmpty()
         )
-        val models = listOf(savedModel, "gemini-3.5-flash-lite", "gemini-3.8-flash").filter { it.isNotBlank() }.distinct()
+        val models = listOf(savedModel, LlmClient.DEFAULT_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash").filter { it.isNotBlank() }.distinct()
         val parts = JSONArray().put(JSONObject().put("text", prompt))
         for (jpg in jpegs) {
             parts.put(

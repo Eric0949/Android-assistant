@@ -30,8 +30,8 @@ class GeminiLiveClient(
     private val onUserCancel: () -> Unit = {}
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
-        const val FALLBACK_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        const val FALLBACK_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
         private const val THINKING_LEVEL = "LOW"
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =

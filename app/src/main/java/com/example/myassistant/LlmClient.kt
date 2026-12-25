@@ -113,15 +113,15 @@ class LlmClient(
     companion object {
         private val GEMINI_HOST = "generativelanguage" + ".googleapis.com"
         val DEFAULT_BASE_URL = "https://$GEMINI_HOST/v1beta/openai"
-        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
-        private val FALLBACK_MODELS = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
+        const val DEFAULT_MODEL = "gemini-2.5-flash-lite"
+        private val FALLBACK_MODELS = listOf("gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash")
         private const val MAX_AGENT_TOOL_ROUNDS = 6
 
-        // Old model names return HTTP 404. Map them to the current replacements.
+        // Use gemini-2.5-flash-lite again for fast replies. Keep newer names for fallback.
         fun normalizeModel(raw: String): String {
             val name = raw.trim().removePrefix("models/")
             return when (name.lowercase()) {
-                "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite" -> "gemini-3.5-flash-lite"
+                "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite" -> "gemini-2.5-flash-lite"
                 "gemini-2.5-pro", "gemini-3.8-flash" -> "gemini-3.8-flash"
                 else -> name.ifBlank { DEFAULT_MODEL }
             }
@@ -209,13 +209,10 @@ class LlmClient(
                         lower.contains("embedding") ||
                         lower.contains("image")
                     ) continue
-                    // Skip retired models that still appear in the model list.
-                    if (lower == "gemini-2.5-flash" || lower == "gemini-2.5-flash-lite" || lower == "gemini-2.5-pro") continue
                     val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
                     if (methods.contains("generateContent")) {
-                        val normalized = normalizeModel(name)
-                        cachedWorkingModel = normalized
-                        return normalized
+                        cachedWorkingModel = name
+                        return name
                     }
                 }
                 null
@@ -251,7 +248,7 @@ class LlmClient(
             onToolCall: suspend (String, String) -> String
         ): Pair<Boolean, String> {
             val modelQueue = ArrayList<String>()
-            cachedWorkingModel?.let { modelQueue.add(normalizeModel(it)) }
+            cachedWorkingModel?.let { modelQueue.add(it.trim().removePrefix("models/")) }
             modelQueue.add(normalizeModel(preferredModel))
             modelQueue.addAll(FALLBACK_MODELS)
 
@@ -428,7 +425,7 @@ class LlmClient(
             )
 
             val queue = ArrayList<String>()
-            cachedWorkingModel?.let { queue.add(normalizeModel(it)) }
+            cachedWorkingModel?.let { queue.add(it.trim().removePrefix("models/")) }
             queue.add(savedModel)
             queue.addAll(FALLBACK_MODELS)
 
@@ -491,8 +488,8 @@ class LlmClient(
                 if (!discoveredAdded) {
                     discoveredAdded = true
                     findWorkingGenerateContentModel(key)?.let { found ->
-                        val cleanFound = normalizeModel(found)
-                        if (!tried.contains(cleanFound)) queue.add(0, cleanFound)
+                        val cleanFound = found.trim().removePrefix("models/")
+                        if (cleanFound.isNotBlank() && !tried.contains(cleanFound)) queue.add(0, cleanFound)
                     }
                 }
             }
