@@ -40,10 +40,23 @@ object VoiceProfileManager {
     private const val FRAME_SIZE = 512
     private const val HOP_SIZE = 256
     private const val NUM_BANDS = 24
-    private const val ENROLL_TAKES = 5
+    const val ENROLL_TAKES = 5
     private const val ENROLL_MIN_TAKES = 3
     private const val ENROLL_MAX_ATTEMPTS = 8
-    private const val ENROLL_TAKE_MS = 2800
+    const val ENROLL_TAKE_MS = 3500
+    const val ENROLL_PHRASE = "Maple, this is my voice. Open my daily notes."
+
+    enum class EnrollmentPhase { PREPARE, COUNTDOWN, SPEAK, CAPTURED, RETRY, FINISHED }
+
+    data class EnrollmentUiState(
+        val phase: EnrollmentPhase = EnrollmentPhase.PREPARE,
+        val sampleIndex: Int = 1,
+        val totalSamples: Int = ENROLL_TAKES,
+        val elapsedMs: Int = 0,
+        val durationMs: Int = ENROLL_TAKE_MS,
+        val countdownSec: Int = 0,
+        val message: String = ""
+    )
     private const val VERIFY_CAPTURE_MS = 2000
     private const val MAX_VERIFY_SECONDS = 4
     private const val MAX_TURN_BUFFER_BYTES = 192000
@@ -113,30 +126,95 @@ object VoiceProfileManager {
 
     suspend fun enrollOwnerVoice(
         context: Context,
-        optionalPassphrase: String = ""
+        optionalPassphrase: String = "",
+        onProgress: (EnrollmentUiState) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
+        fun emit(
+            phase: EnrollmentPhase,
+            sampleIndex: Int,
+            elapsedMs: Int = 0,
+            countdownSec: Int = 0,
+            message: String = ""
+        ) {
+            onProgress(
+                EnrollmentUiState(
+                    phase = phase,
+                    sampleIndex = sampleIndex.coerceIn(1, ENROLL_TAKES),
+                    elapsedMs = elapsedMs,
+                    countdownSec = countdownSec,
+                    message = message
+                )
+            )
+        }
+
         val takes = ArrayList<VoiceFeatures>()
         var lastProblem = "Not enough clear speech detected. Speak closer to the mic and retry."
         var attempts = 0
         while (takes.size < ENROLL_TAKES && attempts < ENROLL_MAX_ATTEMPTS) {
-            if (attempts > 0) Thread.sleep(220L)
             attempts++
-            val pcm = capturePcmSamples(durationMs = ENROLL_TAKE_MS)
+            val sampleNumber = takes.size + 1
+            if (attempts > 1) Thread.sleep(500L)
+            for (sec in 3 downTo 1) {
+                emit(
+                    EnrollmentPhase.COUNTDOWN,
+                    sampleNumber,
+                    countdownSec = sec,
+                    message = "Get ready for sample $sampleNumber of $ENROLL_TAKES"
+                )
+                Thread.sleep(450L)
+            }
+            emit(
+                EnrollmentPhase.SPEAK,
+                sampleNumber,
+                elapsedMs = 0,
+                message = "Speak now"
+            )
+            val pcm = capturePcmSamples(durationMs = ENROLL_TAKE_MS) { elapsed ->
+                emit(
+                    EnrollmentPhase.SPEAK,
+                    sampleNumber,
+                    elapsedMs = elapsed,
+                    message = "Speak now"
+                )
+            }
+            emit(
+                EnrollmentPhase.CAPTURED,
+                sampleNumber,
+                elapsedMs = ENROLL_TAKE_MS,
+                message = "Stop speaking. Checking sample..."
+            )
             if (pcm == null) {
                 lastProblem = "Microphone busy or permission denied. Try enrolling again."
+                emit(EnrollmentPhase.RETRY, sampleNumber, message = lastProblem)
+                Thread.sleep(1100L)
                 continue
             }
             val features = extractVoiceFeatures(pcm)
-            if (features == null) continue
+            if (features == null) {
+                lastProblem = "Too quiet or no clear speech. Speak louder and retry."
+                emit(EnrollmentPhase.RETRY, sampleNumber, message = lastProblem)
+                Thread.sleep(1100L)
+                continue
+            }
             if (!features.livenessOk) {
-                lastProblem = "Enrollment rejected (${features.livenessNote}). Speak live into the mic."
+                lastProblem = "Sample rejected (${features.livenessNote}). Speak live into the mic."
+                emit(EnrollmentPhase.RETRY, sampleNumber, message = lastProblem)
+                Thread.sleep(1100L)
                 continue
             }
             takes.add(features)
+            emit(
+                EnrollmentPhase.CAPTURED,
+                takes.size,
+                elapsedMs = ENROLL_TAKE_MS,
+                message = "Sample ${takes.size} of $ENROLL_TAKES captured."
+            )
         }
         if (takes.size < ENROLL_MIN_TAKES) {
-            return@withContext if (takes.isEmpty()) lastProblem
+            val msg = if (takes.isEmpty()) lastProblem
             else "Only ${takes.size} clear samples captured. Need at least $ENROLL_MIN_TAKES. Re-enroll in a quiet place."
+            emit(EnrollmentPhase.FINISHED, takes.size, message = msg)
+            return@withContext msg
         }
 
         val embeddingsJson = JSONArray()
@@ -156,7 +234,9 @@ object VoiceProfileManager {
 
         val saved = saveEncryptedProfile(context, payload, meanPitch)
         if (!saved) {
-            return@withContext "Failed to seal voiceprint inside Android Keystore."
+            val msg = "Failed to seal voiceprint inside Android Keystore."
+            emit(EnrollmentPhase.FINISHED, takes.size, message = msg)
+            return@withContext msg
         }
         cachedProfile = null
 
@@ -164,7 +244,9 @@ object VoiceProfileManager {
         if (optionalPassphrase.isNotBlank()) {
             setTextDependentMode(context, true, optionalPassphrase)
         }
-        "Voiceprint enrolled from ${takes.size} samples and encrypted in Android Keystore (${meanPitch.toInt()}Hz)."
+        val doneMsg = "Voiceprint enrolled from ${takes.size} samples and encrypted in Android Keystore (${meanPitch.toInt()}Hz)."
+        emit(EnrollmentPhase.FINISHED, takes.size, message = doneMsg)
+        doneMsg
     }
 
     suspend fun verifySpeakerMatchesOwner(
@@ -351,7 +433,10 @@ object VoiceProfileManager {
     // Audio capture & DSP
 
     @SuppressLint("MissingPermission")
-    private fun capturePcmSamples(durationMs: Int): ShortArray? {
+    private fun capturePcmSamples(
+        durationMs: Int,
+        onElapsed: ((Int) -> Unit)? = null
+    ): ShortArray? {
         val targetSamples = (SAMPLE_RATE * durationMs) / 1000
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -378,6 +463,7 @@ object VoiceProfileManager {
 
         val out = ShortArray(targetSamples)
         var offset = 0
+        var lastReportMs = -1000
         val chunk = ShortArray(1024)
         return try {
             recorder.startRecording()
@@ -387,7 +473,13 @@ object VoiceProfileManager {
                 if (read <= 0) break
                 System.arraycopy(chunk, 0, out, offset, read)
                 offset += read
+                val elapsedMs = (offset * 1000L / SAMPLE_RATE).toInt()
+                if (onElapsed != null && elapsedMs - lastReportMs >= 80) {
+                    lastReportMs = elapsedMs
+                    onElapsed(elapsedMs)
+                }
             }
+            onElapsed?.invoke((offset * 1000L / SAMPLE_RATE).toInt())
             if (offset < SAMPLE_RATE / 3) null else out.copyOf(offset)
         } catch (ignored: Exception) {
             null

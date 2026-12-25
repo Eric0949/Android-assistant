@@ -60,6 +60,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -177,6 +178,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showWakeDialog by mutableStateOf(false)
     private var showAppsDialog by mutableStateOf(false)
     private var showMemoryDialog by mutableStateOf(false)
+    private var showVoiceEnrollDialog by mutableStateOf(false)
+    private var voiceEnrollRunning by mutableStateOf(false)
+    private var voiceEnrollResult by mutableStateOf<String?>(null)
+    private var voiceEnrollState by mutableStateOf(VoiceProfileManager.EnrollmentUiState())
 
     private var currentWakeWord by mutableStateOf("maple")
     private var currentLocale by mutableStateOf("en-PH")
@@ -670,12 +675,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             appCount = installedAppsList.size,
                             onEnrollVoice = {
                                 speechRecognizer?.cancel()
-                                lifecycleScope.launch {
-                                    val res = VoiceProfileManager.enrollOwnerVoice(this@MainActivity)
-                                    voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
-                                    enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
-                                    appendAssistantMessage(res)
-                                }
+                                showControlsSheet = false
+                                voiceEnrollResult = null
+                                voiceEnrollRunning = false
+                                voiceEnrollState = VoiceProfileManager.EnrollmentUiState()
+                                showVoiceEnrollDialog = true
                             },
                             onToggleVoiceLock = {
                                 val next = !voiceLockEnabled
@@ -820,6 +824,33 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }
                     if (showAppsDialog) InstalledAppsDialog(installedAppsList) { showAppsDialog = false }
                     if (showMemoryDialog) MemoryAndRoutinesDialog { showMemoryDialog = false }
+                    if (showVoiceEnrollDialog) {
+                        VoiceEnrollDialog(
+                            state = voiceEnrollState,
+                            result = voiceEnrollResult,
+                            running = voiceEnrollRunning,
+                            onStart = {
+                                if (!voiceEnrollRunning) {
+                                    voiceEnrollRunning = true
+                                    voiceEnrollResult = null
+                                    lifecycleScope.launch {
+                                        val res = VoiceProfileManager.enrollOwnerVoice(
+                                            context = this@MainActivity,
+                                            onProgress = { progress ->
+                                                runOnUiThread { voiceEnrollState = progress }
+                                            }
+                                        )
+                                        voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
+                                        enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
+                                        voiceEnrollRunning = false
+                                        voiceEnrollResult = res
+                                        appendAssistantMessage(res)
+                                    }
+                                }
+                            },
+                            onDismiss = { showVoiceEnrollDialog = false }
+                        )
+                    }
                 }
             }
         }
@@ -1710,6 +1741,134 @@ private fun ChatBubbleRow(
             }
         }
     }
+}
+
+@Composable
+private fun VoiceEnrollDialog(
+    state: VoiceProfileManager.EnrollmentUiState,
+    result: String?,
+    running: Boolean,
+    onStart: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val phase = state.phase
+    val finished = result != null && !running
+    val progress = if (state.durationMs > 0) {
+        (state.elapsedMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val secondsLeft = ((state.durationMs - state.elapsedMs + 999) / 1000).coerceAtLeast(0)
+    AlertDialog(
+        onDismissRequest = { if (!running) onDismiss() },
+        title = { Text("Voice Enrollment") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "Say this exact phrase for every sample:",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "\"${VoiceProfileManager.ENROLL_PHRASE}\"",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+                when {
+                    finished -> {
+                        Text(result.orEmpty(), style = MaterialTheme.typography.bodyMedium)
+                    }
+                    phase == VoiceProfileManager.EnrollmentPhase.PREPARE -> {
+                        Text(
+                            "You will say the phrase ${state.totalSamples} times. Wait for SPEAK NOW, then read the phrase. Stop when the bar is full.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    phase == VoiceProfileManager.EnrollmentPhase.COUNTDOWN -> {
+                        Text(
+                            "Sample ${state.sampleIndex} of ${state.totalSamples}",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            "Get ready... ${state.countdownSec}",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text("Do not speak yet.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    phase == VoiceProfileManager.EnrollmentPhase.SPEAK -> {
+                        Text(
+                            "SPEAK NOW - Sample ${state.sampleIndex} of ${state.totalSamples}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            "Seconds left: $secondsLeft. Stop speaking when the bar is full.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    phase == VoiceProfileManager.EnrollmentPhase.CAPTURED -> {
+                        Text(
+                            "STOP SPEAKING",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(state.message, style = MaterialTheme.typography.bodyMedium)
+                        if (state.sampleIndex < state.totalSamples) {
+                            Text(
+                                "Wait for the next countdown before you speak again.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    phase == VoiceProfileManager.EnrollmentPhase.RETRY -> {
+                        Text(
+                            "STOP SPEAKING - Sample not accepted",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Text(state.message, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Wait for the next countdown, then try again.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    else -> {
+                        Text("Preparing voice enrollment...", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                finished -> TextButton(onClick = onDismiss) { Text("Close") }
+                !running && phase == VoiceProfileManager.EnrollmentPhase.PREPARE -> {
+                    Button(onClick = onStart) { Text("Start Enrollment") }
+                }
+                else -> TextButton(onClick = {}, enabled = false) { Text("Recording...") }
+            }
+        },
+        dismissButton = {
+            if (!running && phase == VoiceProfileManager.EnrollmentPhase.PREPARE) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
 }
 
 @Composable
