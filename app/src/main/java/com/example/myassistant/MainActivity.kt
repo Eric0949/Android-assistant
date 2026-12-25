@@ -197,7 +197,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
     private var liveScreenObserve by mutableStateOf(true)
-    private var hideCommandPrompt by mutableStateOf(false)
+    private var hideCommandPrompt by mutableStateOf(true)
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
@@ -514,36 +514,6 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }) {
                                     Text("Clear")
                                 }
-                            }
-                        }
-                        val busyStatus = when {
-                            ChatUiBridge.status.isNotBlank() && (isGenerating || ChatUiBridge.isResponding) -> ChatUiBridge.status
-                            isGenerating -> "Executing command..."
-                            ChatUiBridge.isResponding -> "Responding..."
-                            else -> ""
-                        }
-                        AnimatedVisibility(visible = busyStatus.isNotBlank() && !hideCommandPrompt) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(themeColors.surfaceVariant)
-                                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = "MAPLE",
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = primaryAccent
-                                )
-                                Text(
-                                    text = busyStatus,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = themeColors.onSurface
-                                )
                             }
                         }
                         Row(
@@ -1489,8 +1459,8 @@ fun AvatarAndVoiceDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        if (currentHidePrompt) "Hide Command Prompt: ON (tap to show)"
-                        else "Hide Command Prompt: OFF (tap to hide)"
+                        if (currentHidePrompt) "Maple Prompt: HIDDEN (tap to show)"
+                        else "Maple Prompt: SHOWN (tap to hide)"
                     )
                 }
                 Spacer(modifier = Modifier.height(4.dp))

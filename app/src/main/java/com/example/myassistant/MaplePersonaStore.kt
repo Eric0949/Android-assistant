@@ -331,7 +331,7 @@ object MaplePersonaStore {
 
     fun isCommandPromptHidden(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_HIDE_COMMAND_PROMPT, false)
+            .getBoolean(KEY_HIDE_COMMAND_PROMPT, true)
 
     fun setCommandPromptHidden(context: Context, hidden: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
