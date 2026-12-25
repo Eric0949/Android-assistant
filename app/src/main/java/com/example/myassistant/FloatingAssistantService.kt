@@ -103,7 +103,7 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING, STEALTH }
+    private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING, STEALTH, SILENT }
 
     private class UltronTopHudView(context: Context) : View(context) {
         private data class Vec3(val x: Float, val y: Float, val z: Float)
@@ -139,6 +139,9 @@ class FloatingAssistantService : Service() {
         private var compactMode = false
         private var liveHudStyle = MaplePersonaStore.getLiveHud(context)
         private var hudAvatarStyle = MaplePersonaStore.getAvatar(context)
+        private val modePalette = IntArray(4)
+        private var stealthLook = false
+        private var silentLook = false
 
         @Volatile
         private var liveAudioLevel = 0f
@@ -188,6 +191,54 @@ class FloatingAssistantService : Service() {
 
         fun setAudioLevel(level: Float) {
             liveAudioLevel = level.coerceIn(0f, 1f)
+        }
+
+        private fun syncModeLook() {
+            stealthLook = mode == HudMode.STEALTH || AIAvatar.stealthMode
+            silentLook = mode == HudMode.SILENT || AIAvatar.silentMode
+            val src = when {
+                stealthLook -> intArrayOf(
+                    Color.rgb(255, 45, 85),
+                    Color.rgb(190, 18, 60),
+                    Color.rgb(255, 94, 58),
+                    Color.rgb(120, 10, 34)
+                )
+                silentLook -> intArrayOf(
+                    Color.rgb(120, 140, 165),
+                    Color.rgb(96, 112, 134),
+                    Color.rgb(150, 168, 190),
+                    Color.rgb(74, 88, 108)
+                )
+                else -> intArrayOf(
+                    Color.rgb(10, 132, 255),
+                    Color.rgb(191, 90, 242),
+                    Color.rgb(255, 55, 95),
+                    Color.rgb(48, 209, 255)
+                )
+            }
+            for (i in 0 until 4) modePalette[i] = src[i]
+        }
+
+        private fun drawModeMark(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
+            if (stealthLook) {
+                // Stealth mode: crimson slash (quiet, no voice).
+                val half = radius * 0.32f
+                edgePaint.strokeWidth = (radius * 0.10f).coerceAtLeast(3.4f)
+                edgePaint.color = Color.argb(70, 0, 0, 0)
+                canvas.drawLine(cx - half, cy + half, cx + half, cy - half, edgePaint)
+                edgePaint.strokeWidth = (radius * 0.055f).coerceAtLeast(2.2f)
+                edgePaint.color = Color.rgb(255, 96, 120)
+                canvas.drawLine(cx - half, cy + half, cx + half, cy - half, edgePaint)
+            } else if (silentLook) {
+                // Silent (standby) mode: dim gray bar.
+                val half = radius * 0.30f
+                edgePaint.strokeWidth = (radius * 0.10f).coerceAtLeast(3.4f)
+                edgePaint.color = Color.argb(70, 0, 0, 0)
+                canvas.drawLine(cx - half, cy + 2f, cx + half, cy + 2f, edgePaint)
+                edgePaint.strokeWidth = (radius * 0.06f).coerceAtLeast(2.4f)
+                edgePaint.color = Color.rgb(168, 184, 206)
+                canvas.drawLine(cx - half, cy, cx + half, cy, edgePaint)
+            }
         }
 
         private fun project3D(
@@ -260,20 +311,26 @@ class FloatingAssistantService : Service() {
             responding: Boolean,
             thinking: Boolean
         ) {
-            val colors = intArrayOf(
-                Color.rgb(10, 132, 255),
-                Color.rgb(191, 90, 242),
-                Color.rgb(255, 55, 95),
-                Color.rgb(48, 209, 255)
-            )
+            val colors = modePalette
+            val auraColor = when {
+                stealthLook -> Color.argb(70, 255, 45, 85)
+                silentLook -> Color.argb(50, 130, 150, 178)
+                else -> Color.argb(70, 120, 120, 255)
+            }
             auraPaint.shader = RadialGradient(
                 cx, cy, radius * 2.0f,
-                intArrayOf(Color.argb(70, 120, 120, 255), Color.TRANSPARENT),
+                intArrayOf(auraColor, Color.TRANSPARENT),
                 floatArrayOf(0.25f, 1f),
                 Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, radius * 2.0f, auraPaint)
-            val energy = if (responding) 1f else if (thinking) 0.6f else 0.25f
+            val energy = when {
+                silentLook -> 0.12f
+                stealthLook -> 0.35f
+                responding -> 1f
+                thinking -> 0.6f
+                else -> 0.25f
+            }
             for (i in colors.indices) {
                 val dir = if (i % 2 == 0) 1f else -0.8f
                 val angle = pulsePhase * dir + i * (Math.PI * 0.5).toFloat()
@@ -309,9 +366,10 @@ class FloatingAssistantService : Service() {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (mode == HudMode.HIDDEN) return
+            syncModeLook()
             smoothedAudioLevel += (liveAudioLevel - smoothedAudioLevel) * 0.28f
             liveAudioLevel *= 0.90f
-            val responding = mode == HudMode.RESPONDING || mode == HudMode.STEALTH
+            val responding = mode == HudMode.RESPONDING
             val thinking = mode == HudMode.THINKING
             val cx = width / 2f
             if (compactMode) {
@@ -355,6 +413,7 @@ class FloatingAssistantService : Service() {
                 MapleLiveHudStyle.DOT -> drawPulseDot(canvas, cx, cy, radius, responding, thinking)
                 MapleLiveHudStyle.WAVE -> drawVoiceWave(canvas, cx, cy, radius, responding, thinking)
             }
+            drawModeMark(canvas, cx, cy, radius * 0.55f)
         }
 
         private fun drawAvatarBubble(
@@ -367,13 +426,20 @@ class FloatingAssistantService : Service() {
         ) {
             val isDataMesh = hudAvatarStyle == MapleAvatarStyle.DATA_MESH || hudAvatarStyle == MapleAvatarStyle.HOLO
             val primary = when {
+                stealthLook -> Color.parseColor("#FF3B52")
+                silentLook -> Color.parseColor("#8FA3BC")
                 isDataMesh && thinking -> Color.parseColor("#A292FF")
                 isDataMesh && responding -> Color.parseColor("#78E1FF")
                 isDataMesh -> Color.parseColor("#58E8FF")
                 responding -> Color.parseColor("#FFAE19")
                 else -> Color.parseColor("#E08A12")
             }
-            val accent = if (isDataMesh) Color.WHITE else Color.parseColor("#FFF4D2")
+            val accent = when {
+                stealthLook -> Color.parseColor("#FFD6DC")
+                silentLook -> Color.parseColor("#D6E0EC")
+                isDataMesh -> Color.WHITE
+                else -> Color.parseColor("#FFF4D2")
+            }
             MaplePersonaStore.drawFloatingBubble(
                 canvas = canvas,
                 style = hudAvatarStyle,
@@ -395,12 +461,7 @@ class FloatingAssistantService : Service() {
             responding: Boolean,
             thinking: Boolean
         ) {
-            val colors = intArrayOf(
-                Color.rgb(10, 132, 255),
-                Color.rgb(191, 90, 242),
-                Color.rgb(255, 55, 95),
-                Color.rgb(48, 209, 255)
-            )
+            val colors = modePalette
             val energy = when {
                 responding -> 1f
                 thinking -> 0.6f
@@ -448,6 +509,8 @@ class FloatingAssistantService : Service() {
             thinking: Boolean
         ) {
             val color = when {
+                stealthLook -> Color.rgb(255, 55, 85)
+                silentLook -> Color.rgb(130, 148, 172)
                 thinking -> Color.rgb(191, 90, 242)
                 responding -> Color.rgb(255, 55, 95)
                 else -> Color.rgb(10, 132, 255)
@@ -485,12 +548,7 @@ class FloatingAssistantService : Service() {
             responding: Boolean,
             thinking: Boolean
         ) {
-            val colors = intArrayOf(
-                Color.rgb(10, 132, 255),
-                Color.rgb(191, 90, 242),
-                Color.rgb(255, 55, 95),
-                Color.rgb(48, 209, 255)
-            )
+            val colors = modePalette
             coreGlowPaint.shader = RadialGradient(
                 cx, cy, radius * 1.4f,
                 intArrayOf(Color.argb(60, 140, 140, 255), Color.TRANSPARENT),
@@ -1221,9 +1279,20 @@ class FloatingAssistantService : Service() {
     }
 
     private fun setHudMode(mode: HudMode, detail: String = "") {
-        val effectiveMode = if (isStandby || isSleeping || isDestroying) HudMode.HIDDEN else mode
+        val stealthNow = mode == HudMode.STEALTH || liveClient?.isStealthTurn() == true
+        AIAvatar.setStealthMode(stealthNow)
+        AIAvatar.setSilentMode(isStandby)
+        val effectiveMode = when {
+            isSleeping || isDestroying -> HudMode.HIDDEN
+            isStandby -> HudMode.SILENT
+            else -> mode
+        }
         currentHudMode = effectiveMode
-        ChatUiBridge.setResponding(effectiveMode != HudMode.HIDDEN && effectiveMode != HudMode.STEALTH)
+        ChatUiBridge.setResponding(
+            effectiveMode != HudMode.HIDDEN &&
+                effectiveMode != HudMode.STEALTH &&
+                effectiveMode != HudMode.SILENT
+        )
         mainHandler.post {
             if (isDestroying) return@post
             applyHudState(effectiveMode)

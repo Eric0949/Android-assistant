@@ -219,6 +219,24 @@ object MaplePersonaStore {
         eye = intArrayOf(245, 252, 255),
         bar = intArrayOf(70, 136, 228)
     )
+    // Stealth mode: crimson, quiet look.
+    private val PAL_STEALTH = Palette(
+        accent = intArrayOf(255, 64, 92),
+        line = intArrayOf(255, 96, 120),
+        rim = intArrayOf(255, 224, 230),
+        deep = intArrayOf(132, 18, 48),
+        eye = intArrayOf(255, 232, 236),
+        bar = intArrayOf(150, 28, 58)
+    )
+    // Silent (standby) mode: dim slate gray look.
+    private val PAL_SILENT = Palette(
+        accent = intArrayOf(126, 148, 176),
+        line = intArrayOf(140, 160, 186),
+        rim = intArrayOf(210, 220, 234),
+        deep = intArrayOf(44, 58, 82),
+        eye = intArrayOf(190, 204, 222),
+        bar = intArrayOf(62, 80, 108)
+    )
 
     // Reusable working buffers to avoid allocations inside Canvas.onDraw()
     private val wx = FloatArray(VERT_COUNT)
@@ -554,10 +572,12 @@ object MaplePersonaStore {
         val isSpeaking = responding || state == AvatarState.RESPONDING || vis.open > 0.05f
         val isThinking = state == AvatarState.THINKING
         val isListening = state == AvatarState.LISTENING
+        val stealth = AIAvatar.stealthMode
+        val silent = AIAvatar.silentMode
         val pal = paletteFor(state, isSpeaking)
         val energy = if (isSpeaking) vis.open.coerceIn(0f, 1f) else 0f
 
-        if (isListening || isSpeaking) {
+        if ((isListening || isSpeaking) && !stealth && !silent) {
             val speed = if (isSpeaking) 0.9f else 0.55f
             val t = (phase * speed) % 1f
             val ringR = bubbleRadius * (0.98f + t * 0.42f)
@@ -668,8 +688,24 @@ object MaplePersonaStore {
         ringPaint.strokeWidth = (badgeR * 0.18f).coerceAtLeast(1.4f)
         ringPaint.color = rgb(pal.accent, 230)
         canvas.drawCircle(bx, by, badgeR, ringPaint)
-        fillPaint.color = rgb(pal.rim, 245)
-        canvas.drawCircle(bx, by, badgeR * (0.34f + energy * 0.18f), fillPaint)
+        if (silent) {
+            // Silent mode badge: muted bar.
+            ringPaint.strokeWidth = (badgeR * 0.26f).coerceAtLeast(1.8f)
+            ringPaint.color = rgb(pal.rim, 245)
+            canvas.drawLine(bx - badgeR * 0.46f, by, bx + badgeR * 0.46f, by, ringPaint)
+        } else if (stealth) {
+            // Stealth mode badge: quiet slash.
+            ringPaint.strokeWidth = (badgeR * 0.24f).coerceAtLeast(1.8f)
+            ringPaint.color = rgb(pal.rim, 245)
+            canvas.drawLine(
+                bx - badgeR * 0.42f, by + badgeR * 0.42f,
+                bx + badgeR * 0.42f, by - badgeR * 0.42f,
+                ringPaint
+            )
+        } else {
+            fillPaint.color = rgb(pal.rim, 245)
+            canvas.drawCircle(bx, by, badgeR * (0.34f + energy * 0.18f), fillPaint)
+        }
     }
 
     // =========================================================================
@@ -710,6 +746,8 @@ object MaplePersonaStore {
     }
 
     private fun paletteFor(state: AvatarState, isSpeaking: Boolean): Palette = when {
+        AIAvatar.stealthMode -> PAL_STEALTH
+        AIAvatar.silentMode -> PAL_SILENT
         state == AvatarState.THINKING -> PAL_THINKING
         state == AvatarState.LISTENING -> PAL_LISTENING
         isSpeaking || state == AvatarState.RESPONDING -> PAL_RESPONDING

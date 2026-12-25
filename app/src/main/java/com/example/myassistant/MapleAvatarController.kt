@@ -71,6 +71,14 @@ object AIAvatar {
         private set
 
     @Volatile
+    var stealthMode: Boolean = false
+        private set
+
+    @Volatile
+    var silentMode: Boolean = false
+        private set
+
+    @Volatile
     private var lastAudioAtMs: Long = 0L
 
     @Volatile
@@ -141,6 +149,14 @@ object AIAvatar {
 
     fun setEmotion(nextEmotion: String) {
         emotion = AvatarEmotion.from(nextEmotion)
+    }
+
+    fun setStealthMode(enabled: Boolean) {
+        stealthMode = enabled
+    }
+
+    fun setSilentMode(enabled: Boolean) {
+        silentMode = enabled
     }
 
     fun setAudioLevel(level: Float) {
