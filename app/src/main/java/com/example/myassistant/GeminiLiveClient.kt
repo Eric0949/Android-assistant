@@ -405,6 +405,7 @@ class GeminiLiveClient(
         }
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+            "Only execute a spoken command when the command starts with the wake word \"$wakeWord\" (for example \"$wakeWord open Google Maps\"). Ignore any speech that does not start with \"$wakeWord\". " +
             "Voice style: ${voice.speakingStyleInstruction} " +
             "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth mode activate\", \"go into stealth mode\", or \"$wakeWord stealth open YouTube\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "Stealth mode STAYS ON for later turns until the user says \"cancel stealth mode\", \"stealth off\", or \"$wakeWord stealth mode off\". After that, confirm with one short spoken sentence and continue normally. " +
@@ -499,7 +500,14 @@ class GeminiLiveClient(
                             turnGeneration
                         }
                         if (startCheck) {
-                            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+                            val stealthAllowed = ConversationManager.isStealthCommand(transcript, wake) ||
+                                ConversationManager.isStealthOffCommand(transcript, wake)
+                            val wakeOk = stealthAllowed ||
+                                ConversationManager.hasLeadingWakeWord(transcript, wake)
+                            if (!wakeOk) {
+                                // No leading wake word: do not execute this turn.
+                                finishTurnDecision(transcript, false, gen)
+                            } else if (VoiceProfileManager.isVoiceLockEnabled(context)) {
                                 val pcm = takeTurnPcm()
                                 // Verify off the read loop so audio and tool frames keep flowing.
                                 scope.launch {
@@ -592,15 +600,13 @@ class GeminiLiveClient(
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
             if (cancelRequested || CommandCancel.isCancelled()) return
             var runNow = true
-            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
-                synchronized(turnLock) {
-                    if (turnOwnerRejected) {
-                        runNow = false
-                    } else if (!turnDecided) {
-                        // Hold tool calls until the speaker is verified for this turn.
-                        pendingToolCalls.add(calls)
-                        runNow = false
-                    }
+            synchronized(turnLock) {
+                if (turnOwnerRejected) {
+                    runNow = false
+                } else if (!turnDecided) {
+                    // Hold tool calls until the wake word and speaker checks pass for this turn.
+                    pendingToolCalls.add(calls)
+                    runNow = false
                 }
             }
             if (runNow) executeToolCalls(calls)

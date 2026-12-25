@@ -1511,22 +1511,12 @@ class FloatingAssistantService : Service() {
         }
     }
 
+    // A command only counts when it starts with the wake word, for example "Maple open Google Maps".
     private fun matchesWakeWordAccurate(candidates: List<String>, wake: String): String? {
-        val normalizedWake = wake.trim().lowercase()
-        val phoneticAliases = if (normalizedWake == "maple") {
-            listOf("maple", "mapel", "maypel", "mabel", "maipel", "hey maple", "ok maple")
-        } else {
-            listOf(normalizedWake, "hey $normalizedWake", "ok $normalizedWake")
-        }
         for (item in candidates) {
             val clean = item.trim()
             if (clean.isEmpty()) continue
-            val lower = clean.lowercase()
-            if (ConversationManager.containsWakeWord(clean, wake) ||
-                phoneticAliases.any { lower.contains(it) }
-            ) {
-                return clean
-            }
+            if (ConversationManager.hasLeadingWakeWord(clean, wake)) return clean
         }
         return null
     }
@@ -1671,7 +1661,7 @@ class FloatingAssistantService : Service() {
                     listenForWakeWord()
                     return@launch
                 }
-                val remainder = ConversationManager.stripWakeWord(wakeHit, wake)
+                val remainder = ConversationManager.stripLeadingWakeWord(wakeHit, wake).orEmpty()
                 val stealth = applyStealthCommand(wakeHit, wake)
                 val prompt = if (stealth || ConversationManager.isStealthOffCommand(wakeHit, wake)) {
                     ConversationManager.stripStealthKeyword(wakeHit, wake).ifBlank { remainder }
@@ -1689,26 +1679,7 @@ class FloatingAssistantService : Service() {
             enterSleepMode()
             return
         }
-        // Continuous conversation: once active, no wake word is required for follow-ups
-        if (continuousConversation) {
-            serviceScope.launch {
-                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
-                    this@FloatingAssistantService,
-                    spokenTranscript = first
-                )
-                if (!isOwner) {
-                    listenForWakeWord()
-                    return@launch
-                }
-                val cleaned = ConversationManager.stripWakeWord(first, wake).ifBlank { first }
-                val stealth = applyStealthCommand(first, wake)
-                val prompt = if (stealth || ConversationManager.isStealthOffCommand(first, wake)) {
-                    ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned }
-                } else cleaned
-                startLiveSession(prompt, stealth)
-            }
-            return
-        }
+        // Every command must start with the wake word, also in continuous conversation.
         val matched = matchesWakeWordAccurate(candidates, wake)
         if (matched == null) {
             listenForWakeWord()
@@ -1725,7 +1696,7 @@ class FloatingAssistantService : Service() {
                 return@launch
             }
             continuousConversation = true
-            val remainder = ConversationManager.stripWakeWord(matched, wake)
+            val remainder = ConversationManager.stripLeadingWakeWord(matched, wake).orEmpty()
             val stealth = applyStealthCommand(matched, wake)
             val prompt = if (stealth || ConversationManager.isStealthOffCommand(matched, wake)) {
                 ConversationManager.stripStealthKeyword(matched, wake).ifBlank { remainder }
