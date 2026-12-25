@@ -30,7 +30,9 @@ class GeminiLiveClient(
     private val onUserCancel: () -> Unit = {}
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        const val DEFAULT_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
+        const val FALLBACK_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        private const val THINKING_LEVEL = "LOW"
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -79,6 +81,12 @@ class GeminiLiveClient(
     @Volatile
     private var stealthTurn = false
     @Volatile
+    private var activeModelId: String = modelId
+    @Volatile
+    private var setupComplete = false
+    @Volatile
+    private var interactionInProgress = false
+    @Volatile
     private var cancelRequested = false
     private val replyBuffer = StringBuilder()
     private val replyLock = Any()
@@ -98,6 +106,13 @@ class GeminiLiveClient(
 
     fun isStealthTurn(): Boolean = stealthTurn
 
+    fun activeModel(): String = activeModelId
+
+    private fun isThinkingModel(): Boolean {
+        val name = activeModelId.lowercase()
+        return name.contains("extended-thinking") || name.contains("thinking")
+    }
+
     fun setAudioPriority(speaking: Boolean) {
         pauseFramesForAudio = speaking
     }
@@ -106,81 +121,121 @@ class GeminiLiveClient(
         if (connected || apiKey.isBlank()) return
         stealthTurn = stealth
         scope.launch {
-            try {
-                val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
-                ssl.soTimeout = 0
-                socket = ssl
-                val out = ssl.outputStream
-                val inp = BufferedInputStream(ssl.inputStream)
-                output = out
-
-                val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-                val handshake = buildString {
-                    append("GET $WS_PATH?key=$apiKey HTTP/1.1\r\n")
-                    append("Host: $API_HOST\r\n")
-                    append("Upgrade: websocket\r\n")
-                    append("Connection: Upgrade\r\n")
-                    append("Sec-WebSocket-Key: $wsKey\r\n")
-                    append("Sec-WebSocket-Version: 13\r\n\r\n")
+            val candidates = listOf(modelId, FALLBACK_LIVE_MODEL)
+                .map { raw ->
+                    val m = raw.trim()
+                    if (m.startsWith("models/")) m else "models/$m"
                 }
-                out.write(handshake.toByteArray(Charsets.UTF_8))
-                out.flush()
-
-                val header = readHttpHeaders(inp)
-                if (!header.contains("101")) {
-                    onStatus("Live handshake failed")
-                    disconnect()
+                .distinct()
+            var lastError = "Live handshake failed"
+            for ((index, candidate) in candidates.withIndex()) {
+                activeModelId = candidate
+                val result = connectOnce(initialPrompt, stealth)
+                if (result == "ok") return@launch
+                if (result == "closed") {
+                    onStatus("closed")
                     return@launch
                 }
-
-                connected = true
-                cancelRequested = false
-                CommandCancel.reset()
-                activeInstance = this@GeminiLiveClient
-                AgentRouter.clearActiveRole()
-                lastFrameSig = ""
-                lastFrameLen = 0
-                frameInFlight = false
-                pauseFramesForAudio = false
-                synchronized(turnLock) {
-                    pendingAudio.reset()
-                    pendingText.setLength(0)
-                    pendingToolCalls.clear()
-                    turnDecided = false
-                    turnOwnerRejected = false
-                    ownerCheckInFlight = false
-                    turnGeneration++
+                lastError = result.removePrefix("retry:")
+                if (index == candidates.lastIndex || connected) {
+                    onStatus(lastError.ifBlank { "Live handshake failed" })
+                    return@launch
                 }
-                sendTextFrame(buildSetupJson().toString())
-                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                    if (b64 != null && connected) {
-                        lastFrameSig = computeQuickSignature(b64)
-                        lastFrameLen = b64.length
-                        sendScreenJpegBase64(b64)
-                    }
-                }
-                startScreenWatchLoop()
-                if (initialPrompt.isNotBlank()) {
-                    // The wake-word owner check already passed for this command.
-                    synchronized(turnLock) { turnDecided = true }
-                    if (stealth) {
-                        sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
-                    } else {
-                        sendClientText(initialPrompt)
-                    }
-                }
-                onStatus("connected")
-                readLoop(inp)
-            } catch (e: Exception) {
-                onStatus("error: ${e.message ?: "disconnected"}")
-                disconnect()
             }
+            onStatus(lastError.ifBlank { "Live handshake failed" })
+        }
+    }
+
+    // Returns "ok" (session ended by user), "closed" (closed after setup), or "retry:<reason>".
+    private fun connectOnce(initialPrompt: String, stealth: Boolean): String {
+        return try {
+            val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
+            ssl.soTimeout = 0
+            socket = ssl
+            val out = ssl.outputStream
+            val inp = BufferedInputStream(ssl.inputStream)
+            output = out
+
+            val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+            val handshake = buildString {
+                append("GET $WS_PATH?key=$apiKey HTTP/1.1\r\n")
+                append("Host: $API_HOST\r\n")
+                append("Upgrade: websocket\r\n")
+                append("Connection: Upgrade\r\n")
+                append("Sec-WebSocket-Key: $wsKey\r\n")
+                append("Sec-WebSocket-Version: 13\r\n\r\n")
+            }
+            out.write(handshake.toByteArray(Charsets.UTF_8))
+            out.flush()
+
+            val header = readHttpHeaders(inp)
+            if (!header.contains("101")) {
+                try {
+                    ssl.close()
+                } catch (ignored: Exception) {
+                }
+                socket = null
+                output = null
+                return "retry:Live handshake failed"
+            }
+
+            connected = true
+            setupComplete = false
+            interactionInProgress = false
+            cancelRequested = false
+            CommandCancel.reset()
+            activeInstance = this@GeminiLiveClient
+            AgentRouter.clearActiveRole()
+            lastFrameSig = ""
+            lastFrameLen = 0
+            frameInFlight = false
+            pauseFramesForAudio = false
+            synchronized(turnLock) {
+                pendingAudio.reset()
+                pendingText.setLength(0)
+                pendingToolCalls.clear()
+                turnDecided = false
+                turnOwnerRejected = false
+                ownerCheckInFlight = false
+                turnGeneration++
+            }
+            sendTextFrame(buildSetupJson().toString())
+            AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
+                if (b64 != null && connected) {
+                    lastFrameSig = computeQuickSignature(b64)
+                    lastFrameLen = b64.length
+                    sendScreenJpegBase64(b64)
+                }
+            }
+            startScreenWatchLoop()
+            if (initialPrompt.isNotBlank()) {
+                // The wake-word owner check already passed for this command.
+                synchronized(turnLock) { turnDecided = true }
+                if (stealth) {
+                    sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
+                } else {
+                    sendClientText(initialPrompt)
+                }
+            }
+            onStatus("connected")
+            readLoop(inp)
+            val wasConnected = connected
+            val gotSetup = setupComplete
+            if (wasConnected) disconnect()
+            if (!wasConnected) return "ok"
+            if (!gotSetup) return "retry:Live handshake failed"
+            return "closed"
+        } catch (e: Exception) {
+            disconnect()
+            "retry:error: ${e.message ?: "disconnected"}"
         }
     }
 
     fun disconnect() {
         connected = false
+        setupComplete = false
+        interactionInProgress = false
         if (activeInstance === this) activeInstance = null
         AgentRouter.clearActiveRole()
         lastFrameSig = ""
@@ -371,30 +426,32 @@ class GeminiLiveClient(
             "Call screen_observe to turn live screen observing on or off. " +
             replyRule + observeRule + upgradeBlock +
             "$mem Installed apps: $apps. Current screen: $screen"
-        val normalizedModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
+        val thinkingModel = isThinkingModel()
+        val normalizedModel = if (activeModelId.startsWith("models/")) activeModelId else "models/$activeModelId"
+        val generationConfig = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put(
+                "speechConfig",
+                JSONObject().put(
+                    "voiceConfig",
+                    JSONObject().put(
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", voice.geminiVoiceName)
+                    )
+                )
+            )
+        if (thinkingModel) {
+            generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", THINKING_LEVEL))
+        }
         return JSONObject().put(
             "setup",
             JSONObject()
                 .put("model", normalizedModel)
-                .put(
-                    "generationConfig",
-                    JSONObject()
-                        .put("responseModalities", JSONArray().put("AUDIO"))
-                        .put(
-                            "speechConfig",
-                            JSONObject().put(
-                                "voiceConfig",
-                                JSONObject().put(
-                                    "prebuiltVoiceConfig",
-                                    JSONObject().put("voiceName", voice.geminiVoiceName)
-                                )
-                            )
-                        )
-                )
+                .put("generationConfig", generationConfig)
                 .put("inputAudioTranscription", JSONObject())
                 .put("outputAudioTranscription", JSONObject())
                 .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
-                .put("tools", JSONObject().put("functionDeclarations", ToolSchema.declarations()))
+                .put("tools", JSONObject().put("functionDeclarations", ToolSchema.liveDeclarations(thinkingModel)))
         )
     }
 
@@ -406,7 +463,14 @@ class GeminiLiveClient(
         } catch (ignored: Exception) {
             return
         }
+        if (json.has("setupComplete")) {
+            setupComplete = true
+            return
+        }
         val serverContent = json.optJSONObject("serverContent")
+        val interactionStatus = json.optString("interactionStatus")
+            .ifBlank { serverContent?.optString("interactionStatus").orEmpty() }
+            .uppercase()
         if (serverContent != null) {
             serverContent.optJSONObject("inputTranscription")
                 ?.optString("text")
@@ -503,46 +567,22 @@ class GeminiLiveClient(
                     synchronized(replyLock) { replyBuffer.append(chunk) }
                 }
             if (serverContent.optBoolean("turnComplete", false)) {
-                val lockOnAtComplete = VoiceProfileManager.isVoiceLockEnabled(context)
-                var rejectedThisTurn = false
-                val flush = synchronized(turnLock) {
-                    val wasDecided = turnDecided
-                    rejectedThisTurn = turnOwnerRejected
-                    val flushUndecided = !wasDecided && !stealthTurn && !lockOnAtComplete
-                    val audio = if (flushUndecided) pendingAudio.toByteArray() else ByteArray(0)
-                    val text = if (flushUndecided) pendingText.toString() else ""
-                    pendingAudio.reset()
-                    pendingText.setLength(0)
-                    pendingToolCalls.clear()
-                    turnDecided = false
-                    turnOwnerRejected = false
-                    ownerCheckInFlight = false
-                    turnGeneration++
-                    Pair(audio, text)
+                if (interactionStatus == "IN_PROGRESS") {
+                    // Spoken filler from the thinking model. Keep the turn state for later tool calls.
+                    synchronized(replyLock) { replyBuffer.setLength(0) }
+                    pauseFramesForAudio = false
+                } else {
+                    finalizeTurn()
                 }
-                if (flush.first.isNotEmpty()) onAudioPcm24k(flush.first)
-                if (flush.second.isNotEmpty()) {
-                    ChatUiBridge.addAssistant(
-                        flush.second,
-                        links = RichMediaHelper.extractLinksFromReply("", flush.second)
-                    )
-                    onTranscript(flush.second)
-                }
-                val fullReply = synchronized(replyLock) {
-                    val t = replyBuffer.toString().trim()
-                    replyBuffer.setLength(0)
-                    t
-                }
-                if (fullReply.isNotEmpty() && !stealthTurn && !rejectedThisTurn) {
-                    ChatUiBridge.addAssistant(
-                        fullReply,
-                        links = RichMediaHelper.extractLinksFromReply("", fullReply)
-                    )
-                    onTranscript(fullReply)
-                }
-                pauseFramesForAudio = false
-                onTurnComplete()
             }
+        }
+        if (interactionStatus == "IN_PROGRESS") {
+            interactionInProgress = true
+        } else if (interactionStatus == "IDLE") {
+            val turnCompleted = serverContent?.optBoolean("turnComplete", false) == true
+            val wasInProgress = interactionInProgress
+            interactionInProgress = false
+            if (wasInProgress && !turnCompleted) finalizeTurn()
         }
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
             if (cancelRequested || CommandCancel.isCancelled()) return
@@ -560,6 +600,49 @@ class GeminiLiveClient(
             }
             if (runNow) executeToolCalls(calls)
         }
+    }
+
+    private fun finalizeTurn() {
+        interactionInProgress = false
+        val lockOnAtComplete = VoiceProfileManager.isVoiceLockEnabled(context)
+        var rejectedThisTurn = false
+        val flush = synchronized(turnLock) {
+            val wasDecided = turnDecided
+            rejectedThisTurn = turnOwnerRejected
+            val flushUndecided = !wasDecided && !stealthTurn && !lockOnAtComplete
+            val audio = if (flushUndecided) pendingAudio.toByteArray() else ByteArray(0)
+            val text = if (flushUndecided) pendingText.toString() else ""
+            pendingAudio.reset()
+            pendingText.setLength(0)
+            pendingToolCalls.clear()
+            turnDecided = false
+            turnOwnerRejected = false
+            ownerCheckInFlight = false
+            turnGeneration++
+            Pair(audio, text)
+        }
+        if (flush.first.isNotEmpty()) onAudioPcm24k(flush.first)
+        if (flush.second.isNotEmpty()) {
+            ChatUiBridge.addAssistant(
+                flush.second,
+                links = RichMediaHelper.extractLinksFromReply("", flush.second)
+            )
+            onTranscript(flush.second)
+        }
+        val fullReply = synchronized(replyLock) {
+            val t = replyBuffer.toString().trim()
+            replyBuffer.setLength(0)
+            t
+        }
+        if (fullReply.isNotEmpty() && !stealthTurn && !rejectedThisTurn) {
+            ChatUiBridge.addAssistant(
+                fullReply,
+                links = RichMediaHelper.extractLinksFromReply("", fullReply)
+            )
+            onTranscript(fullReply)
+        }
+        pauseFramesForAudio = false
+        onTurnComplete()
     }
 
     private fun finishTurnDecision(transcript: String, ownerOk: Boolean, gen: Long) {
@@ -692,9 +775,6 @@ class GeminiLiveClient(
                 handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
             }
         }
-        val wasConnected = connected
-        disconnect()
-        if (wasConnected) onStatus("closed")
     }
 
     private fun sendTextFrame(text: String) {

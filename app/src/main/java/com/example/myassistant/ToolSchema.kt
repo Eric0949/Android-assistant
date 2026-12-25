@@ -26,6 +26,19 @@ object ToolSchema {
         return filtered
     }
 
+    // Copy of the declarations for the live session. Thinking models need NON_BLOCKING tools.
+    fun liveDeclarations(nonBlocking: Boolean): JSONArray {
+        val all = cachedAll ?: buildAll().also { cachedAll = it }
+        val out = JSONArray()
+        for (i in 0 until all.length()) {
+            val source = all.optJSONObject(i) ?: continue
+            val copy = JSONObject(source.toString())
+            if (nonBlocking) copy.put("behavior", "NON_BLOCKING")
+            out.put(copy)
+        }
+        return out
+    }
+
     private fun buildAll(): JSONArray {
         fun fn(name: String, desc: String, props: JSONObject, req: List<String>) = JSONObject()
             .put("name", name)
