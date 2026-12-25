@@ -61,13 +61,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+                "META-INF/DEPENDENCIES",
+                "META-INF/INDEX.LIST"
+            )
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -81,4 +93,16 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.indidevs.android:adbeesh:0.1.0-beta-2") {
+        // Kadb AARs below are local copies with aar-metadata minCompileSdk lowered to 35.
+        exclude(group = "com.github.IndiTheo.Kadb")
+    }
+    implementation(files("libs/kadb-android.aar", "libs/kadb-mdns-android.aar"))
+    implementation("com.squareup.okio:okio-jvm:3.17.0")
+    implementation("com.github.Flyfish233:spake2-java:1.1.1")
+    implementation("androidx.documentfile:documentfile:1.1.0")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.84")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.84")
 }

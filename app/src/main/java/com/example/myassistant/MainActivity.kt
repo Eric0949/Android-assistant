@@ -69,7 +69,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -176,6 +178,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showWakeDialog by mutableStateOf(false)
     private var showAppsDialog by mutableStateOf(false)
     private var showMemoryDialog by mutableStateOf(false)
+    private var showAdbDialog by mutableStateOf(false)
 
     private var currentWakeWord by mutableStateOf("maple")
     private var currentLocale by mutableStateOf("en-PH")
@@ -605,6 +608,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 showAppsDialog = true
                             },
                             onOpenSafety = { showControlsSheet = false; showSafetyDialog = true },
+                            onOpenAdb = { showControlsSheet = false; showAdbDialog = true },
                             onOpenAccessibility = {
                                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                             },
@@ -673,6 +677,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     if (showUiAgentDialog) UiAgentDialog { showUiAgentDialog = false }
                     if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
                     if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
+                    if (showAdbDialog) AdbAccessDialog { showAdbDialog = false }
                     if (showWakeDialog) {
                         WakeWordDialog(
                             currentWord = currentWakeWord,
@@ -1503,6 +1508,7 @@ private fun ControlsDialog(
     onOpenMemory: () -> Unit,
     onOpenApps: () -> Unit,
     onOpenSafety: () -> Unit,
+    onOpenAdb: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenBattery: () -> Unit,
@@ -1558,6 +1564,9 @@ private fun ControlsDialog(
                 OutlinedButton(onClick = onOpenSafety, modifier = Modifier.fillMaxWidth()) {
                     Text("Protected Action Keywords")
                 }
+                OutlinedButton(onClick = onOpenAdb, modifier = Modifier.fillMaxWidth()) {
+                    Text("ADB Shell (No Root, No Shizuku)")
+                }
                 OutlinedButton(onClick = onOpenAccessibility, modifier = Modifier.fillMaxWidth()) {
                     Text("Accessibility Screen Control")
                 }
@@ -1573,6 +1582,126 @@ private fun ControlsDialog(
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
+@Composable
+private fun AdbAccessDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val statusFlow = remember { EmbeddedAdb.status(ctx) }
+    val status by statusFlow.collectAsState()
+    val message by EmbeddedAdb.message.collectAsState()
+    var paired by remember { mutableStateOf(EmbeddedAdb.isPaired(ctx)) }
+    var testing by remember { mutableStateOf(false) }
+    val busy = status == com.indidevs.android.adbeesh.pairing.AdbPairingStatus.DISCOVERING ||
+        status == com.indidevs.android.adbeesh.pairing.AdbPairingStatus.AWAITING_CODE ||
+        status == com.indidevs.android.adbeesh.pairing.AdbPairingStatus.PAIRING
+    val supported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    LaunchedEffect(status) {
+        if (status == com.indidevs.android.adbeesh.pairing.AdbPairingStatus.PAIRED) paired = true
+        if (status == com.indidevs.android.adbeesh.pairing.AdbPairingStatus.IDLE &&
+            !EmbeddedAdb.isPaired(ctx)
+        ) paired = false
+    }
+    val statusText = when (status) {
+        com.indidevs.android.adbeesh.pairing.AdbPairingStatus.DISCOVERING ->
+            "Searching. Open Wireless Debugging and tap \"Pair device with pairing code\"."
+        com.indidevs.android.adbeesh.pairing.AdbPairingStatus.AWAITING_CODE ->
+            "Pairing window found. Enter the 6-digit code in the Maple notification."
+        com.indidevs.android.adbeesh.pairing.AdbPairingStatus.PAIRING -> "Pairing..."
+        com.indidevs.android.adbeesh.pairing.AdbPairingStatus.PAIRED -> "Paired. ADB shell is ready."
+        com.indidevs.android.adbeesh.pairing.AdbPairingStatus.ERROR -> "Pairing failed. Try again."
+        else -> if (paired) "Paired." else "Not paired."
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("ADB Shell (No Root, No Shizuku)") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Maple has its own built-in ADB connection. You do not need to install Shizuku or root the phone. This works on Android 11 and newer.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (!supported) {
+                    Text(
+                        "This phone is older than Android 11. Wireless Debugging pairing is not available.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    Text("How to pair once:", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "1. Allow Maple notifications. You enter the pairing code in a notification.\n" +
+                            "2. Tap Start Pairing. Maple opens Wireless Debugging.\n" +
+                            "3. Tap \"Pair device with pairing code\" and keep that dialog open.\n" +
+                            "4. Open the Maple notification and type the 6-digit code.\n" +
+                            "5. When it says connected, tap Test Shell.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(statusText, style = MaterialTheme.typography.bodySmall)
+                    if (message.isNotBlank()) {
+                        Text(message, style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            EmbeddedAdb.startPairing(ctx)
+                            val intent = Intent("android.settings.WIFI_ADB_SETTINGS")
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            try {
+                                if (intent.resolveActivity(ctx.packageManager) != null) {
+                                    ctx.startActivity(intent)
+                                } else {
+                                    ctx.startActivity(
+                                        Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            } catch (ignored: Exception) {
+                            }
+                        },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (busy) "Pairing in progress..." else if (paired) "Pair Again" else "Start Pairing")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            testing = true
+                            scope.launch {
+                                EmbeddedAdb.testShell(ctx)
+                                paired = EmbeddedAdb.isPaired(ctx)
+                                testing = false
+                            }
+                        },
+                        enabled = !testing && (paired || status == com.indidevs.android.adbeesh.pairing.AdbPairingStatus.PAIRED),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (testing) "Testing..." else "Test Shell (runs id)")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            EmbeddedAdb.unpair(ctx)
+                            paired = false
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Forget Pairing")
+                    }
+                    Text(
+                        "After pairing, ask Maple to run shell commands, for example: Maple, run ADB shell getprop ro.build.version.release.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
     )
 }
 
