@@ -85,6 +85,14 @@ class FloatingAssistantService : Service() {
         private const val MIC_RATE = 16000
         private const val SPK_RATE = 24000
         private const val DOUBLE_PRESS_WINDOW_MS = 420L
+        private val MEDIA_FOREGROUND_PACKAGES = setOf(
+            "com.facebook.katana", "com.facebook.lite", "com.facebook.orca",
+            "com.instagram.android", "com.instagram.lite",
+            "com.google.android.youtube", "com.google.android.apps.youtube.music",
+            "com.zhiliaoapp.musically", "com.ss.android.ugc.trill",
+            "com.netflix.mediaclient", "com.spotify.music",
+            "tv.twitch.android.app"
+        )
         var isRunning = false
 
         @Volatile
@@ -802,6 +810,14 @@ class FloatingAssistantService : Service() {
     private var pendingSinglePressAt = 0L
     @Volatile
     private var pendingSinglePressRunnable: Runnable? = null
+    @Volatile
+    private var wakePausedForMedia = false
+    private val wakeMediaGuard = object : Runnable {
+        override fun run() {
+            if (isRunning && !isDestroying) syncWakeWithMedia()
+            mainHandler.postDelayed(this, 600L)
+        }
+    }
 
     // --- Lifecycle ---
 
@@ -858,6 +874,7 @@ class FloatingAssistantService : Service() {
         setupHeadsetMediaSession()
         syncMediaSessionWithPlayback()
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
+        mainHandler.postDelayed(wakeMediaGuard, 600L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1041,6 +1058,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun handleForegroundAppChanged() {
+        syncWakeWithMedia()
         if (isDestroying || currentHudMode == HudMode.HIDDEN) return
         hudLayoutRefresh?.let { mainHandler.removeCallbacks(it) }
         val refresh = Runnable {
@@ -1397,8 +1415,41 @@ class FloatingAssistantService : Service() {
         return null
     }
 
+    private fun isMediaPlaying(): Boolean {
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.isMusicActive
+        } catch (ignored: Exception) {
+            false
+        }
+    }
+
+    private fun isMediaAppInForeground(): Boolean =
+        AssistantAccessibilityService.lastForegroundPackage in MEDIA_FOREGROUND_PACKAGES
+
+    // Speech recognition pauses video and music on many phones. Stop the wake-word
+    // listener while media plays or a media app is open, then resume when it stops.
+    private fun syncWakeWithMedia() {
+        if (isDestroying || liveSessionActive || isSleeping) return
+        if (isMediaPlaying() || isMediaAppInForeground()) {
+            if (!wakePausedForMedia) {
+                wakePausedForMedia = true
+                if (speechRecognizer != null) releaseSpeechRecognizer()
+            }
+        } else if (wakePausedForMedia) {
+            wakePausedForMedia = false
+            listenForWakeWord()
+        }
+    }
+
     private fun listenForWakeWord() {
         if (!isRunning || isDestroying || liveSessionActive || isSleeping) return
+        if (isMediaPlaying() || isMediaAppInForeground()) {
+            syncWakeWithMedia()
+            mainHandler.postDelayed({ listenForWakeWord() }, 1000L)
+            return
+        }
+        wakePausedForMedia = false
         syncMediaSessionWithPlayback()
         AIAvatar.setState(if (isStandby) "idle" else "listening")
         setHudMode(HudMode.HIDDEN)
