@@ -886,15 +886,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         if (stealthOnCommand) ConversationManager.setStealthMode(this, true)
         val stealth = ConversationManager.isStealthModeOn(this)
         val hasLeadingWake = ConversationManager.hasLeadingWakeWord(text, wakeWord)
-        if (!stealthOnCommand && !hasLeadingWake) {
+        if (stealth && !stealthOnCommand && !hasLeadingWake) {
             ChatUiBridge.addUser(text)
-            appendAssistantMessage("Start the command with \"$wakeWord\". Example: \"$wakeWord open Google Maps\".")
+            appendAssistantMessage("Stealth mode needs the wake word at the start. Example: \"$wakeWord open Google Maps\".")
             return
         }
-        val command = if (stealthOnCommand) {
-            ConversationManager.stripStealthKeyword(text, wakeWord)
-        } else {
-            ConversationManager.stripLeadingWakeWord(text, wakeWord).orEmpty()
+        val command = when {
+            stealthOnCommand -> ConversationManager.stripStealthKeyword(text, wakeWord)
+            hasLeadingWake -> ConversationManager.stripLeadingWakeWord(text, wakeWord).orEmpty()
+            else -> text
         }
         if (command.isBlank()) {
             if (stealth) appendAssistantMessage("Stealth mode is on.")

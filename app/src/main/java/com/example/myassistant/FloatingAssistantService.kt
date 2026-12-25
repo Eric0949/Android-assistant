@@ -1511,12 +1511,29 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    // A command only counts when it starts with the wake word, for example "Maple open Google Maps".
+    // In stealth mode a command only counts when it starts with the wake word,
+    // for example "Maple open Google Maps". Normal mode keeps the old behavior.
     private fun matchesWakeWordAccurate(candidates: List<String>, wake: String): String? {
+        val stealth = ConversationManager.isStealthModeOn(this)
+        val normalizedWake = wake.trim().lowercase()
+        val phoneticAliases = if (normalizedWake == "maple") {
+            listOf("maple", "mapel", "maypel", "mabel", "maipel", "hey maple", "ok maple")
+        } else {
+            listOf(normalizedWake, "hey $normalizedWake", "ok $normalizedWake")
+        }
         for (item in candidates) {
             val clean = item.trim()
             if (clean.isEmpty()) continue
-            if (ConversationManager.hasLeadingWakeWord(clean, wake)) return clean
+            if (stealth) {
+                if (ConversationManager.hasLeadingWakeWord(clean, wake)) return clean
+            } else {
+                val lower = clean.lowercase()
+                if (ConversationManager.containsWakeWord(clean, wake) ||
+                    phoneticAliases.any { lower.contains(it) }
+                ) {
+                    return clean
+                }
+            }
         }
         return null
     }
@@ -1661,7 +1678,8 @@ class FloatingAssistantService : Service() {
                     listenForWakeWord()
                     return@launch
                 }
-                val remainder = ConversationManager.stripLeadingWakeWord(wakeHit, wake).orEmpty()
+                val remainder = ConversationManager.stripLeadingWakeWord(wakeHit, wake)
+                    ?: ConversationManager.stripWakeWord(wakeHit, wake)
                 val stealth = applyStealthCommand(wakeHit, wake)
                 val prompt = if (stealth || ConversationManager.isStealthOffCommand(wakeHit, wake)) {
                     ConversationManager.stripStealthKeyword(wakeHit, wake).ifBlank { remainder }
@@ -1679,7 +1697,34 @@ class FloatingAssistantService : Service() {
             enterSleepMode()
             return
         }
-        // Every command must start with the wake word, also in continuous conversation.
+        // Normal mode: once active, no wake word is required for follow-ups.
+        // Stealth mode: every command must start with the wake word.
+        if (continuousConversation) {
+            if (ConversationManager.isStealthModeOn(this) &&
+                !ConversationManager.hasLeadingWakeWord(first, wake)
+            ) {
+                listenForWakeWord()
+                return
+            }
+            serviceScope.launch {
+                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                    this@FloatingAssistantService,
+                    spokenTranscript = first
+                )
+                if (!isOwner) {
+                    listenForWakeWord()
+                    return@launch
+                }
+                val cleaned = ConversationManager.stripLeadingWakeWord(first, wake)
+                    ?: ConversationManager.stripWakeWord(first, wake).ifBlank { first }
+                val stealth = applyStealthCommand(first, wake)
+                val prompt = if (stealth || ConversationManager.isStealthOffCommand(first, wake)) {
+                    ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned }
+                } else cleaned
+                startLiveSession(prompt, stealth)
+            }
+            return
+        }
         val matched = matchesWakeWordAccurate(candidates, wake)
         if (matched == null) {
             listenForWakeWord()
@@ -1696,7 +1741,8 @@ class FloatingAssistantService : Service() {
                 return@launch
             }
             continuousConversation = true
-            val remainder = ConversationManager.stripLeadingWakeWord(matched, wake).orEmpty()
+            val remainder = ConversationManager.stripLeadingWakeWord(matched, wake)
+                ?: ConversationManager.stripWakeWord(matched, wake)
             val stealth = applyStealthCommand(matched, wake)
             val prompt = if (stealth || ConversationManager.isStealthOffCommand(matched, wake)) {
                 ConversationManager.stripStealthKeyword(matched, wake).ifBlank { remainder }
