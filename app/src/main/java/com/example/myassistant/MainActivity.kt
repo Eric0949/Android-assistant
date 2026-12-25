@@ -181,6 +181,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var currentLocale by mutableStateOf("en-PH")
     private var hudPalette by mutableStateOf("GOLD")
     private var hudDisplay by mutableStateOf("HEXAGRAM")
+    private var stealthColor by mutableStateOf(ModeColorPreset.CRIMSON)
+    private var stealthMark by mutableStateOf(ModeMark.SLASH)
+    private var silentColor by mutableStateOf(ModeColorPreset.SLATE)
+    private var silentMark by mutableStateOf(ModeMark.BAR)
     private var avatarStyle by mutableStateOf(MapleAvatarStyle.HOLO)
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
@@ -222,6 +226,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         currentLocale = ConversationManager.getLocale(this)
         hudPalette = HudStyleStore.getPalette(this)
         hudDisplay = HudStyleStore.getDisplay(this)
+        ModeLookStore.load(this)
+        stealthColor = ModeLookStore.getStealthColor(this)
+        stealthMark = ModeLookStore.getStealthMark(this)
+        silentColor = ModeLookStore.getSilentColor(this)
+        silentMark = ModeLookStore.getSilentMark(this)
         avatarStyle = MaplePersonaStore.getAvatar(this)
         voiceStyle = MaplePersonaStore.getVoice(this)
         liveHudStyle = MaplePersonaStore.getLiveHud(this)
@@ -658,6 +667,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         HudCustomizeDialog(
                             currentPalette = hudPalette,
                             currentDisplay = hudDisplay,
+                            currentStealthColor = stealthColor,
+                            currentStealthMark = stealthMark,
+                            currentSilentColor = silentColor,
+                            currentSilentMark = silentMark,
                             onSelectPalette = {
                                 hudPalette = it
                                 HudStyleStore.setPalette(this@MainActivity, it)
@@ -665,6 +678,22 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onSelectDisplay = {
                                 hudDisplay = it
                                 HudStyleStore.setDisplay(this@MainActivity, it)
+                            },
+                            onSelectStealthColor = {
+                                stealthColor = it
+                                ModeLookStore.setStealthColor(this@MainActivity, it)
+                            },
+                            onSelectStealthMark = {
+                                stealthMark = it
+                                ModeLookStore.setStealthMark(this@MainActivity, it)
+                            },
+                            onSelectSilentColor = {
+                                silentColor = it
+                                ModeLookStore.setSilentColor(this@MainActivity, it)
+                            },
+                            onSelectSilentMark = {
+                                silentMark = it
+                                ModeLookStore.setSilentMark(this@MainActivity, it)
                             },
                             onDismiss = { showHudCustomDialog = false }
                         )
@@ -1347,15 +1376,28 @@ fun AvatarAndVoiceDialog(
 private fun HudCustomizeDialog(
     currentPalette: String,
     currentDisplay: String,
+    currentStealthColor: ModeColorPreset,
+    currentStealthMark: ModeMark,
+    currentSilentColor: ModeColorPreset,
+    currentSilentMark: ModeMark,
     onSelectPalette: (String) -> Unit,
     onSelectDisplay: (String) -> Unit,
+    onSelectStealthColor: (ModeColorPreset) -> Unit,
+    onSelectStealthMark: (ModeMark) -> Unit,
+    onSelectSilentColor: (ModeColorPreset) -> Unit,
+    onSelectSilentMark: (ModeMark) -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Customize Ultron HUD") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Text("Color Theme", style = MaterialTheme.typography.titleSmall)
                 HudStyleStore.palettes.forEach { pal ->
                     val selected = pal == currentPalette
@@ -1375,6 +1417,50 @@ private fun HudCustomizeDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(if (selected) "$disp (Active)" else disp)
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Stealth Mode Color", style = MaterialTheme.typography.titleSmall)
+                ModeColorPreset.entries.forEach { preset ->
+                    val selected = preset == currentStealthColor
+                    OutlinedButton(
+                        onClick = { onSelectStealthColor(preset) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "${preset.label} (Active)" else preset.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Stealth Mode Mark", style = MaterialTheme.typography.titleSmall)
+                ModeMark.entries.forEach { mark ->
+                    val selected = mark == currentStealthMark
+                    OutlinedButton(
+                        onClick = { onSelectStealthMark(mark) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "${mark.label} (Active)" else mark.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Silent Mode Color", style = MaterialTheme.typography.titleSmall)
+                ModeColorPreset.entries.forEach { preset ->
+                    val selected = preset == currentSilentColor
+                    OutlinedButton(
+                        onClick = { onSelectSilentColor(preset) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "${preset.label} (Active)" else preset.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Silent Mode Mark", style = MaterialTheme.typography.titleSmall)
+                ModeMark.entries.forEach { mark ->
+                    val selected = mark == currentSilentMark
+                    OutlinedButton(
+                        onClick = { onSelectSilentMark(mark) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (selected) "${mark.label} (Active)" else mark.label)
                     }
                 }
             }

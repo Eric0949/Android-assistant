@@ -219,24 +219,24 @@ object MaplePersonaStore {
         eye = intArrayOf(245, 252, 255),
         bar = intArrayOf(70, 136, 228)
     )
-    // Stealth mode: crimson, quiet look.
-    private val PAL_STEALTH = Palette(
-        accent = intArrayOf(255, 64, 92),
-        line = intArrayOf(255, 96, 120),
-        rim = intArrayOf(255, 224, 230),
-        deep = intArrayOf(132, 18, 48),
-        eye = intArrayOf(255, 232, 236),
-        bar = intArrayOf(150, 28, 58)
-    )
-    // Silent (standby) mode: dim slate gray look.
-    private val PAL_SILENT = Palette(
-        accent = intArrayOf(126, 148, 176),
-        line = intArrayOf(140, 160, 186),
-        rim = intArrayOf(210, 220, 234),
-        deep = intArrayOf(44, 58, 82),
-        eye = intArrayOf(190, 204, 222),
-        bar = intArrayOf(62, 80, 108)
-    )
+    // Stealth and silent palettes follow the user's Mode Look settings.
+    private fun modePalette(base: Int, brightness: Float = 1f): Palette {
+        val r = Color.red(base)
+        val g = Color.green(base)
+        val b = Color.blue(base)
+        fun mix(white: Float, k: Float): IntArray {
+            val t = ModeLookStore.tone(base, white, k * brightness)
+            return intArrayOf(Color.red(t), Color.green(t), Color.blue(t))
+        }
+        return Palette(
+            accent = intArrayOf(r, g, b),
+            line = mix(0.28f, 1f),
+            rim = mix(0.85f, 1f),
+            deep = mix(0f, 0.36f),
+            eye = mix(0.90f, 1f),
+            bar = mix(0.05f, 0.56f)
+        )
+    }
 
     // Reusable working buffers to avoid allocations inside Canvas.onDraw()
     private val wx = FloatArray(VERT_COUNT)
@@ -746,8 +746,8 @@ object MaplePersonaStore {
     }
 
     private fun paletteFor(state: AvatarState, isSpeaking: Boolean): Palette = when {
-        AIAvatar.stealthMode -> PAL_STEALTH
-        AIAvatar.silentMode -> PAL_SILENT
+        AIAvatar.stealthMode -> modePalette(ModeLookStore.stealthColor)
+        AIAvatar.silentMode -> modePalette(ModeLookStore.silentColor, 0.9f)
         state == AvatarState.THINKING -> PAL_THINKING
         state == AvatarState.LISTENING -> PAL_LISTENING
         isSpeaking || state == AvatarState.RESPONDING -> PAL_RESPONDING

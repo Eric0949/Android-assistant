@@ -148,6 +148,7 @@ class FloatingAssistantService : Service() {
         private var smoothedAudioLevel = 0f
 
         init {
+            ModeLookStore.load(context)
             val count = 64
             val goldenAngle = Math.PI * (3.0 - Math.sqrt(5.0))
             val pts = ArrayList<Vec3>(count)
@@ -185,6 +186,7 @@ class FloatingAssistantService : Service() {
             compactMode = compact
             liveHudStyle = MaplePersonaStore.getLiveHud(context)
             hudAvatarStyle = MaplePersonaStore.getAvatar(context)
+            ModeLookStore.load(context)
             visibility = if (newMode == HudMode.HIDDEN) View.GONE else View.VISIBLE
             invalidate()
         }
@@ -197,18 +199,8 @@ class FloatingAssistantService : Service() {
             stealthLook = mode == HudMode.STEALTH || AIAvatar.stealthMode
             silentLook = mode == HudMode.SILENT || AIAvatar.silentMode
             val src = when {
-                stealthLook -> intArrayOf(
-                    Color.rgb(255, 45, 85),
-                    Color.rgb(190, 18, 60),
-                    Color.rgb(255, 94, 58),
-                    Color.rgb(120, 10, 34)
-                )
-                silentLook -> intArrayOf(
-                    Color.rgb(120, 140, 165),
-                    Color.rgb(96, 112, 134),
-                    Color.rgb(150, 168, 190),
-                    Color.rgb(74, 88, 108)
-                )
+                stealthLook -> modeColors(ModeLookStore.stealthColor)
+                silentLook -> modeColors(ModeLookStore.silentColor, 0.90f)
                 else -> intArrayOf(
                     Color.rgb(10, 132, 255),
                     Color.rgb(191, 90, 242),
@@ -219,25 +211,61 @@ class FloatingAssistantService : Service() {
             for (i in 0 until 4) modePalette[i] = src[i]
         }
 
+        private fun withAlpha(rgb: Int, alpha: Int): Int = Color.argb(
+            alpha.coerceIn(0, 255), Color.red(rgb), Color.green(rgb), Color.blue(rgb)
+        )
+
+        private fun modeColors(base: Int, brightness: Float = 1f): IntArray = intArrayOf(
+            ModeLookStore.tone(base, 0f, brightness),
+            ModeLookStore.tone(base, 0.05f, 0.62f * brightness),
+            ModeLookStore.tone(base, 0.35f, brightness),
+            ModeLookStore.tone(base, 0f, 0.42f * brightness)
+        )
+
         private fun drawModeMark(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
+            val mark: ModeMark
+            val base: Int
+            val bright: Float
             if (stealthLook) {
-                // Stealth mode: crimson slash (quiet, no voice).
-                val half = radius * 0.32f
-                edgePaint.strokeWidth = (radius * 0.10f).coerceAtLeast(3.4f)
-                edgePaint.color = Color.argb(70, 0, 0, 0)
-                canvas.drawLine(cx - half, cy + half, cx + half, cy - half, edgePaint)
-                edgePaint.strokeWidth = (radius * 0.055f).coerceAtLeast(2.2f)
-                edgePaint.color = Color.rgb(255, 96, 120)
-                canvas.drawLine(cx - half, cy + half, cx + half, cy - half, edgePaint)
+                mark = ModeLookStore.stealthMark
+                base = ModeLookStore.stealthColor
+                bright = 1f
             } else if (silentLook) {
-                // Silent (standby) mode: dim gray bar.
-                val half = radius * 0.30f
-                edgePaint.strokeWidth = (radius * 0.10f).coerceAtLeast(3.4f)
-                edgePaint.color = Color.argb(70, 0, 0, 0)
-                canvas.drawLine(cx - half, cy + 2f, cx + half, cy + 2f, edgePaint)
-                edgePaint.strokeWidth = (radius * 0.06f).coerceAtLeast(2.4f)
-                edgePaint.color = Color.rgb(168, 184, 206)
-                canvas.drawLine(cx - half, cy, cx + half, cy, edgePaint)
+                mark = ModeLookStore.silentMark
+                base = ModeLookStore.silentColor
+                bright = 0.95f
+            } else {
+                return
+            }
+            if (mark == ModeMark.NONE) return
+            val markColor = ModeLookStore.tone(base, 0.45f, bright)
+            val shadow = Color.argb(70, 0, 0, 0)
+            when (mark) {
+                ModeMark.SLASH -> {
+                    val half = radius * 0.32f
+                    edgePaint.strokeWidth = (radius * 0.10f).coerceAtLeast(3.4f)
+                    edgePaint.color = shadow
+                    canvas.drawLine(cx - half, cy + half, cx + half, cy - half, edgePaint)
+                    edgePaint.strokeWidth = (radius * 0.055f).coerceAtLeast(2.2f)
+                    edgePaint.color = markColor
+                    canvas.drawLine(cx - half, cy + half, cx + half, cy - half, edgePaint)
+                }
+                ModeMark.BAR -> {
+                    val half = radius * 0.30f
+                    edgePaint.strokeWidth = (radius * 0.10f).coerceAtLeast(3.4f)
+                    edgePaint.color = shadow
+                    canvas.drawLine(cx - half, cy + 2f, cx + half, cy + 2f, edgePaint)
+                    edgePaint.strokeWidth = (radius * 0.06f).coerceAtLeast(2.4f)
+                    edgePaint.color = markColor
+                    canvas.drawLine(cx - half, cy, cx + half, cy, edgePaint)
+                }
+                ModeMark.DOT -> {
+                    nodePaint.color = shadow
+                    canvas.drawCircle(cx, cy + 2f, radius * 0.15f, nodePaint)
+                    nodePaint.color = markColor
+                    canvas.drawCircle(cx, cy, radius * 0.13f, nodePaint)
+                }
+                ModeMark.NONE -> Unit
             }
         }
 
@@ -313,8 +341,8 @@ class FloatingAssistantService : Service() {
         ) {
             val colors = modePalette
             val auraColor = when {
-                stealthLook -> Color.argb(70, 255, 45, 85)
-                silentLook -> Color.argb(50, 130, 150, 178)
+                stealthLook -> withAlpha(ModeLookStore.stealthColor, 70)
+                silentLook -> withAlpha(ModeLookStore.silentColor, 50)
                 else -> Color.argb(70, 120, 120, 255)
             }
             auraPaint.shader = RadialGradient(
@@ -426,8 +454,8 @@ class FloatingAssistantService : Service() {
         ) {
             val isDataMesh = hudAvatarStyle == MapleAvatarStyle.DATA_MESH || hudAvatarStyle == MapleAvatarStyle.HOLO
             val primary = when {
-                stealthLook -> Color.parseColor("#FF3B52")
-                silentLook -> Color.parseColor("#8FA3BC")
+                stealthLook -> ModeLookStore.stealthColor
+                silentLook -> ModeLookStore.silentColor
                 isDataMesh && thinking -> Color.parseColor("#A292FF")
                 isDataMesh && responding -> Color.parseColor("#78E1FF")
                 isDataMesh -> Color.parseColor("#58E8FF")
@@ -435,8 +463,8 @@ class FloatingAssistantService : Service() {
                 else -> Color.parseColor("#E08A12")
             }
             val accent = when {
-                stealthLook -> Color.parseColor("#FFD6DC")
-                silentLook -> Color.parseColor("#D6E0EC")
+                stealthLook -> ModeLookStore.tone(ModeLookStore.stealthColor, 0.85f, 1f)
+                silentLook -> ModeLookStore.tone(ModeLookStore.silentColor, 0.85f, 1f)
                 isDataMesh -> Color.WHITE
                 else -> Color.parseColor("#FFF4D2")
             }
@@ -467,9 +495,14 @@ class FloatingAssistantService : Service() {
                 thinking -> 0.6f
                 else -> 0.25f
             }
+            val auraBase = when {
+                stealthLook -> ModeLookStore.stealthColor
+                silentLook -> ModeLookStore.silentColor
+                else -> Color.rgb(120, 120, 255)
+            }
             auraPaint.shader = RadialGradient(
                 cx, cy, radius * 1.6f,
-                intArrayOf(Color.argb(60 + (energy * 70).toInt(), 120, 120, 255), Color.TRANSPARENT),
+                intArrayOf(withAlpha(auraBase, 60 + (energy * 70).toInt()), Color.TRANSPARENT),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
@@ -509,8 +542,8 @@ class FloatingAssistantService : Service() {
             thinking: Boolean
         ) {
             val color = when {
-                stealthLook -> Color.rgb(255, 55, 85)
-                silentLook -> Color.rgb(130, 148, 172)
+                stealthLook -> ModeLookStore.stealthColor
+                silentLook -> ModeLookStore.silentColor
                 thinking -> Color.rgb(191, 90, 242)
                 responding -> Color.rgb(255, 55, 95)
                 else -> Color.rgb(10, 132, 255)
@@ -549,9 +582,14 @@ class FloatingAssistantService : Service() {
             thinking: Boolean
         ) {
             val colors = modePalette
+            val auraBase = when {
+                stealthLook -> ModeLookStore.stealthColor
+                silentLook -> ModeLookStore.silentColor
+                else -> Color.rgb(140, 140, 255)
+            }
             coreGlowPaint.shader = RadialGradient(
                 cx, cy, radius * 1.4f,
-                intArrayOf(Color.argb(60, 140, 140, 255), Color.TRANSPARENT),
+                intArrayOf(withAlpha(auraBase, 60), Color.TRANSPARENT),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
