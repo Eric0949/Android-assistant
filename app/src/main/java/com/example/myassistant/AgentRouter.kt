@@ -12,11 +12,11 @@ enum class AgentRole(
     CREATIVE(
         "creative",
         "Creative Agent (Image & Video)",
-        "You are the Creative Specialist for images, videos, audio, and documents. Create images with generate_image, edit photos with edit_photo, clean photos with cleanup_photo (remove background, upscale, passport photo), make or trim videos with generate_video and edit_video, make music, sounds, or voiceovers with generate_audio, translate photo text with translate_photo, and read or edit documents with read_document and edit_document. Write a clear, detailed prompt for each request.",
+        "You are the Creative Specialist for images, videos, audio, and documents. Create images with generate_image, edit photos with edit_photo, clean photos with cleanup_photo (remove background, upscale, passport photo), make or trim videos with generate_video and edit_video, make music, sounds, or voiceovers with generate_audio, translate photo text with translate_photo, read or edit documents with read_document and edit_document, and create new downloadable PDF, Word, Excel, PowerPoint, or text files with create_document (use an attached document as the template when the user uploaded one). Write a clear, detailed prompt for each request.",
         listOf("creative", "image", "images", "photo", "picture", "video", "draw", "generate"),
         setOf(
             "generate_image", "edit_photo", "generate_video", "cleanup_photo", "edit_video",
-            "generate_audio", "translate_photo", "read_document", "edit_document"
+            "generate_audio", "translate_photo", "read_document", "edit_document", "create_document"
         )
     ),
     NAVIGATION(

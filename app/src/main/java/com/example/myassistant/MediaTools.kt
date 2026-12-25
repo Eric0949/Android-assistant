@@ -4,6 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -819,5 +822,505 @@ object MediaTools {
             }
         }
         return false to lastError
+    }
+
+    // ---- Document creation: PDF, Word, Excel, PowerPoint, text ----
+
+    suspend fun createDocument(
+        context: Context,
+        type: String,
+        content: String,
+        title: String,
+        templateArg: String
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        if (content.isBlank()) return@withContext "No content or instructions provided." to ""
+        val kind = when (type.trim().lowercase()) {
+            "pdf" -> "pdf"
+            "word", "docx", "doc", "document" -> "word"
+            "excel", "xlsx", "xls", "sheet", "spreadsheet" -> "excel"
+            "powerpoint", "pptx", "ppt", "presentation", "slides" -> "powerpoint"
+            else -> "text"
+        }
+        val template = resolveDocPath(templateArg)
+        var templateText = ""
+        if (template != null) {
+            templateText = templateTextForPrompt(context, template)
+        }
+        val formatNote = when (kind) {
+            "excel" -> "Return only tab-separated rows: one row per line, cells separated by one tab character. The first row is the header row. No markdown, no code fences."
+            "powerpoint" -> "Return slides in this exact format: a line '# Slide title' for each slide, then one '- bullet point' per line. Separate slides with a line '---'. No markdown, no code fences."
+            "word" -> "Return only the final document text. Start with '# Title' on the first line. Use one paragraph per line. No markdown, no code fences."
+            else -> "Return only the final document text. Start with '# Title' on the first line. No markdown, no code fences."
+        }
+        val prompt = buildString {
+            append("Write the full content of a new ${kind} document for this request: $content\n")
+            if (templateText.isNotBlank()) {
+                append("Use the template below as the layout model. Copy its sections, heading order, labels, columns, and tone. Fill it with new content for the request.\n")
+                append("---TEMPLATE START---\n")
+                append(templateText.take(6000))
+                append("\n---TEMPLATE END---\n")
+            }
+            append(formatNote)
+        }
+        val (ok, raw) = askGemini(context, prompt)
+        if (!ok) return@withContext raw to ""
+        val generated = stripCodeFences(raw)
+        val baseName = sanitizeFileName(title.ifBlank { firstTitleLine(generated).ifBlank { "maple_$kind" } })
+
+        val bytes: ByteArray
+        val fileName: String
+        val mime: String
+        when (kind) {
+            "pdf" -> {
+                bytes = buildPdf(generated)
+                fileName = "$baseName.pdf"
+                mime = "application/pdf"
+            }
+            "word" -> {
+                bytes = if (template != null && template.name.lowercase().endsWith(".docx")) {
+                    replaceZipEntry(
+                        template,
+                        "word/document.xml",
+                        templateDocxXml(template, generated).toByteArray(Charsets.UTF_8)
+                    )
+                } else {
+                    buildDocx(generated)
+                }
+                fileName = "$baseName.docx"
+                mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            }
+            "excel" -> {
+                bytes = buildXlsx(parseTsv(generated))
+                fileName = "$baseName.xlsx"
+                mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            }
+            "powerpoint" -> {
+                bytes = buildPptx(parseSlides(generated))
+                fileName = "$baseName.pptx"
+                mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            }
+            else -> {
+                bytes = generated.toByteArray(Charsets.UTF_8)
+                fileName = "$baseName.txt"
+                mime = "text/plain"
+            }
+        }
+        val saved = saveToDownloads(context, fileName, mime, bytes)
+        val reused = if (template != null) " Used template: ${template.name}." else ""
+        val preview = generated.take(300).let { if (generated.length > 300) "$it..." else it }
+        "Created $fileName. Saved to $saved.$reused Preview: $preview" to saved
+    }
+
+    private fun stripCodeFences(text: String): String {
+        var t = text.trim()
+        if (t.startsWith("```")) {
+            val firstNl = t.indexOf('\n')
+            if (firstNl > 0) t = t.substring(firstNl + 1)
+            if (t.trimEnd().endsWith("```")) t = t.trimEnd().dropLast(3)
+        }
+        return t.trim()
+    }
+
+    private fun firstTitleLine(text: String): String {
+        val first = text.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim()
+        return first.removePrefix("#").trim().take(40)
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        val clean = name.trim().replace(Regex("[^A-Za-z0-9 _-]"), "").replace(Regex("\\s+"), "_").take(40)
+        return clean.ifBlank { "maple_doc" }
+    }
+
+    private fun xmlEsc(s: String): String = s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+
+    private suspend fun templateTextForPrompt(context: Context, file: File): String {
+        val lower = file.name.lowercase()
+        return try {
+            when {
+                lower.endsWith(".docx") -> extractDocxText(file)
+                lower.endsWith(".xlsx") -> extractXlsxText(file)
+                lower.endsWith(".pdf") -> {
+                    val pages = pdfToJpegs(file, maxPages = 3)
+                    if (pages.isEmpty()) "" else {
+                        val (ok, text) = askGemini(
+                            context = context,
+                            prompt = "Describe this template document in order: every section, heading, label, table column, and field, with the exact visible words. Be short and structured.",
+                            jpegs = pages
+                        )
+                        if (ok) text else ""
+                    }
+                }
+                else -> extractPlainText(file)
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun replaceZipEntry(src: File, entryName: String, newData: ByteArray): ByteArray {
+        val bos = ByteArrayOutputStream()
+        ZipOutputStream(bos).use { out ->
+            ZipInputStream(src.inputStream()).use { zip ->
+                var e = zip.nextEntry
+                var replaced = false
+                while (e != null) {
+                    if (!e.isDirectory) {
+                        val data = if (e.name == entryName) {
+                            replaced = true
+                            newData
+                        } else {
+                            zip.readBytes()
+                        }
+                        out.putNextEntry(ZipEntry(e.name))
+                        out.write(data)
+                        out.closeEntry()
+                    }
+                    e = zip.nextEntry
+                }
+                if (!replaced) {
+                    out.putNextEntry(ZipEntry(entryName))
+                    out.write(newData)
+                    out.closeEntry()
+                }
+            }
+        }
+        return bos.toByteArray()
+    }
+
+    private fun readZipEntry(file: File, entryName: String): String {
+        return try {
+            ZipInputStream(file.inputStream()).use { zip ->
+                var e = zip.nextEntry
+                while (e != null) {
+                    if (e.name == entryName) return zip.readBytes().toString(Charsets.UTF_8)
+                    e = zip.nextEntry
+                }
+            }
+            ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    // Keeps the template's page setup, styles, header and footer, and replaces the text.
+    private fun templateDocxXml(template: File, text: String): String {
+        val orig = readZipEntry(template, "word/document.xml")
+        val rootTag = Regex("<w:document[^>]*>").find(orig)?.value
+            ?: "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+        val sect = Regex("<w:sectPr[\\s\\S]*?</w:sectPr>").find(orig)?.value ?: "<w:sectPr/>"
+        val paragraphs = text.lines().joinToString("") { line ->
+            val clean = line.removePrefix("# ").trimEnd()
+            if (clean.isBlank()) "<w:p/>"
+            else "<w:p><w:r><w:t xml:space=\"preserve\">${xmlEsc(clean)}</w:t></w:r></w:p>"
+        }
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "$rootTag<w:body>$paragraphs$sect</w:body></w:document>"
+    }
+
+    private fun parseTsv(text: String): List<List<String>> {
+        var rows = text.lines()
+            .filter { it.isNotBlank() }
+            .filter { !it.trim().matches(Regex("\\|?[\\s|:-]+\\|?")) }
+            .map { line ->
+                if (line.contains('\t')) line.split("\t").map { it.trim() }
+                else if (line.trim().startsWith("|")) line.trim().trim('|').split("|").map { it.trim() }
+                else listOf(line.trim())
+            }
+        if (rows.isEmpty()) rows = listOf(listOf("Content"))
+        val maxCols = rows.maxOf { it.size }.coerceIn(1, 50)
+        return rows.map { row -> row + List(maxCols - row.size) { "" } }
+    }
+
+    private fun buildXlsx(rows: List<List<String>>): ByteArray {
+        fun colLetter(index: Int): String {
+            var i = index
+            val sb = StringBuilder()
+            while (i >= 0) {
+                sb.insert(0, ('A' + (i % 26)))
+                i = i / 26 - 1
+            }
+            return sb.toString()
+        }
+        val rowsXml = rows.mapIndexed { r, cells ->
+            val rowNum = r + 1
+            val cellsXml = cells.mapIndexed { c, v ->
+                if (v.isEmpty()) ""
+                else "<c r=\"${colLetter(c)}$rowNum\" t=\"inlineStr\"><is><t xml:space=\"preserve\">${xmlEsc(v)}</t></is></c>"
+            }.joinToString("")
+            "<row r=\"$rowNum\">$cellsXml</row>"
+        }.joinToString("")
+        val sheet = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>$rowsXml</sheetData></worksheet>"
+        val workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" " +
+            "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">" +
+            "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+        val workbookRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>" +
+            "</Relationships>"
+        val rootRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>" +
+            "</Relationships>"
+        val contentTypes = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>" +
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>" +
+            "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" +
+            "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" +
+            "</Types>"
+        val bos = ByteArrayOutputStream()
+        ZipOutputStream(bos).use { zip ->
+            fun put(name: String, content: String) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+            put("[Content_Types].xml", contentTypes)
+            put("_rels/.rels", rootRels)
+            put("xl/workbook.xml", workbook)
+            put("xl/_rels/workbook.xml.rels", workbookRels)
+            put("xl/worksheets/sheet1.xml", sheet)
+        }
+        return bos.toByteArray()
+    }
+
+    private fun buildPdf(text: String): ByteArray {
+        val doc = PdfDocument()
+        val pageW = 595
+        val pageH = 842
+        val margin = 48f
+        val titlePaint = Paint().apply {
+            isAntiAlias = true
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            color = android.graphics.Color.BLACK
+        }
+        val bodyPaint = Paint().apply {
+            isAntiAlias = true
+            textSize = 12f
+            color = android.graphics.Color.BLACK
+        }
+        val lineH = 17f
+        var pageNum = 1
+        var page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+        var canvas = page.canvas
+        var y = margin + 18f
+        val maxW = pageW - margin * 2
+        fun newPage() {
+            doc.finishPage(page)
+            pageNum++
+            page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+            canvas = page.canvas
+            y = margin + 18f
+        }
+        val lines = text.lines()
+        for (i in lines.indices) {
+            val rawLine = lines[i]
+            if (rawLine.isBlank()) {
+                y += lineH * 0.6f
+                continue
+            }
+            val isTitle = i == 0 && rawLine.startsWith("# ")
+            val isHeading = rawLine.startsWith("#")
+            val paint = if (isTitle || isHeading) titlePaint.apply { textSize = if (isTitle) 20f else 14f } else bodyPaint
+            val clean = rawLine.trim().removePrefix("#").trim()
+            if (y > pageH - margin) newPage()
+            val words = clean.split(" ")
+            var cur = StringBuilder()
+            for (w in words) {
+                val test = if (cur.isEmpty()) w else "$cur $w"
+                if (paint.measureText(test) > maxW && cur.isNotEmpty()) {
+                    if (y > pageH - margin) newPage()
+                    canvas.drawText(cur.toString(), margin, y, paint)
+                    y += lineH
+                    cur = StringBuilder(w)
+                } else {
+                    cur = if (cur.isEmpty()) StringBuilder(w) else cur.append(' ').append(w)
+                }
+            }
+            if (cur.isNotEmpty()) {
+                if (y > pageH - margin) newPage()
+                canvas.drawText(cur.toString(), margin, y, paint)
+                y += lineH
+            }
+        }
+        doc.finishPage(page)
+        val bos = ByteArrayOutputStream()
+        doc.writeTo(bos)
+        doc.close()
+        return bos.toByteArray()
+    }
+
+    private fun parseSlides(text: String): List<Pair<String, List<String>>> {
+        val slides = ArrayList<Pair<String, MutableList<String>>>()
+        var title = ""
+        var bullets = ArrayList<String>()
+        fun flush() {
+            if (title.isNotBlank() || bullets.isNotEmpty()) {
+                slides.add((title.ifBlank { "Slide ${slides.size + 1}" }) to bullets)
+            }
+            title = ""
+            bullets = ArrayList()
+        }
+        for (raw in text.lines()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            if (line == "---" || line == "***") {
+                flush()
+            } else if (line.startsWith("# ")) {
+                flush()
+                title = line.removePrefix("# ").trim()
+            } else if (line.startsWith("-") || line.startsWith("•") || line.startsWith("*")) {
+                bullets.add(line.drop(1).trim())
+            } else if (title.isBlank() && bullets.isEmpty()) {
+                title = line.trimEnd(':')
+            } else {
+                bullets.add(line)
+            }
+        }
+        flush()
+        if (slides.isEmpty()) slides.add("Slide 1" to mutableListOf(""))
+        return slides.take(20).map { (t, b) -> t to b.take(10) }
+    }
+
+    private fun buildPptx(slides: List<Pair<String, List<String>>>): ByteArray {
+        val nsA = "http://schemas.openxmlformats.org/drawingml/2006/main"
+        val nsR = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        val nsP = "http://schemas.openxmlformats.org/presentationml/2006/main"
+        fun grpSp() = "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>" +
+            "<p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+        fun slideXml(title: String, bullets: List<String>): String {
+            val paras = bullets.joinToString("") { b ->
+                "<a:p><a:pPr marL=\"285750\" indent=\"-285750\"><a:buChar char=\"•\"/></a:pPr>" +
+                    "<a:r><a:rPr lang=\"en-US\" sz=\"2400\"/><a:t>${xmlEsc(b)}</a:t></a:r></a:p>"
+            }
+            return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+                "<p:sld xmlns:a=\"$nsA\" xmlns:r=\"$nsR\" xmlns:p=\"$nsP\"><p:cSld><p:spTree>" + grpSp() +
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>" +
+                "<p:spPr><a:xfrm><a:off x=\"457200\" y=\"381000\"/><a:ext cx=\"8229600\" cy=\"1143000\"/></a:xfrm>" +
+                "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>" +
+                "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" sz=\"3200\" b=\"1\"/><a:t>${xmlEsc(title)}</a:t></a:r></a:p></p:txBody></p:sp>" +
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Body\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>" +
+                "<p:spPr><a:xfrm><a:off x=\"457200\" y=\"1600200\"/><a:ext cx=\"8229600\" cy=\"4800600\"/></a:xfrm>" +
+                "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>" +
+                "<p:txBody><a:bodyPr/><a:lstStyle/>$paras</p:txBody></p:sp>" +
+                "</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
+        }
+        val slideIds = slides.indices.joinToString("") { i ->
+            "<p:sldId id=\"${256 + i}\" r:id=\"rId${i + 2}\"/>"
+        }
+        val presentation = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<p:presentation xmlns:a=\"$nsA\" xmlns:r=\"$nsR\" xmlns:p=\"$nsP\">" +
+            "<p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>" +
+            "<p:sldIdLst>$slideIds</p:sldIdLst>" +
+            "<p:sldSz cx=\"9144000\" cy=\"6858000\" type=\"screen4x3\"/>" +
+            "<p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>"
+        val presentationRels = StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>").apply {
+            append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+            append("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>")
+            slides.indices.forEach { i ->
+                append("<Relationship Id=\"rId${i + 2}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide${i + 1}.xml\"/>")
+            }
+            append("</Relationships>")
+        }.toString()
+        val slideMaster = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<p:sldMaster xmlns:a=\"$nsA\" xmlns:r=\"$nsR\" xmlns:p=\"$nsP\"><p:cSld>" +
+            "<p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg>" +
+            "<p:spTree>" + grpSp() + "</p:spTree></p:cSld>" +
+            "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>" +
+            "<p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst>" +
+            "<p:txStyles><p:titleStyle><a:lvl1pPr algn=\"l\"><a:defRPr sz=\"4400\" b=\"1\"/></a:lvl1pPr></p:titleStyle>" +
+            "<p:bodyStyle><a:lvl1pPr><a:defRPr sz=\"3200\"/></a:lvl1pPr></p:bodyStyle>" +
+            "<p:otherStyle><a:lvl1pPr><a:defRPr sz=\"1800\"/></a:lvl1pPr></p:otherStyle></p:txStyles>" +
+            "</p:sldMaster>"
+        val slideMasterRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>" +
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"../theme/theme1.xml\"/>" +
+            "</Relationships>"
+        val slideLayout = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<p:sldLayout xmlns:a=\"$nsA\" xmlns:r=\"$nsR\" xmlns:p=\"$nsP\" type=\"blank\" preserve=\"1\">" +
+            "<p:cSld name=\"Blank\"><p:spTree>" + grpSp() + "</p:spTree></p:cSld>" +
+            "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"
+        val slideLayoutRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/>" +
+            "</Relationships>"
+        val slideRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>" +
+            "</Relationships>"
+        val theme = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<a:theme xmlns:a=\"$nsA\" name=\"Maple\"><a:themeElements>" +
+            "<a:clrScheme name=\"Maple\">" +
+            "<a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1>" +
+            "<a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1>" +
+            "<a:dk2><a:srgbClr val=\"1F2937\"/></a:dk2>" +
+            "<a:lt2><a:srgbClr val=\"F3F4F6\"/></a:lt2>" +
+            "<a:accent1><a:srgbClr val=\"2563EB\"/></a:accent1>" +
+            "<a:accent2><a:srgbClr val=\"F59E0B\"/></a:accent2>" +
+            "<a:accent3><a:srgbClr val=\"10B981\"/></a:accent3>" +
+            "<a:accent4><a:srgbClr val=\"8B5CF6\"/></a:accent4>" +
+            "<a:accent5><a:srgbClr val=\"EF4444\"/></a:accent5>" +
+            "<a:accent6><a:srgbClr val=\"06B6D4\"/></a:accent6>" +
+            "<a:hlink><a:srgbClr val=\"0000FF\"/></a:hlink>" +
+            "<a:folHlink><a:srgbClr val=\"800080\"/></a:folHlink></a:clrScheme>" +
+            "<a:fontScheme name=\"Maple\">" +
+            "<a:majorFont><a:latin typeface=\"Calibri Light\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont>" +
+            "<a:minorFont><a:latin typeface=\"Calibri\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont></a:fontScheme>" +
+            "<a:fmtScheme name=\"Maple\">" +
+            "<a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst>" +
+            "<a:lnStyleLst><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>" +
+            "<a:ln w=\"25400\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln>" +
+            "<a:ln w=\"38100\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst>" +
+            "<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>" +
+            "<a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst>" +
+            "</a:fmtScheme></a:themeElements></a:theme>"
+        val contentTypes = StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>").apply {
+            append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+            append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+            append("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+            append("<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>")
+            append("<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>")
+            append("<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>")
+            append("<Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>")
+            slides.indices.forEach { i ->
+                append("<Override PartName=\"/ppt/slides/slide${i + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>")
+            }
+            append("</Types>")
+        }.toString()
+        val rootRels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>" +
+            "</Relationships>"
+        val bos = ByteArrayOutputStream()
+        ZipOutputStream(bos).use { zip ->
+            fun put(name: String, content: String) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+            put("[Content_Types].xml", contentTypes)
+            put("_rels/.rels", rootRels)
+            put("ppt/presentation.xml", presentation)
+            put("ppt/_rels/presentation.xml.rels", presentationRels)
+            put("ppt/slideMasters/slideMaster1.xml", slideMaster)
+            put("ppt/slideMasters/_rels/slideMaster1.xml.rels", slideMasterRels)
+            put("ppt/slideLayouts/slideLayout1.xml", slideLayout)
+            put("ppt/slideLayouts/_rels/slideLayout1.xml.rels", slideLayoutRels)
+            put("ppt/theme/theme1.xml", theme)
+            slides.forEachIndexed { i, (title, bullets) ->
+                put("ppt/slides/slide${i + 1}.xml", slideXml(title, bullets))
+                put("ppt/slides/_rels/slide${i + 1}.xml.rels", slideRels)
+            }
+        }
+        return bos.toByteArray()
     }
 }

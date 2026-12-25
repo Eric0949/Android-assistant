@@ -222,6 +222,23 @@ object ToolExecutor {
                 reply
             }
 
+            "create_document" -> {
+                val type = args.optString("type", "pdf").lowercase().trim()
+                val content = args.optString("content").trim()
+                if (content.isEmpty()) return "No document content or instructions provided."
+                val title = args.optString("title", "").trim()
+                val template = args.optString("template", "attached").trim()
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("Creating $type document...")
+                val (reply, _) = MediaTools.createDocument(context, type, content, title, template)
+                if (!quiet) {
+                    ChatUiBridge.addUser("Create $type document: $content")
+                    ChatUiBridge.addAssistant(reply)
+                    ChatUiBridge.updateStatus("")
+                }
+                reply
+            }
+
             "web_search" -> {
                 val query = args.optString("query").trim()
                 if (query.isEmpty()) return "No search query provided."
