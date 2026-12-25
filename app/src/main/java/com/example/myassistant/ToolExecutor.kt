@@ -15,7 +15,8 @@ object ToolExecutor {
         if (CommandCancel.isCancelled()) return "Cancelled by the user. The command was stopped."
         CommandCancel.beginTool()
         return try {
-            executeToolInner(context, name, argsJson)
+            val blocked = Autopilot.beforeTool(context, name)
+            if (blocked != null) blocked else executeToolInner(context, name, argsJson)
         } catch (e: CommandCancelledException) {
             "Cancelled by the user. The command was stopped."
         } finally {
@@ -347,6 +348,21 @@ object ToolExecutor {
                 if (!typed) return "Could not type reply into chat box."
                 toolDelay(450)
 
+                if (Autopilot.isEnabled(context)) {
+                    val approved = Autopilot.confirmRiskyAction(
+                        context,
+                        "Send message",
+                        "Ready to send: \"$replyText\". Say yes to send."
+                    )
+                    if (!approved) {
+                        return "Autopilot gate cancelled sending. Reply left as draft: $replyText"
+                    }
+                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                    toolDelay(500)
+                    return if (sent) "Confirmed and sent reply: $replyText"
+                    else "Confirmed, but could not tap Send. Drafted: $replyText"
+                }
+
                 val hitsProtectedKeyword =
                     SafetyGuard.isSensitiveAction(context, replyText) ||
                         SafetyGuard.isSensitiveAction(context, "send messenger reply")
@@ -531,8 +547,24 @@ object ToolExecutor {
 
             "click_by_text" -> {
                 val target = args.optString("text")
-                if (SafetyGuard.isSensitiveAction(context, target) && !SafetyGuard.requestUserConfirmation(context, target)) {
-                    return "Cancelled by user safety prompt for $target."
+                val risky = if (Autopilot.isEnabled(context)) {
+                    Autopilot.isRiskyButtonText(context, target)
+                } else {
+                    SafetyGuard.isSensitiveAction(context, target)
+                }
+                if (risky) {
+                    if (Autopilot.isEnabled(context)) {
+                        val allowed = Autopilot.confirmRiskyAction(
+                            context,
+                            "Tap $target",
+                            "Ready to tap: \"$target\". Say yes to tap."
+                        )
+                        if (!allowed) {
+                            return "Autopilot gate cancelled tapping $target. The screen is unchanged."
+                        }
+                    } else if (!SafetyGuard.requestUserConfirmation(context, target)) {
+                        return "Cancelled by user safety prompt for $target."
+                    }
                 }
                 val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true }
                 toolDelay(1100)
@@ -543,6 +575,21 @@ object ToolExecutor {
             "tap_xy" -> {
                 val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
                 val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
+                if (Autopilot.isEnabled(context)) {
+                    val label = withContext(Dispatchers.Main) {
+                        AssistantAccessibilityService.instance?.labelAtCoordinates(x, y).orEmpty()
+                    }
+                    if (Autopilot.isRiskyButtonText(context, label)) {
+                        val allowed = Autopilot.confirmRiskyAction(
+                            context,
+                            "Tap $label",
+                            "Ready to tap: \"$label\". Say yes to tap."
+                        )
+                        if (!allowed) {
+                            return "Autopilot gate cancelled tapping $label at ($x, $y). The screen is unchanged."
+                        }
+                    }
+                }
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true }
                 toolDelay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""

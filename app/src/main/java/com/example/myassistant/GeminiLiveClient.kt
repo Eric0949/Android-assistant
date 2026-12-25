@@ -46,6 +46,12 @@ class GeminiLiveClient(
 
         fun isStealthActive(): Boolean = activeInstance?.isStealthTurn() == true
 
+        fun speakGatePrompt(text: String): Boolean {
+            val client = activeInstance ?: return false
+            if (!client.connected) return false
+            return client.speakGate(text)
+        }
+
         fun pushLiveChatUpdate(latestText: String) {
             val client = activeInstance ?: return
             if (!client.connected || latestText.isBlank()) return
@@ -211,6 +217,7 @@ class GeminiLiveClient(
             startScreenWatchLoop()
             if (initialPrompt.isNotBlank()) {
                 // The wake-word owner check already passed for this command.
+                Autopilot.startTask()
                 synchronized(turnLock) { turnDecided = true }
                 if (stealth) {
                     sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
@@ -262,6 +269,15 @@ class GeminiLiveClient(
     }
 
     // Outbound media & text
+
+    private fun speakGate(text: String): Boolean {
+        if (!connected) return false
+        val clean = text.replace("\"", "'")
+        sendClientText(
+            "Autopilot check. Say exactly this sentence aloud to the user, then stop and wait for the answer. Do not add anything: \"$clean\""
+        )
+        return true
+    }
 
     fun sendPcm16kChunk(pcmBytes: ByteArray) {
         if (!connected || pcmBytes.isEmpty()) return
@@ -403,6 +419,15 @@ class GeminiLiveClient(
         } else {
             "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user explicitly confirms. "
         }
+        val autopilotRule = if (Autopilot.isEnabled(context)) {
+            "Autopilot mode is ON. Make a short plan of steps first, then run the tools one by one until the task is done. " +
+                "The app itself asks the user for a spoken yes before any risky step (send, pay, delete, risky tap) and asks keep going after every ${Autopilot.STEPS_PER_CHECKPOINT} steps. " +
+                "Do not ask for confirmation in words; the gate handles it. If a gate or checkpoint cancels a step, stop and tell the user in one short sentence. " +
+                "Never type passwords, PINs, or card numbers. " +
+                "Autopilot mode and stealth mode never run at the same time. "
+        } else {
+            ""
+        }
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
             "Voice style: ${voice.speakingStyleInstruction} " +
@@ -425,7 +450,7 @@ class GeminiLiveClient(
             "For Messenger, Viber, or SMS replies, call open_and_read_chat first to read the Me and Them thread (bottom = newest). " +
             "When the user asks you to improve yourself, learn a new behavior rule, or change your own voice, avatar, or HUD, call self_upgrade. " +
             "Call screen_observe to turn live screen observing on or off. " +
-            replyRule + observeRule + upgradeBlock +
+            replyRule + autopilotRule + observeRule + upgradeBlock +
             "$mem Installed apps: $apps. Current screen: $screen"
         val thinkingModel = isThinkingModel()
         val normalizedModel = if (activeModelId.startsWith("models/")) activeModelId else "models/$activeModelId"
@@ -477,6 +502,7 @@ class GeminiLiveClient(
                 ?.optString("text")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { transcript ->
+                    if (Autopilot.handleGateSpeech(context, transcript, takeTurnPcm)) return
                     if (handleCancelSpeech(transcript)) return
                     val alreadyDecided = synchronized(turnLock) { turnDecided }
                     if (!alreadyDecided) {
@@ -537,6 +563,7 @@ class GeminiLiveClient(
                             val show = synchronized(turnLock) {
                                 when {
                                     stealthTurn -> false
+                                    Autopilot.isGateMuted() -> false
                                     turnOwnerRejected -> false
                                     turnDecided -> true
                                     else -> {
@@ -561,6 +588,7 @@ class GeminiLiveClient(
                             val play = synchronized(turnLock) {
                                 when {
                                     stealthTurn -> false
+                                    Autopilot.isGateMuted() -> false
                                     turnOwnerRejected -> false
                                     turnDecided -> true
                                     else -> {
@@ -619,12 +647,14 @@ class GeminiLiveClient(
 
     private fun finalizeTurn() {
         interactionInProgress = false
+        val mutedAtComplete = Autopilot.isGateMuted()
+        Autopilot.onModelTurnComplete()
         val lockOnAtComplete = VoiceProfileManager.isVoiceLockEnabled(context)
         var rejectedThisTurn = false
         val flush = synchronized(turnLock) {
             val wasDecided = turnDecided
             rejectedThisTurn = turnOwnerRejected
-            val flushUndecided = !wasDecided && !stealthTurn && !lockOnAtComplete
+            val flushUndecided = !wasDecided && !stealthTurn && !lockOnAtComplete && !mutedAtComplete
             val audio = if (flushUndecided) pendingAudio.toByteArray() else ByteArray(0)
             val text = if (flushUndecided) pendingText.toString() else ""
             pendingAudio.reset()
@@ -649,7 +679,7 @@ class GeminiLiveClient(
             replyBuffer.setLength(0)
             t
         }
-        if (fullReply.isNotEmpty() && !stealthTurn && !rejectedThisTurn) {
+        if (fullReply.isNotEmpty() && !stealthTurn && !rejectedThisTurn && !mutedAtComplete) {
             ChatUiBridge.addAssistant(
                 fullReply,
                 links = RichMediaHelper.extractLinksFromReply("", fullReply)
@@ -702,6 +732,7 @@ class GeminiLiveClient(
             ChatUiBridge.addUser(transcript)
         }
         onTranscript(transcript)
+        if (!stealthTurn) Autopilot.startTask()
         for (calls in callsToRun) executeToolCalls(calls)
     }
 
@@ -737,6 +768,7 @@ class GeminiLiveClient(
                         .put("response", JSONObject().put("result", result))
                 )
             }
+            Autopilot.clearGateMute()
             sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
             AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
                 if (b64 != null && connected) {

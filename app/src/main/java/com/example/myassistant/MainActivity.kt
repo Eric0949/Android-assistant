@@ -203,6 +203,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
+    private var autopilotEnabled by mutableStateOf(false)
     private var enrolledPitchHz by mutableFloatStateOf(0f)
 
     private val capturePhotoLauncher =
@@ -282,6 +283,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         installedAppsList = AppIntents.listInstalledApps(this)
         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
+        autopilotEnabled = Autopilot.isEnabled(this)
         enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this)
 
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -367,7 +369,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     Text("HUD", style = MaterialTheme.typography.labelMedium)
                                 }
                                 OutlinedButton(
-                                    onClick = { showControlsSheet = true },
+                                    onClick = { autopilotEnabled = Autopilot.isEnabled(this@MainActivity); showControlsSheet = true },
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                     shape = RoundedCornerShape(50)
                                 ) {
@@ -638,6 +640,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             voiceLabel = voiceStyle.label,
                             voiceLockEnabled = voiceLockEnabled,
                             autoReplyEnabled = autoReplyEnabled,
+                            autopilotEnabled = autopilotEnabled,
                             enrolledPitchHz = enrolledPitchHz,
                             appCount = installedAppsList.size,
                             onEnrollVoice = {
@@ -657,6 +660,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 val next = !autoReplyEnabled
                                 StyleMemoryStore.setAutoReplyEnabled(this@MainActivity, next)
                                 autoReplyEnabled = next
+                            },
+                            onToggleAutopilot = {
+                                val next = !autopilotEnabled
+                                Autopilot.setEnabled(this@MainActivity, next)
+                                autopilotEnabled = next
                             },
                             onCycleLocale = {
                                 val next = when (currentLocale) {
@@ -914,6 +922,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         isGenerating = true
         val currentPhoto = attachedPhoto ?: RichMediaHelper.pendingPhotoBitmap
         lifecycleScope.launch {
+            Autopilot.startTask()
             if (stealth) {
                 val localReply = LocalCommandEngine.tryExecuteLocally(this@MainActivity, command)
                 if (localReply != null) {
@@ -1850,11 +1859,13 @@ private fun ControlsDialog(
     voiceLabel: String,
     voiceLockEnabled: Boolean,
     autoReplyEnabled: Boolean,
+    autopilotEnabled: Boolean,
     enrolledPitchHz: Float,
     appCount: Int,
     onEnrollVoice: () -> Unit,
     onToggleVoiceLock: () -> Unit,
     onToggleAutoReply: () -> Unit,
+    onToggleAutopilot: () -> Unit,
     onCycleLocale: () -> Unit,
     onOpenPersona: () -> Unit,
     onOpenHudCustom: () -> Unit,
@@ -1901,6 +1912,9 @@ private fun ControlsDialog(
                 }
                 OutlinedButton(onClick = onToggleAutoReply, modifier = Modifier.fillMaxWidth()) {
                     Text(if (autoReplyEnabled) "Auto-Send Replies: ON" else "Auto-Send Replies: OFF")
+                }
+                OutlinedButton(onClick = onToggleAutopilot, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (autopilotEnabled) "Autopilot Mode: ON" else "Autopilot Mode: OFF")
                 }
                 OutlinedButton(onClick = onCycleLocale, modifier = Modifier.fillMaxWidth()) {
                     Text("Accent: $currentLocale")

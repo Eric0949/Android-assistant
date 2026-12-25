@@ -218,6 +218,36 @@ class AssistantAccessibilityService : AccessibilityService() {
         else tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
     }
 
+    // Returns the smallest visible label under a tap point. Used by the autopilot gate.
+    fun labelAtCoordinates(rawX: Float, rawY: Float): String {
+        val roots = getAllWindowRoots()
+        if (roots.isEmpty()) return ""
+        val (px, py) = normalizeTapCoordinates(rawX, rawY)
+        val x = px.toInt()
+        val y = py.toInt()
+        val rect = Rect()
+        var best = ""
+        var bestArea = Long.MAX_VALUE
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            node.getBoundsInScreen(rect)
+            if (rect.contains(x, y)) {
+                val label = ((node.text?.toString().orEmpty()) + " " +
+                    (node.contentDescription?.toString().orEmpty())).trim()
+                if (label.isNotEmpty()) {
+                    val area = rect.width().toLong() * rect.height().toLong()
+                    if (area in 1 until bestArea) {
+                        best = label
+                        bestArea = area
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) walk(node.getChild(i))
+        }
+        for (r in roots) walk(r)
+        return best
+    }
+
     fun focusChatInputBox(): Boolean {
         val roots = getAllWindowRoots()
         if (roots.isEmpty()) return false

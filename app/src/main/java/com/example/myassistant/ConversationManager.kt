@@ -158,6 +158,10 @@ object ConversationManager {
             .edit()
             .putBoolean(KEY_STEALTH_MODE, enabled)
             .apply()
+        if (enabled) {
+            // Stealth mode and pilot mode never run at the same time.
+            Autopilot.disableForStealth(context)
+        }
     }
 
     fun extractTrainedWakeWord(spoken: String): String? {
@@ -221,6 +225,62 @@ object ConversationManager {
     // Words that always mean: stop the current command.
     fun isCancelCommand(spoken: String): Boolean {
         return isStopPhrase(normalizeCancelText(spoken))
+    }
+
+    // Clear yes words for the autopilot spoken gate.
+    fun isYesCommand(spoken: String): Boolean {
+        val lower = normalizeCancelText(spoken)
+        return lower in setOf(
+            "yes",
+            "yeah",
+            "yep",
+            "yup",
+            "yes please",
+            "yes do it",
+            "yes send it",
+            "yes send",
+            "yes confirm",
+            "confirm",
+            "confirmed",
+            "confirm it",
+            "go ahead",
+            "go for it",
+            "proceed",
+            "do it",
+            "do it now",
+            "send it",
+            "send it now",
+            "send now",
+            "send",
+            "sige",
+            "oo",
+            "opo"
+        )
+    }
+
+    // Words that mean yes to the keep going checkpoint.
+    fun isKeepGoingCommand(spoken: String): Boolean {
+        val lower = normalizeCancelText(spoken)
+        return lower in setOf(
+            "keep going",
+            "keep on going",
+            "keep going please",
+            "continue",
+            "continue please",
+            "go on",
+            "go ahead",
+            "proceed",
+            "resume",
+            "yes",
+            "yeah",
+            "yep",
+            "yup",
+            "sige",
+            "tuloy",
+            "ituloy",
+            "oo",
+            "opo"
+        )
     }
 
     // Words that mean no / cancel only while a command is running.

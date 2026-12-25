@@ -44,16 +44,30 @@ object SafetyGuard {
     }
 
     suspend fun requestUserConfirmation(context: Context, actionLabel: String): Boolean {
+        return requestOverlayDialog(
+            context,
+            "Confirm Assistant Action",
+            "Allow assistant to tap \"$actionLabel\"?",
+            "Allow"
+        )
+    }
+
+    suspend fun requestOverlayDialog(
+        context: Context,
+        title: String,
+        message: String,
+        confirmLabel: String = "Allow"
+    ): Boolean {
         if (!Settings.canDrawOverlays(context)) {
             return false
         }
         return suspendCancellableCoroutine { continuation ->
             Handler(Looper.getMainLooper()).post {
                 val dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("Confirm Assistant Action")
-                    .setMessage("Allow assistant to tap \"$actionLabel\"?")
+                    .setTitle(title)
+                    .setMessage(message)
                     .setCancelable(false)
-                    .setPositiveButton("Allow") { d, _ ->
+                    .setPositiveButton(confirmLabel) { d, _ ->
                         d.dismiss()
                         if (continuation.isActive) continuation.resume(true)
                     }
