@@ -73,6 +73,7 @@ class FloatingAssistantService : Service() {
         const val ACTION_TOGGLE_SLEEP = "com.example.myassistant.TOGGLE_SLEEP"
         const val ACTION_TOGGLE_STANDBY = "com.example.myassistant.TOGGLE_STANDBY"
         const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
+        const val ACTION_AUTOPILOT_START = "com.example.myassistant.AUTOPILOT_START"
         const val EXTRA_SENDER = "sender"
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_APP_NAME = "app_name"
@@ -102,6 +103,16 @@ class FloatingAssistantService : Service() {
 
         fun onForegroundAppChanged() {
             activeInstance?.handleForegroundAppChanged()
+        }
+
+        // Autopilot was turned ON: drop a saved standby state and start listening now.
+        fun onAutopilotEnabled(context: Context) {
+            val app = context.applicationContext
+            app.getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_IS_STANDBY, false)
+                .apply()
+            activeInstance?.mainHandler?.post { activeInstance?.resumeForAutopilot() }
         }
     }
 
@@ -942,8 +953,9 @@ class FloatingAssistantService : Service() {
         activeInstance = this
         // The service starts only when the user starts it, so clear the stop flag.
         MaplePower.setStopped(this, false)
+        // Autopilot listens without wake word, so a saved standby state does not apply.
         isStandby = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
-            .getBoolean(KEY_IS_STANDBY, false)
+            .getBoolean(KEY_IS_STANDBY, false) && !Autopilot.isEnabled(this)
         continuousConversation = false
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         try {
@@ -957,6 +969,8 @@ class FloatingAssistantService : Service() {
         val wakeWord = ConversationManager.getWakeWord(this)
         val initialText = if (isStandby) {
             "Silent mode — say $wakeWord to resume"
+        } else if (Autopilot.isEnabled(this)) {
+            "Autopilot on — speak any command"
         } else {
             "Say $wakeWord once for continuous chat"
         }
@@ -1013,6 +1027,9 @@ class FloatingAssistantService : Service() {
                 } else {
                     enterStandbyMode()
                 }
+            }
+            ACTION_AUTOPILOT_START -> {
+                resumeForAutopilot()
             }
             ACTION_TOGGLE_SLEEP -> {
                 if (isSleeping) exitSleepMode(startLiveNow = false) else enterSleepMode()
@@ -1151,6 +1168,7 @@ class FloatingAssistantService : Service() {
             MaplePower.isStopped(this) -> "Stopped — tap Active to start"
             isSleeping -> "Sleeping — tap Wake in notification"
             isStandby -> "Silent mode — say $wakeWord to resume"
+            Autopilot.isEnabled(this) -> "Autopilot on — speak any command"
             continuousConversation -> "Continuous chat active (say quiet to silence)"
             else -> "Say $wakeWord once for continuous chat"
         }
@@ -1444,6 +1462,19 @@ class FloatingAssistantService : Service() {
         )
         return lower == "quiet" || lower == "silent" || lower == "standby" ||
             phrases.any { lower.contains(it) }
+    }
+
+    // Turn autopilot on from the UI: clear stop and standby, then listen at once.
+    private fun resumeForAutopilot() {
+        if (isDestroying) return
+        if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+        isStandby = false
+        isSleeping = false
+        saveStandbyState(false)
+        refreshNotification()
+        if (!liveSessionActive) {
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+        }
     }
 
     // Full stop: cancel running work, end live voice, and stop wake-word listening.

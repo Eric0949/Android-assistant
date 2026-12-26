@@ -84,6 +84,8 @@ object Autopilot {
         if (enabled) {
             // Stealth mode and pilot mode never run at the same time.
             ConversationManager.setStealthMode(context, false)
+            // Clear standby and start listening without a wake word.
+            FloatingAssistantService.onAutopilotEnabled(context)
         } else {
             resolveGate(gateGeneration, false)
         }
