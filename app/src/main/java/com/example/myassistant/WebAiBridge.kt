@@ -413,14 +413,39 @@ object WebAiBridge {
         context: Context,
         prompt: String,
         jpegBytes: ByteArray? = null,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        showPopup: Boolean = true,
+        popupTitle: String = "Searching the web"
     ): WebAiResult = askMutex.withLock {
-        try {
+        val popup = showPopup && !GeminiLiveClient.isStealthActive()
+        val progress: (String) -> Unit = { msg ->
+            onProgress(msg)
+            if (popup) SearchPopup.status(msg)
+        }
+        if (popup) SearchPopup.start(context, popupTitle, prompt.take(140))
+        val result = try {
             withTimeoutOrNull(ASK_TIMEOUT_MS) {
-                askWebsiteAgentLocked(context, prompt, jpegBytes, onProgress)
+                askWebsiteAgentLocked(context, prompt, jpegBytes, progress)
             } ?: WebAiResult(false, "Web AI took too long. Try the search again.")
         } catch (e: Exception) {
             WebAiResult(false, "Web AI bridge error: ${e.message ?: "unknown error"}")
+        }
+        if (popup) finishSearchPopup(context, prompt, result, popupTitle)
+        result
+    }
+
+    // Fill the floating popup with the search reply and the first web link.
+    private fun finishSearchPopup(context: Context, query: String, res: WebAiResult, label: String) {
+        if (res.ok && res.reply.isNotBlank()) {
+            val link = RichMediaHelper.extractLinksFromReply(query, res.reply).firstOrNull()?.url
+            SearchPopup.finish(context, "$label - result", res.reply, link)
+        } else {
+            SearchPopup.finish(
+                context,
+                "$label - failed",
+                res.reply.ifBlank { "Could not get a reply. Try again." },
+                null
+            )
         }
     }
 
@@ -489,9 +514,10 @@ object WebAiBridge {
     suspend fun trySearch(
         context: Context,
         query: String,
-        onProgress: (String) -> Unit = {}
+        onProgress: (String) -> Unit = {},
+        popupTitle: String = "Searching the web"
     ): WebAiResult? {
-        val res = askWebsiteAgent(context, query, null, onProgress)
+        val res = askWebsiteAgent(context, query, null, onProgress, popupTitle = popupTitle)
         return if (res.ok && res.reply.isNotBlank()) res else null
     }
 
@@ -508,6 +534,22 @@ object WebAiBridge {
     ): WebAiResult = shopMutex.withLock {
         val query = product.trim()
         if (query.isEmpty()) return@withLock WebAiResult(false, "No product name provided.")
+        val popup = !GeminiLiveClient.isStealthActive()
+        val progress: (String) -> Unit = { msg ->
+            onProgress(msg)
+            if (popup) SearchPopup.status(msg)
+        }
+        if (popup) {
+            SearchPopup.start(
+                context,
+                "Checking prices",
+                "Looking for \"$query\" on Shopee, Lazada, TikTok Shop..."
+            )
+        }
+        fun done(res: WebAiResult): WebAiResult {
+            if (popup) finishSearchPopup(context, query, res, "Price check")
+            return res
+        }
         val storeChoice = store.trim().lowercase()
         val stores = when {
             storeChoice.contains("shopee") -> listOf("Shopee")
@@ -516,26 +558,30 @@ object WebAiBridge {
             else -> listOf("Shopee", "Lazada", "TikTok Shop")
         }
         val fromStores = try {
-            withTimeoutOrNull(60_000L) { tryShopStores(context, query, stores, onProgress) }
+            withTimeoutOrNull(60_000L) { tryShopStores(context, query, stores, progress) }
         } catch (e: Exception) {
             WebAiResult(false, "Shop browser error: ${e.message ?: "unknown error"}")
         }
         if (fromStores != null && fromStores.ok && fromStores.reply.isNotBlank()) {
-            return@withLock fromStores
+            return@withLock done(fromStores)
         }
         // Fallback: ask Web AI for the price and link when the shop pages block the browser.
         if (loadConfig(context).enabled) {
             val prompt = "What is the current price in PHP of \"$query\" on Shopee or Lazada Philippines? " +
                 "Reply with the price and the product link."
             val web = try {
-                withTimeoutOrNull(ASK_TIMEOUT_MS) { askWebsiteAgent(context, prompt, null, onProgress) }
+                withTimeoutOrNull(ASK_TIMEOUT_MS) {
+                    askWebsiteAgent(context, prompt, null, progress, showPopup = false)
+                }
             } catch (e: Exception) {
                 null
             }
-            if (web != null && web.ok && web.reply.isNotBlank()) return@withLock web
+            if (web != null && web.ok && web.reply.isNotBlank()) return@withLock done(web)
         }
-        return@withLock fromStores
-            ?: WebAiResult(false, "Could not read prices from Shopee, Lazada, or TikTok Shop. Try again.")
+        return@withLock done(
+            fromStores
+                ?: WebAiResult(false, "Could not read prices from Shopee, Lazada, or TikTok Shop. Try again.")
+        )
     }
 
     private suspend fun tryShopStores(

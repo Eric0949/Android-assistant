@@ -948,7 +948,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         context = this@MainActivity,
                         prompt = command,
                         jpegBytes = jpegBytes,
-                        onProgress = { ChatUiBridge.updateStatus(it) }
+                        onProgress = { ChatUiBridge.updateStatus(it) },
+                        showPopup = searchIntent
                     )
                 } catch (e: Exception) {
                     WebAiResult(false, "Web search failed: ${e.message ?: "unknown error"}")

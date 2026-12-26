@@ -292,7 +292,8 @@ object ToolExecutor {
                 val res = WebAiBridge.askWebsiteAgent(
                     context = context,
                     prompt = query,
-                    onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) }
+                    onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) },
+                    popupTitle = "Comparing prices"
                 )
                 if (res.ok && res.reply.isNotBlank()) {
                     webResult = res

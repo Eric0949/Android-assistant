@@ -144,7 +144,7 @@ object RichMediaHelper {
     suspend fun generateImageBitmap(context: Context, prompt: String): Pair<Bitmap?, String> =
         withContext(Dispatchers.IO) {
             if (WebAiBridge.loadConfig(context).enabled) {
-                val web = WebAiBridge.askWebsiteAgent(context, prompt)
+                val web = WebAiBridge.askWebsiteAgent(context, prompt, showPopup = false)
                 val bmp = web.images.firstOrNull()
                 if (web.ok && bmp != null) {
                     pendingPhotoBitmap = bmp
