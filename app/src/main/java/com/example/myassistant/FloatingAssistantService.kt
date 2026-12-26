@@ -31,6 +31,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
@@ -976,6 +978,19 @@ class FloatingAssistantService : Service() {
     private var lastGhostPollAt = 0L
     private var lastAutoModeCheckAt = 0L
     private var lastEmotionNudgeAt = 0L
+    private var lastBubbleTapAt = 0L
+    private var bubbleTapRunnable: Runnable? = null
+    private var warmTimeoutTask: Runnable? = null
+    @Volatile
+    private var lastUserSpeechAt = 0L
+    @Volatile
+    private var lastChimeAt = 0L
+    @Volatile
+    private var bargeSpeechStart = 0L
+    @Volatile
+    private var lastBargeAt = 0L
+    @Volatile
+    private var lastAudioWriteAt = 0L
     private var mediaSession: MediaSession? = null
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
@@ -1100,6 +1115,14 @@ class FloatingAssistantService : Service() {
         setupTopHudOverlay()
         setHudMode(HudMode.HIDDEN)
         registerBriefingReceivers()
+        CameraVisionActivity.resultListener = { text ->
+            mainHandler.post {
+                if (!isDestroying) {
+                    showLiveCard(text)
+                    if (!AIAvatar.silentMode) AIAvatar.speak(text, this@FloatingAssistantService)
+                }
+            }
+        }
         setupHeadsetMediaSession()
         syncMediaSessionWithPlayback()
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
@@ -1275,6 +1298,9 @@ class FloatingAssistantService : Service() {
         liveCardTitle = null
         liveCardBody = null
         unregisterBriefingReceivers()
+        CameraVisionActivity.resultListener = null
+        bubbleTapRunnable?.let { mainHandler.removeCallbacks(it) }
+        bubbleTapRunnable = null
         setHudMode(HudMode.HIDDEN)
         stopLiveSession()
         routeBluetoothMic(false)
@@ -1514,15 +1540,30 @@ class FloatingAssistantService : Service() {
                             .apply()
                         snapBubbleToX(view, lp, targetX)
                     } else {
-                        // Ghost Bubble: a tap runs the predicted action. Otherwise open Maple.
-                        val ghost = GhostBubblePredictor.current
-                        if (ghost != null) {
-                            GhostBubblePredictor.current = null
-                            hudOverlayView?.setGhostBadge(null)
-                            executeGhostPrediction(ghost)
+                        val tapAt = System.currentTimeMillis()
+                        val prevTap = lastBubbleTapAt
+                        lastBubbleTapAt = tapAt
+                        bubbleTapRunnable?.let { mainHandler.removeCallbacks(it) }
+                        if (tapAt - prevTap in 1..320L) {
+                            // Double-tap the bubble: Live Camera / "Show Me" vision.
+                            lastBubbleTapAt = 0L
+                            launchCameraVision("")
                         } else {
-                            // Messenger-style shortcut: tap the floating bubble to open the Maple screen.
-                            openMapleInterface()
+                            val run = Runnable {
+                                bubbleTapRunnable = null
+                                // Ghost Bubble: a tap runs the predicted action. Otherwise open Maple.
+                                val ghost = GhostBubblePredictor.current
+                                if (ghost != null) {
+                                    GhostBubblePredictor.current = null
+                                    hudOverlayView?.setGhostBadge(null)
+                                    executeGhostPrediction(ghost)
+                                } else {
+                                    // Messenger-style shortcut: tap the floating bubble to open the Maple screen.
+                                    openMapleInterface()
+                                }
+                            }
+                            bubbleTapRunnable = run
+                            mainHandler.postDelayed(run, 300L)
                         }
                     }
                     true
@@ -1809,6 +1850,11 @@ class FloatingAssistantService : Service() {
     }
 
     private fun applyVoiceModeCommand(cmd: VoiceModeCommand, fromWake: Boolean) {
+        // Undo Stack: snapshot the mode state before it changes.
+        val oldActive = MapleHudModeStore.active(this)
+        val oldAuto = Autopilot.isEnabled(this)
+        val oldStealth = ConversationManager.isStealthModeOn(this)
+        UndoStack.push(this, UndoStack.Kind.MODE, "${oldActive.id}|$oldAuto|$oldStealth", "mode change")
         // A manual mode switch pauses automatic mode choreography for a short time.
         AutoModeChoreographer.noteManualMode(this)
         when (cmd) {
@@ -1907,6 +1953,30 @@ class FloatingAssistantService : Service() {
             runDebate(prompt)
             return true
         }
+        MissionQueue.handleSaveMacro(this, prompt)?.let { msg ->
+            mainHandler.post {
+                if (!stealth) {
+                    showLiveCard(msg)
+                    if (!AIAvatar.silentMode) AIAvatar.speak(msg, this@FloatingAssistantService)
+                }
+                if (!liveSessionActive && !isStandby && !isSleeping) {
+                    mainHandler.postDelayed({ listenForWakeWord() }, 1200L)
+                }
+            }
+            return true
+        }
+        MissionQueue.findMacro(this, prompt)?.let { (name, steps) ->
+            runMission(steps, "Macro: $name")
+            return true
+        }
+        if (isVisionCommand(prompt)) {
+            launchCameraVision(prompt)
+            return true
+        }
+        if (MissionQueue.isMission(prompt)) {
+            runMission(MissionQueue.splitSteps(prompt), null)
+            return true
+        }
         if (DualBrainRouter.route(prompt) == DualBrainRouter.Brain.REFLEX) {
             val reflex = DualBrainRouter.tryReflex(this, prompt)
             if (reflex != null) {
@@ -1925,6 +1995,152 @@ class FloatingAssistantService : Service() {
             }
         }
         return false
+    }
+
+    // 40 ms mode-matched synthesized wake chime (deduped for 600 ms).
+    private fun playWakeChime() {
+        val now = System.currentTimeMillis()
+        if (now - lastChimeAt < 600L) return
+        lastChimeAt = now
+        ReflexChime.play(this, currentLookMode())
+    }
+
+    private fun isVisionCommand(raw: String): Boolean {
+        val t = raw.lowercase().trim().trim('.', '!', '?', ',')
+        return t == "look at this" || t == "maple look at this" || t == "show me" ||
+            t == "look" || t == "scan this" || t == "read this" || t == "translate this" ||
+            t == "what is this" || t.startsWith("look at ") || t.startsWith("show me ") ||
+            t == "what's this"
+    }
+
+    private fun launchCameraVision(prompt: String) {
+        try {
+            val generic = prompt.lowercase().trim().trim('.', '!', '?', ',') in setOf(
+                "look at this", "maple look at this", "show me", "look", "scan this",
+                "read this", "translate this", "what is this", "what's this"
+            )
+            startActivity(
+                Intent(this, CameraVisionActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                    if (!generic && prompt.isNotBlank()) putExtra(CameraVisionActivity.EXTRA_PROMPT, prompt)
+                }
+            )
+        } catch (ignored: Exception) {
+        }
+    }
+
+    // Multi-Step Mission Queue: runs local steps fast, cloud steps for the rest, with progress ticks.
+    private suspend fun runMission(steps: List<String>, label: String?) {
+        if (steps.isEmpty()) return
+        val stealth = ConversationManager.isStealthModeOn(this)
+        val results = ArrayList<String>()
+        for ((index, step) in steps.withIndex()) {
+            mainHandler.post {
+                if (!stealth && !isStandby && !isSleeping) {
+                    setHudMode(HudMode.THINKING, "STEP ${index + 1}/${steps.size}")
+                    showLiveCard("Step ${index + 1}/${steps.size}: ${step.take(60)}", status = true)
+                }
+            }
+            val result = executeMissionStep(step) ?: continue
+            results.add(result)
+        }
+        val summary = (if (label != null) "$label done. " else "Mission done. ") +
+            results.joinToString(" ")
+        mainHandler.post {
+            if (!stealth) {
+                showLiveCard(summary, status = false)
+                if (!AIAvatar.silentMode) AIAvatar.speak(summary, this@FloatingAssistantService)
+            }
+            if (!liveSessionActive && !isStandby && !isSleeping) {
+                mainHandler.postDelayed({ listenForWakeWord() }, 1400L)
+            }
+        }
+    }
+
+    private suspend fun executeMissionStep(step: String): String? {
+        val modeCmd = detectVoiceModeCommand(step)
+        if (modeCmd != null) {
+            mainHandler.post { applyVoiceModeCommand(modeCmd, fromWake = false) }
+            return "Mode set: $step."
+        }
+        val local = DualBrainRouter.tryReflex(this, step)
+        if (local != null) return local
+        val screen = try {
+            AssistantAccessibilityService.instance?.dumpScreenSnapshot(12).orEmpty()
+        } catch (ignored: Exception) {
+            ""
+        }
+        return try {
+            LlmClient.loadFromPrefs(this).chatWithTools(this, step, screen) { _, _ ->
+                "Tool not available in mission."
+            }.take(160)
+        } catch (e: Exception) {
+            "Step failed: ${e.message}"
+        }
+    }
+
+    // Barge-in: flush model audio, reset levels/HUD, and listen to the newest point at once.
+    private fun bargeIn(client: GeminiLiveClient) {
+        val now = System.currentTimeMillis()
+        if (now - lastBargeAt < 1000L) return
+        lastBargeAt = now
+        modelSpeaking = false
+        liveClient?.setAudioPriority(false)
+        playbackQueue.clear()
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.play()
+        } catch (ignored: Exception) {
+        }
+        hudOverlayView?.setAudioLevel(0f)
+        AIAvatar.setAudioLevel(0f)
+        AIAvatar.setState("listening")
+        mainHandler.post {
+            if (!isDestroying && liveSessionActive) {
+                if (liveClient?.isStealthTurn() == true) setHudMode(HudMode.STEALTH)
+                else setHudMode(HudMode.LISTENING, "LISTENING")
+            }
+        }
+        client.interruptForBargeIn()
+    }
+
+    private fun computeCaptureRms(pcm: ByteArray, len: Int): Float {
+        var sumSq = 0.0
+        var count = 0
+        var i = 0
+        while (i + 1 < len) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort() / 32768.0
+            sumSq += sample * sample
+            count++
+            i += 2
+        }
+        if (count == 0) return 0f
+        return sqrt(sumSq / count).toFloat()
+    }
+
+    // Warm Follow-Up Window: keep the live session open for 20 s, then disconnect cleanly.
+    private fun scheduleWarmTimeout() {
+        warmTimeoutTask?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            warmTimeoutTask = null
+            if (!liveSessionActive || isDestroying || isStandby) return@Runnable
+            if (modelSpeaking) {
+                scheduleWarmTimeout()
+                return@Runnable
+            }
+            val now = System.currentTimeMillis()
+            val lastActivity = maxOf(lastUserSpeechAt, lastAudioChunkAt)
+            if (now - lastActivity >= 19000L) {
+                stopLiveSession(unexpectedClose = false)
+            } else {
+                scheduleWarmTimeout()
+            }
+        }
+        warmTimeoutTask = task
+        mainHandler.postDelayed(task, 20000L)
     }
 
     private suspend fun runDebate(raw: String) {
@@ -2268,11 +2484,20 @@ class FloatingAssistantService : Service() {
                         val hit = matchesWakeWordAccurate(list, wake)
                         if (!liveSessionActive && !isSleeping && hit != null) {
                             if (!isStandby) {
-                                setHudMode(HudMode.LISTENING, "WAKE DETECTED")
+                                playWakeChime()
+                                setHudMode(HudMode.THINKING, "THINKING")
                             }
                             try {
                                 speechRecognizer?.stopListening()
                             } catch (ignored: Exception) {
+                            }
+                        } else if (!liveSessionActive && !isSleeping && !isStandby) {
+                            // Speculative Pre-Warming from partial speech.
+                            val partialText = list.firstOrNull().orEmpty()
+                            if (partialText.isNotBlank() &&
+                                SpeculativeWarmer.onPartial(this@FloatingAssistantService, partialText) != null
+                            ) {
+                                setHudMode(HudMode.THINKING, "THINKING")
                             }
                         }
                     }
@@ -2401,6 +2626,7 @@ class FloatingAssistantService : Service() {
                 listenForWakeWord()
                 return
             }
+            playWakeChime()
             serviceScope.launch {
                 val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
                     this@FloatingAssistantService,
@@ -2431,6 +2657,7 @@ class FloatingAssistantService : Service() {
             listenForWakeWord()
             return
         }
+        playWakeChime()
         serviceScope.launch {
             val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
                 this@FloatingAssistantService,
@@ -2492,6 +2719,7 @@ class FloatingAssistantService : Service() {
         liveSessionActive = true
         liveConnected = false
         modelSpeaking = false
+        lastUserSpeechAt = System.currentTimeMillis()
         synchronized(turnPcmLock) { turnPcm.reset() }
         refreshNotification()
         syncMediaSessionWithPlayback()
@@ -2547,6 +2775,8 @@ class FloatingAssistantService : Service() {
                             } else {
                                 setHudMode(HudMode.LISTENING, "READY FOR NEXT COMMAND")
                             }
+                            // Warm Follow-Up Window: stay connected for 20 s, then close cleanly.
+                            scheduleWarmTimeout()
                         } else {
                             AIAvatar.setState("idle")
                             setHudMode(HudMode.HIDDEN)
@@ -2623,6 +2853,17 @@ class FloatingAssistantService : Service() {
                     if (CopilotDebate.isDebateCommand(text)) {
                         stopLiveSession()
                         serviceScope.launch { runDebate(text) }
+                        return@post
+                    }
+                    val undoPhrase = text.lowercase().trim().trim('.', '!', '?', ',')
+                    if (undoPhrase == "undo" || undoPhrase == "undo that" || undoPhrase == "undo last" ||
+                        undoPhrase == "revert" || undoPhrase == "wait revert" || undoPhrase == "wait, revert"
+                    ) {
+                        val msg = UndoStack.undoLast(this@FloatingAssistantService) ?: "Nothing to undo."
+                        if (!ConversationManager.isStealthModeOn(this@FloatingAssistantService)) {
+                            showLiveCard(msg)
+                            if (!AIAvatar.silentMode) AIAvatar.speak(msg, this@FloatingAssistantService)
+                        }
                         return@post
                     }
                     if (detectVoiceModeCommand(text) != null) {
@@ -2793,6 +3034,8 @@ class FloatingAssistantService : Service() {
         micJob = null
         liveClient?.disconnect()
         liveClient = null
+        warmTimeoutTask?.let { mainHandler.removeCallbacks(it) }
+        warmTimeoutTask = null
         playbackGeneration++
         playbackQueue.clear()
         playbackThread = null
@@ -2858,6 +3101,15 @@ class FloatingAssistantService : Service() {
                         audioTrack?.setVolume(0f)
                         continue
                     }
+                    // Jitter pre-buffer: wait up to ~45 ms for the next frame at utterance start.
+                    if (System.currentTimeMillis() - lastAudioWriteAt > 300L) {
+                        val extra = try {
+                            playbackQueue.poll(45L, TimeUnit.MILLISECONDS)
+                        } catch (ignored: InterruptedException) {
+                            null
+                        }
+                        if (extra != null) playbackQueue.offer(extra)
+                    }
                     val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
                     val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
                     hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
@@ -2869,6 +3121,7 @@ class FloatingAssistantService : Service() {
                     // Per-mode voice cap: STANDARD/AUTOPILOT 100%, STEALTH 30%, SILENT 0%.
                     audioTrack?.setVolume(voiceMode.voiceVolume)
                     audioTrack?.write(processed, 0, processed.size)
+                    lastAudioWriteAt = System.currentTimeMillis()
                 } catch (ignored: Exception) {
                 }
             }
@@ -2900,7 +3153,7 @@ class FloatingAssistantService : Service() {
             ).coerceAtLeast(3200)
             val recorder = try {
                 AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     MIC_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -2909,6 +3162,18 @@ class FloatingAssistantService : Service() {
             } catch (ignored: Exception) {
                 return@launch
             }
+            var echoCanceler: AcousticEchoCanceler? = null
+            var noiseSuppressor: NoiseSuppressor? = null
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                }
+            } catch (ignored: Exception) {
+            }
+            // Fixed reusable capture buffer: no per-chunk allocation on the mic thread.
             val buf = ByteArray(3200)
             try {
                 recorder.startRecording()
@@ -2918,13 +3183,32 @@ class FloatingAssistantService : Service() {
                         break
                     }
                     val read = recorder.read(buf, 0, buf.size)
-                    if (read > 0 && !modelSpeaking && !client.isToolRunning() && client.isConnected() && isActive) {
-                        val chunk = buf.copyOf(read)
-                        // Emotional Resonance: local acoustic cues (loudness + pitch proxy).
-                        EmotionalResonance.analyzeAudio(chunk)
-                        client.sendPcm16kChunk(chunk)
+                    if (read <= 0) continue
+                    val now = System.currentTimeMillis()
+                    val rms = computeCaptureRms(buf, read)
+                    val speech = rms > 0.045f
+                    if (speech) {
+                        lastUserSpeechAt = now
+                        // Full-duplex barge-in: about 200 ms of speech while Maple speaks.
+                        if (modelSpeaking) {
+                            if (bargeSpeechStart == 0L) bargeSpeechStart = now
+                            if (now - bargeSpeechStart >= 200L) {
+                                bargeSpeechStart = 0L
+                                bargeIn(client)
+                            }
+                        } else {
+                            bargeSpeechStart = 0L
+                        }
+                    } else {
+                        bargeSpeechStart = 0L
+                    }
+                    // Emotional Resonance: local acoustic cues (loudness + pitch proxy).
+                    EmotionalResonance.analyzeAudio(buf)
+                    val canSend = !modelSpeaking && !client.isToolRunning() && client.isConnected() && isActive
+                    if (canSend) {
+                        client.sendPcm16kChunk(buf, read)
                         synchronized(turnPcmLock) {
-                            turnPcm.write(chunk)
+                            turnPcm.write(buf, 0, read)
                             if (turnPcm.size() > 192000) {
                                 val all = turnPcm.toByteArray()
                                 turnPcm.reset()
@@ -2935,6 +3219,14 @@ class FloatingAssistantService : Service() {
                 }
             } catch (ignored: Exception) {
             } finally {
+                try {
+                    echoCanceler?.release()
+                } catch (ignored: Exception) {
+                }
+                try {
+                    noiseSuppressor?.release()
+                } catch (ignored: Exception) {
+                }
                 try {
                     recorder.stop()
                 } catch (ignored: Exception) {

@@ -1,12 +1,79 @@
 package com.example.myassistant
 
 import android.content.Context
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 
 object LocalCommandEngine {
 
     suspend fun tryExecuteLocally(context: Context, rawQuery: String): String? {
         val q = rawQuery.trim()
-        val lower = q.lowercase().trim('.', '!', '?')
+        val lower = q.lowercase().trim('.', '!', '?', ',')
+
+        // Undo / Rewind last action.
+        if (lower == "undo" || lower == "undo that" || lower == "undo last" ||
+            lower == "undo last action" || lower == "revert" || lower == "wait revert" ||
+            lower == "wait, revert"
+        ) {
+            return UndoStack.undoLast(context) ?: "Nothing to undo."
+        }
+
+        // Volume percent command (records old value for Undo).
+        Regex("(?i)^(?:set |change |turn )?volume (?:to )?(\\d{1,3})%?$").find(q)?.let { m ->
+            val pct = m.groupValues[1].toInt().coerceIn(0, 100)
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (am != null) {
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val oldPct = am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max
+                val target = (max * pct + 50) / 100
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target.coerceIn(0, max), 0)
+                UndoStack.push(context, UndoStack.Kind.VOLUME, oldPct.toString(), "volume to $oldPct%")
+                return "Volume set to $pct percent."
+            }
+        }
+
+        // Flashlight on / off (records previous state for Undo).
+        val flashOn = lower == "flashlight on" || lower == "torch on" ||
+            lower == "turn on flashlight" || lower == "turn on the flashlight" || lower == "ilaw on"
+        val flashOff = lower == "flashlight off" || lower == "torch off" ||
+            lower == "turn off flashlight" || lower == "turn off the flashlight" || lower == "ilaw off"
+        if (flashOn || flashOff) {
+            return try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                    ?: return "Flashlight is not available."
+                val id = cm.cameraIdList.firstOrNull { camId ->
+                    try {
+                        cm.getCameraCharacteristics(camId)
+                            .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                    } catch (ignored: Exception) {
+                        false
+                    }
+                } ?: return "No flashlight on this device."
+                cm.setTorchMode(id, flashOn)
+                UndoStack.push(
+                    context,
+                    UndoStack.Kind.TORCH,
+                    if (flashOn) "off" else "on",
+                    if (flashOn) "flashlight on" else "flashlight off"
+                )
+                if (flashOn) "Flashlight is on." else "Flashlight is off."
+            } catch (e: Exception) {
+                "Flashlight needs camera permission. Open Maple once to grant it."
+            }
+        }
+
+        // Timer command (local timer with cancel for Undo).
+        Regex("(?i)^(?:set )?(?:a )?timer (?:for )?(\\d{1,3})\\s*(second|seconds|sec|secs|minute|minutes|min|mins)$")
+            .find(q)?.let { m ->
+                val amount = m.groupValues[1].toInt().coerceIn(1, 999)
+                val isMin = m.groupValues[2].startsWith("m")
+                val unit = if (isMin) "minute" else "second"
+                val seconds = if (isMin) amount * 60 else amount
+                val id = ReflexTimer.setTimer(context, seconds, "$amount $unit")
+                UndoStack.push(context, UndoStack.Kind.TIMER, id, "timer $amount $unit")
+                return "Timer set for $amount ${if (amount == 1) unit else unit + "s"}."
+            }
 
         val routines = MemoryStore.getRoutines(context)
         if (routines.containsKey(lower)) {
@@ -71,7 +138,10 @@ object LocalCommandEngine {
             if (lower.startsWith(prefix) && lower.length > prefix.length) {
                 val fact = q.substring(prefix.length).trim()
                 MemoryStore.addFact(context, fact)
-                LongTermMemoryStore.upsert(context, "preferences", fact)
+                val item = LongTermMemoryStore.upsert(context, "preferences", fact)
+                if (item != null) {
+                    UndoStack.push(context, UndoStack.Kind.NOTE, item.id, "saved note")
+                }
                 return "Got it, I'll remember that."
             }
         }

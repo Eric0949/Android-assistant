@@ -305,9 +305,10 @@ class GeminiLiveClient(
         return true
     }
 
-    fun sendPcm16kChunk(pcmBytes: ByteArray) {
-        if (!connected || pcmBytes.isEmpty()) return
-        val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+    fun sendPcm16kChunk(pcmBytes: ByteArray, length: Int = pcmBytes.size) {
+        val len = length.coerceIn(0, pcmBytes.size)
+        if (!connected || len <= 0) return
+        val b64 = Base64.encodeToString(pcmBytes, 0, len, Base64.NO_WRAP)
         val msg = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
@@ -337,6 +338,22 @@ class GeminiLiveClient(
             )
         )
         scope.launch { sendTextFrame(msg.toString()) }
+    }
+
+    // Full-duplex barge-in: drop the current model turn and listen to the newest point.
+    fun interruptForBargeIn() {
+        if (!connected) return
+        synchronized(replyLock) { replyBuffer.setLength(0) }
+        synchronized(turnLock) {
+            pendingAudio.reset()
+            pendingText.setLength(0)
+            pendingToolCalls.clear()
+            turnDecided = false
+            turnOwnerRejected = false
+            ownerCheckInFlight = false
+        }
+        pauseFramesForAudio = false
+        sendClientText("User interrupted you. Drop what you were saying and answer only their newest point concisely.")
     }
 
     fun sendClientText(text: String) {
@@ -483,7 +500,7 @@ class GeminiLiveClient(
                 "HUD mode is STANDARD. Use normal voice volume and 1-2 short spoken sentences. "
         }
         val echoMemory = EchoMemoryGraph.buildPromptBlock(context)
-        val emotionRule = EmotionalResonance.promptDirective()
+        val emotionRule = EmotionalResonance.promptDirective() + SpeculativeWarmer.promptPrefix()
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
             modeRule + emotionRule + echoMemory +
