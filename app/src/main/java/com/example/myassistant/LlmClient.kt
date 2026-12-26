@@ -230,6 +230,7 @@ class LlmClient(
             if (upgrades.isNotBlank()) append(upgrades)
             if (Autopilot.isEnabled(context)) {
                 append("Autopilot mode is ON. Make a short plan of steps first, then run the tools one by one until the task is done. ")
+                append("The user does not need a wake word in autopilot mode. Listen and respond to spoken commands at any time, even while another app such as Lazada, Shopee, or Google Maps is open on screen. ")
                 append("The app itself asks the user for a spoken yes before any risky step (send, pay, delete, risky tap) and asks keep going after every ${Autopilot.STEPS_PER_CHECKPOINT} steps. ")
                 append("Do not ask for confirmation in words; the gate handles it. If a gate or checkpoint cancels a step, stop and tell the user. ")
                 append("Never type passwords, PINs, or card numbers. ")

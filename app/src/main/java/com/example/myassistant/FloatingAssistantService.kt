@@ -915,7 +915,10 @@ class FloatingAssistantService : Service() {
     private var wakePausedForMedia = false
     private val wakeMediaGuard = object : Runnable {
         override fun run() {
-            if (isRunning && !isDestroying) syncWakeWithMedia()
+            if (isRunning && !isDestroying) {
+                syncWakeWithMedia()
+                maybeStartAutopilotSession()
+            }
             mainHandler.postDelayed(this, 600L)
         }
     }
@@ -1550,6 +1553,16 @@ class FloatingAssistantService : Service() {
 
     // Speech recognition pauses video and music on many phones. Stop the wake-word
     // listener while media plays or a media app is open, then resume when it stops.
+    // Autopilot mode: start and keep the live session so Maple hears commands
+    // at any time, also while another app (Lazada, Shopee, Google Maps) is open.
+    private fun maybeStartAutopilotSession() {
+        if (!Autopilot.isEnabled(this)) return
+        if (isDestroying || isSleeping || isStandby || liveSessionActive) return
+        if (ConversationManager.isStealthModeOn(this)) return
+        if (!LlmClient.isOnline(this) || resolveGeminiApiKey().isBlank()) return
+        startLiveSession("")
+    }
+
     private fun syncWakeWithMedia() {
         if (isDestroying || liveSessionActive || isSleeping) return
         if (isMediaPlaying() || isMediaAppInForeground()) {
@@ -1565,6 +1578,13 @@ class FloatingAssistantService : Service() {
 
     private fun listenForWakeWord() {
         if (!isRunning || isDestroying || liveSessionActive || isSleeping) return
+        // Autopilot mode listens continuously. No wake word is needed.
+        if (Autopilot.isEnabled(this) && !isStandby &&
+            !ConversationManager.isStealthModeOn(this)
+        ) {
+            startLiveSession("")
+            return
+        }
         if (isMediaPlaying() || isMediaAppInForeground()) {
             syncWakeWithMedia()
             mainHandler.postDelayed({ listenForWakeWord() }, 1000L)

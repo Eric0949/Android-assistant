@@ -77,14 +77,18 @@ object VoiceProfileManager {
         val livenessNote: String
     )
 
+    data class VoiceProfileInfo(val id: String, val name: String, val pitchHz: Float)
+
     private data class EnrolledProfile(
+        val id: String,
+        val name: String,
         val embeddings: List<FloatArray>,
         val pitches: List<Float>,
         val pitchHz: Float
     )
 
     @Volatile
-    private var cachedProfile: EnrolledProfile? = null
+    private var cachedProfiles: List<EnrolledProfile>? = null
 
     // Settings & profile queries
 
@@ -122,13 +126,25 @@ object VoiceProfileManager {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getFloat(KEY_PITCH_HZ, 0f)
 
+    fun listVoiceProfiles(context: Context): List<VoiceProfileInfo> =
+        loadProfiles(context).map { p -> VoiceProfileInfo(p.id, p.name, p.pitchHz) }
+
     // Enrollment & verification
 
     suspend fun enrollOwnerVoice(
         context: Context,
         optionalPassphrase: String = "",
         onProgress: (EnrollmentUiState) -> Unit = {}
+    ): String = enrollVoice(context, "Owner", optionalPassphrase, onProgress)
+
+    // Enrolls one more person. A voice with the same name is replaced.
+    suspend fun enrollVoice(
+        context: Context,
+        voiceName: String,
+        optionalPassphrase: String = "",
+        onProgress: (EnrollmentUiState) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
+        val cleanName = voiceName.trim().ifEmpty { "Owner" }
         fun emit(
             phase: EnrollmentPhase,
             sampleIndex: Int,
@@ -217,34 +233,32 @@ object VoiceProfileManager {
             return@withContext msg
         }
 
-        val embeddingsJson = JSONArray()
-        val pitchesJson = JSONArray()
-        for (take in takes) {
-            embeddingsJson.put(JSONArray(take.embedding.map { it.toDouble() }))
-            pitchesJson.put(take.pitchHz.toDouble())
-        }
         val validPitches = takes.map { it.pitchHz }.filter { it > 40f }
         val meanPitch = if (validPitches.isEmpty()) 0f else validPitches.average().toFloat()
-        val payload = JSONObject()
-            .put("version", 3)
-            .put("pitchHz", meanPitch.toDouble())
-            .put("embeddings", embeddingsJson)
-            .put("pitches", pitchesJson)
-            .toString()
-
-        val saved = saveEncryptedProfile(context, payload, meanPitch)
+        val newProfile = EnrolledProfile(
+            id = profileIdFor(cleanName),
+            name = cleanName,
+            embeddings = takes.map { it.embedding },
+            pitches = takes.map { it.pitchHz },
+            pitchHz = meanPitch
+        )
+        val existing = loadProfiles(context)
+        val merged = existing.filter {
+            !it.name.equals(cleanName, ignoreCase = true) && it.id != newProfile.id
+        } + newProfile
+        val saved = saveEncryptedProfiles(context, merged)
         if (!saved) {
             val msg = "Failed to seal voiceprint inside Android Keystore."
             emit(EnrollmentPhase.FINISHED, takes.size, message = msg)
             return@withContext msg
         }
-        cachedProfile = null
+        cachedProfiles = null
 
         setVoiceLockEnabled(context, true)
         if (optionalPassphrase.isNotBlank()) {
             setTextDependentMode(context, true, optionalPassphrase)
         }
-        val doneMsg = "Voiceprint enrolled from ${takes.size} samples and encrypted in Android Keystore (${meanPitch.toInt()}Hz)."
+        val doneMsg = "Voiceprint for $cleanName enrolled from ${takes.size} samples and encrypted in Android Keystore (${meanPitch.toInt()}Hz). Registered voices: ${merged.size}."
         emit(EnrollmentPhase.FINISHED, takes.size, message = doneMsg)
         doneMsg
     }
@@ -267,13 +281,15 @@ object VoiceProfileManager {
         if (!isVoiceLockEnabled(context)) {
             return@withContext VerificationResult(true, 1f, true, "Voice lock disabled")
         }
-        val profile = loadProfile(context)
-            ?: return@withContext VerificationResult(
+        val profiles = loadProfiles(context)
+        if (profiles.isEmpty()) {
+            return@withContext VerificationResult(
                 false,
                 0f,
                 false,
                 "No enrolled voiceprint found in Keystore."
             )
+        }
         if (isTextDependentEnabled(context)) {
             val passReason = checkPassphrase(context, spokenTranscript)
             if (passReason != null) {
@@ -304,7 +320,7 @@ object VoiceProfileManager {
                 "Speech too quiet or noisy to verify."
             )
         }
-        compareWithProfile(profile, live)
+        compareWithProfiles(profiles, live)
     }
 
     fun verifyPcmSync(
@@ -315,8 +331,10 @@ object VoiceProfileManager {
         if (!isVoiceLockEnabled(context)) {
             return VerificationResult(true, 1f, true, "Voice lock disabled")
         }
-        val profile = loadProfile(context)
-            ?: return VerificationResult(false, 0f, false, "No enrolled voiceprint found in Keystore.")
+        val profiles = loadProfiles(context)
+        if (profiles.isEmpty()) {
+            return VerificationResult(false, 0f, false, "No enrolled voiceprint found in Keystore.")
+        }
         if (isTextDependentEnabled(context)) {
             val passReason = checkPassphrase(context, spokenTranscript)
             if (passReason != null) {
@@ -343,7 +361,7 @@ object VoiceProfileManager {
                 "Spoof/replay check failed: ${live.livenessNote}"
             )
         }
-        return compareWithProfile(profile, live)
+        return compareWithProfiles(profiles, live)
     }
 
     private fun checkPassphrase(context: Context, spokenTranscript: String): String? {
@@ -353,6 +371,19 @@ object VoiceProfileManager {
             return "Required security passphrase did not match."
         }
         return null
+    }
+
+    private fun compareWithProfiles(
+        profiles: List<EnrolledProfile>,
+        live: VoiceFeatures
+    ): VerificationResult {
+        var best: VerificationResult? = null
+        for (profile in profiles) {
+            val result = compareWithProfile(profile, live)
+            if (result.verified) return result
+            if (best == null || result.similarity > best.similarity) best = result
+        }
+        return best ?: VerificationResult(false, 0f, true, "No enrolled voiceprint found in Keystore.")
     }
 
     private fun compareWithProfile(
@@ -413,7 +444,7 @@ object VoiceProfileManager {
 
         val passed = similarity >= SIMILARITY_THRESHOLD && pitchOk
         val reason = if (passed) {
-            "Verified (${(similarity * 100).toInt()}%)"
+            "Verified as ${profile.name} (${(similarity * 100).toInt()}%)"
         } else if (!pitchOk) {
             "Speaker mismatch (pitch differs, ${(similarity * 100).toInt()}% match)"
         } else {
@@ -668,9 +699,32 @@ object VoiceProfileManager {
 
     // Keystore persistence
 
-    private fun loadProfile(context: Context): EnrolledProfile? {
-        cachedProfile?.let { return it }
-        val json = loadEncryptedProfile(context) ?: return null
+    private fun profileIdFor(name: String): String {
+        val base = name.trim().lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+        return "voice_" + base.ifEmpty { "user" }
+    }
+
+    private fun loadProfiles(context: Context): List<EnrolledProfile> {
+        cachedProfiles?.let { return it }
+        val json = loadEncryptedProfile(context) ?: return emptyList()
+        val out = ArrayList<EnrolledProfile>()
+        val list = json.optJSONArray("profiles")
+        if (list != null) {
+            for (k in 0 until list.length()) {
+                val obj = list.optJSONObject(k) ?: continue
+                val id = obj.optString("id").ifBlank { "voice_$k" }
+                val name = obj.optString("name").ifBlank { "Voice ${k + 1}" }
+                parseProfile(obj, id, name)?.let { out.add(it) }
+            }
+        } else {
+            // Older single-voice format is read as one profile named Owner.
+            parseProfile(json, "voice_owner", "Owner")?.let { out.add(it) }
+        }
+        cachedProfiles = out
+        return out
+    }
+
+    private fun parseProfile(json: JSONObject, id: String, name: String): EnrolledProfile? {
         val embeddings = ArrayList<FloatArray>()
         val list = json.optJSONArray("embeddings")
         if (list != null) {
@@ -692,13 +746,13 @@ object VoiceProfileManager {
         }
         val pitch = json.optDouble("pitchHz", 0.0).toFloat()
         if (pitches.isEmpty() && pitch > 0f) pitches.add(pitch)
-        val profile = EnrolledProfile(
+        return EnrolledProfile(
+            id = id,
+            name = name,
             embeddings = embeddings,
             pitches = pitches,
             pitchHz = if (pitch > 0f) pitch else pitches.maxOrNull() ?: 0f
         )
-        cachedProfile = profile
-        return profile
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey {
@@ -717,8 +771,30 @@ object VoiceProfileManager {
         return keyGen.generateKey()
     }
 
-    private fun saveEncryptedProfile(context: Context, jsonText: String, pitchHz: Float): Boolean {
+    private fun saveEncryptedProfiles(context: Context, profiles: List<EnrolledProfile>): Boolean {
         return try {
+            val profilesJson = JSONArray()
+            for (profile in profiles) {
+                val embeddingsJson = JSONArray()
+                for (emb in profile.embeddings) {
+                    embeddingsJson.put(JSONArray(emb.map { it.toDouble() }))
+                }
+                val pitchesJson = JSONArray()
+                for (pitch in profile.pitches) pitchesJson.put(pitch.toDouble())
+                profilesJson.put(
+                    JSONObject()
+                        .put("id", profile.id)
+                        .put("name", profile.name)
+                        .put("pitchHz", profile.pitchHz.toDouble())
+                        .put("embeddings", embeddingsJson)
+                        .put("pitches", pitchesJson)
+                )
+            }
+            val jsonText = JSONObject()
+                .put("version", 4)
+                .put("profiles", profilesJson)
+                .toString()
+            val pitchHz = profiles.firstOrNull()?.pitchHz ?: 0f
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey())
             val encrypted = cipher.doFinal(jsonText.toByteArray(Charsets.UTF_8))

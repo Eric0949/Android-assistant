@@ -205,6 +205,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var autoReplyEnabled by mutableStateOf(false)
     private var autopilotEnabled by mutableStateOf(false)
     private var enrolledPitchHz by mutableFloatStateOf(0f)
+    private var voiceProfileNames by mutableStateOf(emptyList<String>())
 
     private val capturePhotoLauncher =
         registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp ->
@@ -285,6 +286,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
         autopilotEnabled = Autopilot.isEnabled(this)
         enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this)
+        voiceProfileNames = VoiceProfileManager.listVoiceProfiles(this).map { it.name }
 
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -642,6 +644,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             autoReplyEnabled = autoReplyEnabled,
                             autopilotEnabled = autopilotEnabled,
                             enrolledPitchHz = enrolledPitchHz,
+                            voiceProfileNames = voiceProfileNames,
                             appCount = installedAppsList.size,
                             onEnrollVoice = {
                                 speechRecognizer?.cancel()
@@ -804,19 +807,22 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             state = voiceEnrollState,
                             result = voiceEnrollResult,
                             running = voiceEnrollRunning,
-                            onStart = {
+                            voiceNames = voiceProfileNames,
+                            onStart = { name ->
                                 if (!voiceEnrollRunning) {
                                     voiceEnrollRunning = true
                                     voiceEnrollResult = null
                                     lifecycleScope.launch {
-                                        val res = VoiceProfileManager.enrollOwnerVoice(
+                                        val res = VoiceProfileManager.enrollVoice(
                                             context = this@MainActivity,
+                                            voiceName = name,
                                             onProgress = { progress ->
                                                 runOnUiThread { voiceEnrollState = progress }
                                             }
                                         )
                                         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
                                         enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
+                                        voiceProfileNames = VoiceProfileManager.listVoiceProfiles(this@MainActivity).map { it.name }
                                         voiceEnrollRunning = false
                                         voiceEnrollResult = res
                                         appendAssistantMessage(res)
@@ -1726,11 +1732,13 @@ private fun VoiceEnrollDialog(
     state: VoiceProfileManager.EnrollmentUiState,
     result: String?,
     running: Boolean,
-    onStart: () -> Unit,
+    voiceNames: List<String>,
+    onStart: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val phase = state.phase
     val finished = result != null && !running
+    var voiceName by remember { mutableStateOf("") }
     val progress = if (state.durationMs > 0) {
         (state.elapsedMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
@@ -1743,6 +1751,26 @@ private fun VoiceEnrollDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (voiceNames.isNotEmpty() && !finished && phase == VoiceProfileManager.EnrollmentPhase.PREPARE) {
+                    Text(
+                        "Registered voices: ${voiceNames.joinToString(", ")}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                if (!running && phase == VoiceProfileManager.EnrollmentPhase.PREPARE) {
+                    OutlinedTextField(
+                        value = voiceName,
+                        onValueChange = { voiceName = it },
+                        label = { Text("Person name") },
+                        placeholder = { Text("Example: Ana") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "Type the name of the person who will speak. Use the same name again to update that voice.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 Text(
                     "Say this exact phrase for every sample:",
                     style = MaterialTheme.typography.labelLarge
@@ -1836,7 +1864,10 @@ private fun VoiceEnrollDialog(
             when {
                 finished -> TextButton(onClick = onDismiss) { Text("Close") }
                 !running && phase == VoiceProfileManager.EnrollmentPhase.PREPARE -> {
-                    Button(onClick = onStart) { Text("Start Enrollment") }
+                    Button(
+                        onClick = { onStart(voiceName.trim()) },
+                        enabled = voiceName.isNotBlank()
+                    ) { Text("Start Enrollment") }
                 }
                 else -> TextButton(onClick = {}, enabled = false) { Text("Recording...") }
             }
@@ -1861,6 +1892,7 @@ private fun ControlsDialog(
     autoReplyEnabled: Boolean,
     autopilotEnabled: Boolean,
     enrolledPitchHz: Float,
+    voiceProfileNames: List<String>,
     appCount: Int,
     onEnrollVoice: () -> Unit,
     onToggleVoiceLock: () -> Unit,
@@ -1905,7 +1937,14 @@ private fun ControlsDialog(
                     Text("HUD Theme & Style ($hudPalette / $hudDisplay)")
                 }
                 OutlinedButton(onClick = onEnrollVoice, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (enrolledPitchHz > 0f) "Re-enroll Voice (${enrolledPitchHz.toInt()}Hz)" else "Enroll Owner Voice (say it 5 times)")
+                    Text(
+                        when {
+                            voiceProfileNames.isNotEmpty() ->
+                                "Voice Biometrics (${voiceProfileNames.size}: ${voiceProfileNames.joinToString(", ")})"
+                            enrolledPitchHz > 0f -> "Add Voice (${enrolledPitchHz.toInt()}Hz)"
+                            else -> "Enroll Voice (say it 5 times)"
+                        }
+                    )
                 }
                 OutlinedButton(onClick = onToggleVoiceLock, modifier = Modifier.fillMaxWidth()) {
                     Text(if (voiceLockEnabled) "Voice Lock: ON" else "Voice Lock: OFF")
