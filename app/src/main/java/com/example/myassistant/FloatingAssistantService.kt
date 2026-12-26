@@ -940,6 +940,8 @@ class FloatingAssistantService : Service() {
         isDestroying = false
         isRunning = true
         activeInstance = this
+        // The service starts only when the user starts it, so clear the stop flag.
+        MaplePower.setStopped(this, false)
         isStandby = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
             .getBoolean(KEY_IS_STANDBY, false)
         continuousConversation = false
@@ -990,6 +992,8 @@ class FloatingAssistantService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                MaplePower.setStopped(this, true)
+                CommandCancel.requestCancel()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -997,12 +1001,26 @@ class FloatingAssistantService : Service() {
                 handleHeadsetKeyIntent(intent)
             }
             ACTION_TOGGLE_STANDBY -> {
-                if (isStandby) exitStandbyMode(startLiveNow = false) else enterStandbyMode()
+                if (MaplePower.isStopped(this)) {
+                    MaplePower.setStopped(this, false)
+                    isStandby = false
+                    isSleeping = false
+                    saveStandbyState(false)
+                    refreshNotification()
+                    mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+                } else if (isStandby) {
+                    exitStandbyMode(startLiveNow = false)
+                } else {
+                    enterStandbyMode()
+                }
             }
             ACTION_TOGGLE_SLEEP -> {
                 if (isSleeping) exitSleepMode(startLiveNow = false) else enterSleepMode()
             }
             ACTION_START_LIVE -> {
+                if (MaplePower.isStopped(this)) {
+                    MaplePower.setStopped(this, false)
+                }
                 if (liveSessionActive) {
                     enterStandbyMode()
                 } else {
@@ -1012,6 +1030,7 @@ class FloatingAssistantService : Service() {
                 }
             }
             ACTION_INCOMING_MESSAGE -> {
+                if (MaplePower.isStopped(this)) return START_NOT_STICKY
                 if (isSleeping || isStandby) return START_NOT_STICKY
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty().trim()
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty().trim()
@@ -1129,6 +1148,7 @@ class FloatingAssistantService : Service() {
     private fun refreshNotification() {
         val wakeWord = ConversationManager.getWakeWord(this)
         val status = when {
+            MaplePower.isStopped(this) -> "Stopped — tap Active to start"
             isSleeping -> "Sleeping — tap Wake in notification"
             isStandby -> "Silent mode — say $wakeWord to resume"
             continuousConversation -> "Continuous chat active (say quiet to silence)"
@@ -1426,6 +1446,27 @@ class FloatingAssistantService : Service() {
             phrases.any { lower.contains(it) }
     }
 
+    // Full stop: cancel running work, end live voice, and stop wake-word listening.
+    // Maple stays silent until the user starts it again or taps Active.
+    private fun stopEverything() {
+        MaplePower.setStopped(this, true)
+        CommandCancel.requestCancel()
+        isStandby = false
+        isSleeping = false
+        continuousConversation = false
+        returnToStandbyAfterTurn = false
+        saveStandbyState(false)
+        releaseSpeechRecognizer()
+        if (liveSessionActive) {
+            stopLiveSession(unexpectedClose = false)
+        }
+        micJob?.cancel()
+        micJob = null
+        AIAvatar.setState("idle")
+        setHudMode(HudMode.HIDDEN)
+        refreshNotification()
+    }
+
     private fun enterStandbyMode() {
         isStandby = true
         isSleeping = false
@@ -1562,6 +1603,7 @@ class FloatingAssistantService : Service() {
     // Autopilot mode: start and keep the live session so Maple hears commands
     // at any time, also while another app (Lazada, Shopee, Google Maps) is open.
     private fun maybeStartAutopilotSession() {
+        if (MaplePower.isStopped(this)) return
         if (!Autopilot.isEnabled(this)) return
         if (isDestroying || isSleeping || isStandby || liveSessionActive) return
         if (ConversationManager.isStealthModeOn(this)) return
@@ -1570,6 +1612,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun syncWakeWithMedia() {
+        if (MaplePower.isStopped(this)) return
         if (isDestroying || liveSessionActive || isSleeping) return
         if (isMediaPlaying() || isMediaAppInForeground()) {
             if (!wakePausedForMedia) {
@@ -1583,6 +1626,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun listenForWakeWord() {
+        if (MaplePower.isStopped(this)) return
         if (!isRunning || isDestroying || liveSessionActive || isSleeping) return
         // Autopilot mode listens continuously. No wake word is needed.
         if (Autopilot.isEnabled(this) && !isStandby &&
@@ -1664,6 +1708,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun handleWakeCandidates(candidates: List<String>) {
+        if (MaplePower.isStopped(this)) return
         if (isDestroying || liveSessionActive) return
         if (candidates.isEmpty()) {
             listenForWakeWord()
@@ -1792,6 +1837,7 @@ class FloatingAssistantService : Service() {
     // --- Live Session & Audio ---
 
     private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
+        if (MaplePower.isStopped(this)) return
         if (isDestroying || liveSessionActive) return
         val stealthNow = stealth || ConversationManager.isStealthModeOn(this)
         isSleeping = false
@@ -1873,8 +1919,7 @@ class FloatingAssistantService : Service() {
                 } else if (isSleepCommand(text)) {
                     mainHandler.post { enterSleepMode() }
                 } else if (ConversationManager.isStopPhrase(text)) {
-                    CommandCancel.requestCancel()
-                    mainHandler.post { enterStandbyMode() }
+                    mainHandler.post { stopEverything() }
                 } else if (liveSessionActive) {
                     if (liveClient?.isStealthTurn() == true) {
                         setHudMode(HudMode.STEALTH)
@@ -1927,8 +1972,7 @@ class FloatingAssistantService : Service() {
                 }
             },
             onUserCancel = {
-                CommandCancel.requestCancel()
-                mainHandler.post { enterStandbyMode() }
+                mainHandler.post { stopEverything() }
             }
         )
         liveClient = client

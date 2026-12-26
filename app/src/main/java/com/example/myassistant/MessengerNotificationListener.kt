@@ -27,6 +27,8 @@ class MessengerNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        // Maple is stopped: do not read messages or start the service.
+        if (MaplePower.isStopped(this)) return
         val pkg = sbn?.packageName ?: return
         val appName = resolveChatAppName(pkg) ?: return
         if (sbn.isOngoing) return
