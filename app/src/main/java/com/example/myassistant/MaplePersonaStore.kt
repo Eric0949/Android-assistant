@@ -774,7 +774,8 @@ object MaplePersonaStore {
     private fun paletteFor(state: AvatarState, isSpeaking: Boolean): Palette = when (AIAvatar.hudMode) {
         MapleHudMode.STEALTH -> PAL_STEALTH
         MapleHudMode.SILENT -> PAL_SILENT
-        MapleHudMode.AUTOPILOT -> PAL_AUTOPILOT
+        // STANDARD and AUTOPILOT keep the classic white/cyan Data Mesh;
+        // AUTOPILOT adds cyan/gold uniform details on top.
         else -> when {
             state == AvatarState.THINKING -> PAL_THINKING
             state == AvatarState.LISTENING -> PAL_LISTENING
@@ -1701,26 +1702,24 @@ object MaplePersonaStore {
         phase: Float,
         compactBubble: Boolean
     ) {
+        // Small muted-mic icon at the collar: ring + diagonal slash, subtle pulse.
         val p = FloatArray(3)
-        projectHeadPoint(0f, -1.32f, 0.12f, cam, p)
+        projectHeadPoint(0f, -1.34f, 0.16f, cam, p)
         val pulse = 0.5f + 0.5f * sin((phase * 1.6f).toDouble()).toFloat()
         val cx = p[0]
-        val cy = p[1] + (if (compactBubble) -scale * 0.010f else scale * 0.015f)
-        val rx = scale * (if (compactBubble) 0.060f else 0.098f) * (1f + pulse * 0.10f)
-        val ry = rx * 0.34f
+        val cy = p[1]
+        val r = scale * (if (compactBubble) 0.055f else 0.080f)
+        val alpha = (140 + pulse * 95).toInt().coerceIn(0, 255)
         ringPaint.pathEffect = null
-        ringPaint.strokeWidth = (scale * 0.0055f).coerceAtLeast(1.2f)
-        ringPaint.color = Color.argb((70 + pulse * 110).toInt().coerceIn(0, 255), 158, 198, 232)
-        tmpRect.set(cx - rx, cy - ry, cx + rx, cy + ry)
-        canvas.drawOval(tmpRect, ringPaint)
-        ringPaint.color = Color.argb((36 + pulse * 66).toInt().coerceIn(0, 255), 220, 236, 250)
-        tmpRect.set(cx - rx * 1.36f, cy - ry * 1.56f, cx + rx * 1.36f, cy + ry * 1.56f)
-        canvas.drawOval(tmpRect, ringPaint)
-        // Small mute bar inside the halo.
-        ringPaint.strokeWidth = (scale * 0.0048f).coerceAtLeast(1.1f)
-        ringPaint.color = Color.argb((150 + pulse * 80).toInt().coerceIn(0, 255), 230, 242, 255)
-        val barW = rx * 0.42f
-        canvas.drawLine(cx - barW, cy, cx + barW, cy, ringPaint)
+        ringPaint.strokeWidth = (scale * 0.0048f).coerceAtLeast(1.2f)
+        ringPaint.color = Color.argb(alpha, 214, 232, 250)
+        canvas.drawCircle(cx, cy, r, ringPaint)
+        val s = r * 0.72f
+        canvas.drawLine(cx - s, cy - s, cx + s, cy + s, ringPaint)
+        // Soft outer halo pulse.
+        ringPaint.strokeWidth = (scale * 0.0036f).coerceAtLeast(1.0f)
+        ringPaint.color = Color.argb((40 + pulse * 60).toInt().coerceIn(0, 255), 158, 198, 232)
+        canvas.drawCircle(cx, cy, r * (1.35f + pulse * 0.12f), ringPaint)
     }
 
     // STEALTH mode: obsidian-emerald Shinobi Data Mesh.
@@ -1740,56 +1739,47 @@ object MaplePersonaStore {
         val tealSoft = rgb(pal.accent, 170)
         val rim = rgb(pal.rim, 235)
 
-        // Shinobi hood cowl: side panels framing the face.
+        // Shinobi hood cowl: teal outline framing the head, with the mesh visible inside.
+        val hoodPts = arrayOf(
+            floatArrayOf(-0.90f, 0.06f),
+            floatArrayOf(-0.80f, 0.62f),
+            floatArrayOf(-0.54f, 1.02f),
+            floatArrayOf(-0.24f, 1.22f),
+            floatArrayOf(0.00f, 1.28f),
+            floatArrayOf(0.24f, 1.22f),
+            floatArrayOf(0.54f, 1.02f),
+            floatArrayOf(0.80f, 0.62f),
+            floatArrayOf(0.90f, 0.06f),
+            floatArrayOf(0.84f, -0.58f),
+            floatArrayOf(0.62f, -0.94f)
+        )
+        tmpPath.reset()
+        for (i in hoodPts.indices) {
+            val x = hoodPts[i][0]
+            projectHeadPoint(x, hoodPts[i][1], headZ(x) * 0.92f - 0.05f, cam, p)
+            if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
+        }
+        // Draw only the outer cowl arc (from right jaw over the crown to the left jaw).
+        wirePaint.strokeWidth = (scale * 0.008f).coerceAtLeast(1.6f)
+        wirePaint.color = rgb(pal.accent, 230)
+        canvas.drawPath(tmpPath, wirePaint)
+        wirePaint.strokeWidth = (scale * 0.0030f).coerceAtLeast(0.9f)
+        wirePaint.color = rim
+        canvas.drawPath(tmpPath, wirePaint)
+        // Thin inner cowl fold line on both sides.
         for (side in floatArrayOf(-1f, 1f)) {
-            val pts = arrayOf(
-                floatArrayOf(0.54f, 1.06f, 0.10f),
-                floatArrayOf(0.86f, 0.56f, 0.02f),
-                floatArrayOf(0.92f, -0.12f, 0.00f),
-                floatArrayOf(0.78f, -0.78f, 0.10f),
-                floatArrayOf(0.50f, -0.98f, 0.22f),
-                floatArrayOf(0.54f, -0.20f, 0.26f),
-                floatArrayOf(0.50f, 0.46f, 0.24f)
-            )
             tmpPath.reset()
-            for (i in pts.indices) {
-                projectHeadPoint(side * pts[i][0], pts[i][1], pts[i][2], cam, p)
-                if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
-            }
-            tmpPath.close()
-            fillPaint.color = obsidian
-            canvas.drawPath(tmpPath, fillPaint)
-            wirePaint.strokeWidth = (scale * 0.0050f).coerceAtLeast(1.3f)
-            wirePaint.color = rim
-            canvas.drawPath(tmpPath, wirePaint)
-            // Inner cowl fold.
-            tmpPath.reset()
-            projectHeadPoint(side * 0.62f, 0.86f, 0.12f, cam, p); tmpPath.moveTo(p[0], p[1])
-            projectHeadPoint(side * 0.78f, 0.30f, 0.05f, cam, p); tmpPath.lineTo(p[0], p[1])
-            projectHeadPoint(side * 0.66f, -0.42f, 0.14f, cam, p); tmpPath.lineTo(p[0], p[1])
+            projectHeadPoint(side * 0.70f, 0.86f, headZ(0.70f) * 0.92f - 0.03f, cam, p); tmpPath.moveTo(p[0], p[1])
+            projectHeadPoint(side * 0.86f, 0.34f, headZ(0.86f) * 0.92f - 0.05f, cam, p); tmpPath.lineTo(p[0], p[1])
+            projectHeadPoint(side * 0.76f, -0.36f, headZ(0.76f) * 0.92f - 0.04f, cam, p); tmpPath.lineTo(p[0], p[1])
             wirePaint.strokeWidth = (scale * 0.0024f).coerceAtLeast(0.9f)
             wirePaint.color = tealSoft
             canvas.drawPath(tmpPath, wirePaint)
         }
-        // Hood top ridge across the crown.
-        tmpPath.reset()
-        for (i in 0..steps) {
-            val t = i.toFloat() / steps * 2f - 1f
-            val x = t * 0.72f
-            val yUp = 1.10f - 0.28f * t * t
-            projectHeadPoint(x, yUp, headZ(x) - 0.04f, cam, p)
-            if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
-        }
-        wirePaint.strokeWidth = (scale * 0.012f).coerceAtLeast(2.0f)
-        wirePaint.color = obsidian
-        canvas.drawPath(tmpPath, wirePaint)
-        wirePaint.strokeWidth = (scale * 0.005f).coerceAtLeast(1.3f)
-        wirePaint.color = rim
-        canvas.drawPath(tmpPath, wirePaint)
 
         // Forehead hitai-ate headband.
-        val bandTop = 0.74f
-        val bandBot = 0.52f
+        val bandTop = 0.68f
+        val bandBot = 0.50f
         val topPts = Array(steps + 1) { i ->
             val t = i.toFloat() / steps * 2f - 1f
             val x = t * 0.70f
@@ -1828,8 +1818,8 @@ object MaplePersonaStore {
         // Metal plate with diamond at the center of the headband.
         val plateL = FloatArray(3)
         val plateR = FloatArray(3)
-        projectHeadPoint(-0.26f, bandTop - 0.01f, headZ(0.26f) + 0.02f, cam, plateL)
-        projectHeadPoint(0.26f, bandBot + 0.01f, headZ(0.26f) + 0.02f, cam, plateR)
+        projectHeadPoint(-0.22f, bandTop - 0.01f, headZ(0.22f) + 0.02f, cam, plateL)
+        projectHeadPoint(0.22f, bandBot + 0.01f, headZ(0.22f) + 0.02f, cam, plateR)
         tmpRect.set(
             minOf(plateL[0], plateR[0]),
             minOf(plateL[1], plateR[1]),
@@ -1842,7 +1832,7 @@ object MaplePersonaStore {
         wirePaint.color = Color.argb(240, 12, 32, 30)
         canvas.drawRoundRect(tmpRect, scale * 0.004f, scale * 0.004f, wirePaint)
         val plateCy = (bandTop + bandBot) * 0.5f
-        val dS = 0.085f
+        val dS = 0.065f
         tmpPath.reset()
         projectHeadPoint(0f, plateCy + dS, headZ(0f) + 0.03f, cam, p); tmpPath.moveTo(p[0], p[1])
         projectHeadPoint(dS, plateCy, headZ(dS) + 0.03f, cam, p); tmpPath.lineTo(p[0], p[1])
@@ -1855,27 +1845,27 @@ object MaplePersonaStore {
         wirePaint.color = teal
         canvas.drawPath(tmpPath, wirePaint)
 
-        // Animated waving ribbons (long tails on the full HUD).
+        // Animated waving ribbons on the right side (long tails on the full HUD).
         val knot = FloatArray(3)
-        projectHeadPoint(-0.70f, 0.60f, headZ(0.68f) + 0.04f, cam, knot)
-        val ribbonLen = scale * (if (compactBubble) 0.14f else 0.36f)
+        projectHeadPoint(0.70f, 0.56f, headZ(0.68f) + 0.02f, cam, knot)
+        val ribbonLen = scale * (if (compactBubble) 0.16f else 0.42f)
         for (k in 0 until 2) {
             val phaseOff = k * 1.7f
             val wave = sin((phase * 2.4f + phaseOff).toDouble()).toFloat()
             val wave2 = sin((phase * 2.4f + phaseOff + 1.3f).toDouble()).toFloat()
-            val p1x = knot[0] - ribbonLen * 0.45f
-            val p1y = knot[1] + ribbonLen * (0.16f + k * 0.20f) + wave * ribbonLen * 0.12f
-            val p2x = knot[0] - ribbonLen * (0.85f + k * 0.10f)
-            val p2y = knot[1] + ribbonLen * (0.58f + k * 0.28f) + wave2 * ribbonLen * 0.16f
-            val p3x = knot[0] - ribbonLen * (1.05f + k * 0.16f)
-            val p3y = knot[1] + ribbonLen * (0.98f + k * 0.44f) + wave * ribbonLen * 0.18f
+            val p1x = knot[0] + ribbonLen * 0.45f
+            val p1y = knot[1] + ribbonLen * (0.10f + k * 0.18f) + wave * ribbonLen * 0.10f
+            val p2x = knot[0] + ribbonLen * (0.85f + k * 0.10f)
+            val p2y = knot[1] + ribbonLen * (0.50f + k * 0.26f) + wave2 * ribbonLen * 0.14f
+            val p3x = knot[0] + ribbonLen * (1.15f + k * 0.16f)
+            val p3y = knot[1] + ribbonLen * (0.88f + k * 0.42f) + wave * ribbonLen * 0.16f
             tmpPath.reset()
             tmpPath.moveTo(knot[0], knot[1])
             tmpPath.cubicTo(p1x, p1y, p2x, p2y, p3x, p3y)
-            wirePaint.strokeWidth = (scale * 0.011f).coerceAtLeast(1.6f)
+            wirePaint.strokeWidth = (scale * 0.0085f).coerceAtLeast(1.5f)
             wirePaint.color = rgb(pal.accent, 235)
             canvas.drawPath(tmpPath, wirePaint)
-            wirePaint.strokeWidth = (scale * 0.0038f).coerceAtLeast(0.9f)
+            wirePaint.strokeWidth = (scale * 0.0028f).coerceAtLeast(0.9f)
             wirePaint.color = rim
             canvas.drawPath(tmpPath, wirePaint)
         }
@@ -1906,37 +1896,16 @@ object MaplePersonaStore {
         wirePaint.color = rim
         canvas.drawPath(tmpPath, wirePaint)
 
-        // Horizontal mesh seams.
-        for (row in 1..3) {
-            val f = row / 4f
-            val yUp = lerp(maskTop, maskBot, f)
-            val w = lerp(0.70f, 0.50f, f)
+        // Chevron seam pleats across the mask.
+        for (pleat in 0 until 2) {
+            val rowY = lerp(maskTop - 0.22f, maskBot + 0.24f, pleat.toFloat())
+            val rowW = if (pleat == 0) 0.60f else 0.44f
             tmpPath.reset()
-            for (i in 0..12) {
-                val t = i.toFloat() / 12f * 2f - 1f
-                val x = t * w
-                projectHeadPoint(x, yUp, headZ(x) + 0.012f, cam, p)
-                if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
-            }
-            wirePaint.strokeWidth = (scale * 0.0018f).coerceAtLeast(0.8f)
-            wirePaint.color = rgb(pal.accent, 140)
-            canvas.drawPath(tmpPath, wirePaint)
-        }
-        // Vertical seam pleats down the mask.
-        for (pleat in -3..3) {
-            if (pleat == 0) continue
-            val f = pleat / 4f
-            tmpPath.reset()
-            for (i in 0..10) {
-                val t = i / 10f
-                val yUp = lerp(maskTop - 0.03f, maskBot + 0.04f, t)
-                val w = lerp(0.66f, 0.44f, t)
-                val x = f * w
-                projectHeadPoint(x, yUp, headZ(x) + 0.014f, cam, p)
-                if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
-            }
-            wirePaint.strokeWidth = (scale * 0.0020f).coerceAtLeast(0.85f)
-            wirePaint.color = rgb(pal.accent, 175)
+            projectHeadPoint(-rowW, rowY + 0.06f, headZ(rowW) + 0.014f, cam, p); tmpPath.moveTo(p[0], p[1])
+            projectHeadPoint(0f, rowY - 0.08f, headZ(0f) + 0.016f, cam, p); tmpPath.lineTo(p[0], p[1])
+            projectHeadPoint(rowW, rowY + 0.06f, headZ(rowW) + 0.014f, cam, p); tmpPath.lineTo(p[0], p[1])
+            wirePaint.strokeWidth = (scale * 0.0022f).coerceAtLeast(0.9f)
+            wirePaint.color = rgb(pal.accent, 190)
             canvas.drawPath(tmpPath, wirePaint)
         }
     }
@@ -1976,26 +1945,25 @@ object MaplePersonaStore {
             if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
         }
         tmpPath.close()
-        fillPaint.color = shellDark
+        fillPaint.color = Color.argb(24, 8, 22, 36)
         canvas.drawPath(tmpPath, fillPaint)
-        wirePaint.strokeWidth = (scale * 0.0054f).coerceAtLeast(1.4f)
+        wirePaint.strokeWidth = (scale * 0.0060f).coerceAtLeast(1.5f)
         wirePaint.color = cyan
         canvas.drawPath(tmpPath, wirePaint)
 
-        // Gold crest rib running over the dome.
+        // Gold crest arc across the crown of the dome.
         tmpPath.reset()
-        for (i in 0..10) {
-            val t = i / 10f
-            val yUp = lerp(0.66f, 1.34f, sin((t * PI * 0.5).toDouble()).toFloat())
-            val upFrac = ((yUp - 0.66f) / (1.34f - 0.66f)).coerceIn(0f, 1f)
-            val z = headZ(0f) * 0.90f - 0.02f + (1f - upFrac) * 0.04f
-            projectHeadPoint(0f, yUp, z, cam, p)
+        for (i in 0..12) {
+            val t = i.toFloat() / 12f * 2f - 1f
+            val x = t * 0.58f
+            val yUp = 1.32f - 0.46f * t * t
+            projectHeadPoint(x, yUp, headZ(x) * 0.90f - 0.03f, cam, p)
             if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
         }
-        wirePaint.strokeWidth = (scale * 0.014f).coerceAtLeast(2.2f)
+        wirePaint.strokeWidth = (scale * 0.009f).coerceAtLeast(1.8f)
         wirePaint.color = gold
         canvas.drawPath(tmpPath, wirePaint)
-        wirePaint.strokeWidth = (scale * 0.004f).coerceAtLeast(1.0f)
+        wirePaint.strokeWidth = (scale * 0.0030f).coerceAtLeast(0.9f)
         wirePaint.color = Color.argb(245, 255, 244, 205)
         canvas.drawPath(tmpPath, wirePaint)
 
@@ -2007,11 +1975,11 @@ object MaplePersonaStore {
             tmpRect.set(ear[0] - r, ear[1] - r * 1.25f, ear[0] + r, ear[1] + r * 1.25f)
             fillPaint.color = Color.argb(228, 8, 22, 36)
             canvas.drawRoundRect(tmpRect, r * 0.62f, r * 0.62f, fillPaint)
-            wirePaint.strokeWidth = (scale * 0.006f).coerceAtLeast(1.3f)
-            wirePaint.color = cyan
+            wirePaint.strokeWidth = (scale * 0.007f).coerceAtLeast(1.4f)
+            wirePaint.color = gold
             canvas.drawRoundRect(tmpRect, r * 0.62f, r * 0.62f, wirePaint)
-            fillPaint.color = Color.argb(175, 255, 214, 122)
-            canvas.drawCircle(ear[0], ear[1], r * 0.34f, fillPaint)
+            fillPaint.color = Color.argb(190, 255, 214, 122)
+            canvas.drawCircle(ear[0], ear[1], r * 0.16f, fillPaint)
         }
 
         // Translucent swept HUD visor with animated scanline.
@@ -2029,31 +1997,43 @@ object MaplePersonaStore {
             projectHeadPoint(x, visorBot + abs(t) * 0.04f, headZ(x) + 0.06f, cam, p)
             floatArrayOf(p[0], p[1])
         }
-        tmpPath.reset()
-        tmpPath.moveTo(visorTopPts[0][0], visorTopPts[0][1])
-        for (i in 1..steps) tmpPath.lineTo(visorTopPts[i][0], visorTopPts[i][1])
-        for (i in steps downTo 0) tmpPath.lineTo(visorBotPts[i][0], visorBotPts[i][1])
-        tmpPath.close()
-        fillPaint.color = Color.argb(74, 92, 225, 255)
-        canvas.drawPath(tmpPath, fillPaint)
-        wirePaint.strokeWidth = (scale * 0.0044f).coerceAtLeast(1.2f)
-        wirePaint.color = Color.argb(240, 140, 236, 255)
-        canvas.drawPath(tmpPath, wirePaint)
+        clipPath.reset()
+        clipPath.moveTo(visorTopPts[0][0], visorTopPts[0][1])
+        for (i in 1..steps) clipPath.lineTo(visorTopPts[i][0], visorTopPts[i][1])
+        for (i in steps downTo 0) clipPath.lineTo(visorBotPts[i][0], visorBotPts[i][1])
+        clipPath.close()
+        fillPaint.color = Color.argb(218, 188, 240, 255)
+        canvas.drawPath(clipPath, fillPaint)
+        canvas.save()
+        canvas.clipPath(clipPath)
         val scanT = ((phase * 0.65f) % 1f + 1f) % 1f
         val scanY = lerp(visorTop, visorBot, scanT)
         tmpPath.reset()
         for (i in 0..steps) {
             val t = i.toFloat() / steps * 2f - 1f
-            val x = t * 0.64f
+            val x = t * 0.70f
             projectHeadPoint(x, scanY, headZ(x) + 0.062f, cam, p)
             if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
         }
-        wirePaint.strokeWidth = (scale * 0.0055f).coerceAtLeast(1.2f)
-        wirePaint.color = Color.argb(215, 235, 252, 255)
+        wirePaint.strokeWidth = (scale * 0.024f).coerceAtLeast(3.0f)
+        wirePaint.color = Color.argb(80, 255, 255, 255)
         canvas.drawPath(tmpPath, wirePaint)
-        wirePaint.strokeWidth = (scale * 0.016f).coerceAtLeast(2.6f)
-        wirePaint.color = Color.argb(60, 92, 225, 255)
+        wirePaint.strokeWidth = (scale * 0.007f).coerceAtLeast(1.3f)
+        wirePaint.color = Color.argb(235, 255, 255, 255)
         canvas.drawPath(tmpPath, wirePaint)
+        canvas.restore()
+        wirePaint.strokeWidth = (scale * 0.0046f).coerceAtLeast(1.2f)
+        wirePaint.color = Color.argb(245, 200, 244, 255)
+        canvas.drawPath(clipPath, wirePaint)
+        // Gold end caps on the visor.
+        wirePaint.strokeWidth = (scale * 0.0055f).coerceAtLeast(1.3f)
+        wirePaint.color = gold
+        for (side in floatArrayOf(-1f, 1f)) {
+            projectHeadPoint(side * 0.68f, visorTop - 0.02f, headZ(0.68f) + 0.055f, cam, p)
+            val x1 = p[0]; val y1 = p[1]
+            projectHeadPoint(side * 0.62f, visorBot + 0.02f, headZ(0.62f) + 0.06f, cam, p)
+            canvas.drawLine(x1, y1, p[0], p[1], wirePaint)
+        }
 
         // Boom mic (brightens when talking).
         val earR = FloatArray(3)
@@ -2066,10 +2046,10 @@ object MaplePersonaStore {
         tmpPath.moveTo(earR[0], earR[1])
         tmpPath.quadTo(micCtrl[0], micCtrl[1], micTip[0], micTip[1])
         wirePaint.strokeWidth = (scale * 0.009f).coerceAtLeast(1.5f)
-        wirePaint.color = Color.argb(225, 20, 48, 72)
+        wirePaint.color = Color.argb(225, 74, 52, 12)
         canvas.drawPath(tmpPath, wirePaint)
-        wirePaint.strokeWidth = (scale * 0.0036f).coerceAtLeast(0.9f)
-        wirePaint.color = cyan
+        wirePaint.strokeWidth = (scale * 0.0044f).coerceAtLeast(1.1f)
+        wirePaint.color = gold
         canvas.drawPath(tmpPath, wirePaint)
         val talkClamped = talk.coerceIn(0f, 1f)
         val glowR = scale * (0.052f + talkClamped * 0.014f)
@@ -2104,10 +2084,10 @@ object MaplePersonaStore {
         tmpPath.lineTo(vBottom[0], vBottom[1])
         tmpPath.lineTo(vRight[0], vRight[1])
         wirePaint.strokeWidth = (scale * 0.012f).coerceAtLeast(2.0f)
-        wirePaint.color = Color.argb(225, 10, 28, 46)
+        wirePaint.color = Color.argb(225, 62, 44, 10)
         canvas.drawPath(tmpPath, wirePaint)
-        wirePaint.strokeWidth = (scale * 0.0044f).coerceAtLeast(1.1f)
-        wirePaint.color = cyan
+        wirePaint.strokeWidth = (scale * 0.0048f).coerceAtLeast(1.2f)
+        wirePaint.color = gold
         canvas.drawPath(tmpPath, wirePaint)
         tmpPath.reset()
         projectHeadPoint(-0.44f, -1.16f, 0.30f, cam, p); tmpPath.moveTo(p[0], p[1])
@@ -2130,23 +2110,19 @@ object MaplePersonaStore {
             canvas.drawLine(p[0] - scale * 0.014f, p[1], p[0] + scale * 0.014f, p[1], wirePaint)
         }
 
-        // Shoulder epaulets with 3 rank bars.
+        // Shoulder epaulets: 3 gold rank bars on each shoulder slope.
+        val q = FloatArray(3)
+        wirePaint.strokeWidth = (scale * 0.0050f).coerceAtLeast(1.2f)
+        wirePaint.color = gold
         for (side in floatArrayOf(-1f, 1f)) {
-            val sh = FloatArray(3)
-            projectHeadPoint(side * 1.20f, -1.62f, 0.04f, cam, sh)
-            val w = scale * 0.19f
-            val h = scale * 0.058f
-            tmpRect.set(sh[0] - w, sh[1] - h, sh[0] + w, sh[1] + h)
-            fillPaint.color = Color.argb(210, 8, 24, 40)
-            canvas.drawRoundRect(tmpRect, h * 0.6f, h * 0.6f, fillPaint)
-            wirePaint.strokeWidth = (scale * 0.0040f).coerceAtLeast(1.1f)
-            wirePaint.color = cyan
-            canvas.drawRoundRect(tmpRect, h * 0.6f, h * 0.6f, wirePaint)
-            wirePaint.strokeWidth = (scale * 0.0058f).coerceAtLeast(1.3f)
-            wirePaint.color = gold
-            for (bar in -1..1) {
-                val bx = sh[0] + bar * w * 0.42f
-                canvas.drawLine(bx, sh[1] - h * 0.55f, bx, sh[1] + h * 0.55f, wirePaint)
+            for (bar in 0 until 3) {
+                val baseX = side * (1.02f + bar * 0.20f)
+                val yTop = -1.44f - bar * 0.10f
+                projectHeadPoint(baseX, yTop, 0.10f, cam, p)
+                val x1 = p[0]
+                val y1 = p[1]
+                projectHeadPoint(baseX + side * 0.24f, yTop - 0.11f, 0.10f, cam, q)
+                canvas.drawLine(x1, y1, q[0], q[1], wirePaint)
             }
         }
 
