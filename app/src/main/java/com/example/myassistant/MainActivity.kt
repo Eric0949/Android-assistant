@@ -1,6 +1,7 @@
 package com.example.myassistant
 
 import android.Manifest
+import android.app.AlertDialog as AndroidAlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,6 +17,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.widget.EditText
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -934,6 +936,35 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val currentPhoto = attachedPhoto ?: RichMediaHelper.pendingPhotoBitmap
         lifecycleScope.launch {
             Autopilot.startTask()
+            EmotionalResonance.analyzeText(command)
+            // Shadow Mode / Co-Pilot Debate: two voices plus one verdict.
+            if (CopilotDebate.isDebateCommand(command)) {
+                ChatUiBridge.updateStatus("Debating...")
+                val script = CopilotDebate.buildScript(
+                    this@MainActivity,
+                    CopilotDebate.extractSubject(command)
+                )
+                isGenerating = false
+                ChatUiBridge.updateStatus("")
+                appendAssistantMessage(script.fullText, silent = stealth)
+                if (!stealth) CopilotDebate.speakScript(this@MainActivity, script)
+                return@launch
+            }
+            // Dual-Brain: Reflex Brain handles local actions and quick facts at once.
+            val wantsMedia = RichMediaHelper.isImageGenerationPrompt(command) ||
+                RichMediaHelper.isVideoGenerationPrompt(command)
+            if (!wantsMedia && currentPhoto == null) {
+                val reflexReply = DualBrainRouter.tryReflex(this@MainActivity, command)
+                if (reflexReply != null) {
+                    isGenerating = false
+                    ChatUiBridge.updateStatus("")
+                    appendAssistantMessage(reflexReply, silent = stealth)
+                    return@launch
+                }
+            }
+            if (DualBrainRouter.route(command) == DualBrainRouter.Brain.DEEP) {
+                ChatUiBridge.updateStatus("Thinking...")
+            }
             if (stealth) {
                 val localReply = LocalCommandEngine.tryExecuteLocally(this@MainActivity, command)
                 if (localReply != null) {
@@ -2344,16 +2375,82 @@ fun MemoryAndRoutinesDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     var facts by remember { mutableStateOf(MemoryStore.getFacts(ctx)) }
     var routines by remember { mutableStateOf(MemoryStore.getRoutines(ctx).toList()) }
+    var graph by remember { mutableStateOf(EchoMemoryGraph.buildGraph(ctx)) }
+    var graphHints by remember { mutableStateOf(EchoMemoryGraph.suggestions(ctx)) }
+    fun refreshGraph() {
+        graph = EchoMemoryGraph.buildGraph(ctx)
+        graphHints = EchoMemoryGraph.suggestions(ctx)
+    }
+    fun editGraphNode(node: EchoMemoryGraph.Node) {
+        val input = EditText(ctx).apply {
+            setText(node.detail)
+            setSelection(text.length)
+        }
+        AndroidAlertDialog.Builder(ctx)
+            .setTitle("Edit ${node.type.label}")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                if (EchoMemoryGraph.updateNode(ctx, node.memoryId, input.text.toString())) refreshGraph()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+    fun addGraphNode() {
+        val input = EditText(ctx).apply { hint = "Person, project, promise, or note" }
+        AndroidAlertDialog.Builder(ctx)
+            .setTitle("Add to Memory Graph")
+            .setView(input)
+            .setPositiveButton("Add") { _, _ ->
+                if (EchoMemoryGraph.addNode(ctx, EchoMemoryGraph.NodeType.PROJECT, input.text.toString()) != null) {
+                    refreshGraph()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Memory & Routines") },
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 360.dp)
+                    .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Memory Graph (Echo Memory)", style = MaterialTheme.typography.titleSmall)
+                    TextButton(onClick = { addGraphNode() }) { Text("Add") }
+                }
+                graphHints.forEach { hint ->
+                    Text("• $hint", style = MaterialTheme.typography.bodySmall)
+                }
+                graph.forEach { node ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "${node.type.label} · ${node.label}${if (node.pinned) " · PINNED" else ""}",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Text(node.detail, style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(onClick = {
+                                if (node.pinned) EchoMemoryGraph.unpin(ctx, node.id) else EchoMemoryGraph.pin(ctx, node.id)
+                                refreshGraph()
+                            }) { Text(if (node.pinned) "Unpin" else "Pin") }
+                            if (node.type != EchoMemoryGraph.NodeType.DATE) {
+                                TextButton(onClick = { editGraphNode(node) }) { Text("Edit") }
+                                TextButton(onClick = {
+                                    EchoMemoryGraph.deleteNode(ctx, node.memoryId)
+                                    refreshGraph()
+                                }) { Text("Delete") }
+                            }
+                        }
+                    }
+                }
                 Text("Facts (${facts.size})", style = MaterialTheme.typography.titleSmall)
                 facts.forEach { f ->
                     Row(

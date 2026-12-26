@@ -482,9 +482,11 @@ class GeminiLiveClient(
             MapleHudMode.STANDARD ->
                 "HUD mode is STANDARD. Use normal voice volume and 1-2 short spoken sentences. "
         }
+        val echoMemory = EchoMemoryGraph.buildPromptBlock(context)
+        val emotionRule = EmotionalResonance.promptDirective()
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
-            modeRule +
+            modeRule + emotionRule + echoMemory +
             "Voice style: ${voice.speakingStyleInstruction} " +
             "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth mode activate\", \"go into stealth mode\", or \"$wakeWord stealth open YouTube\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "The wake-word rule applies ONLY while stealth mode is ON. In normal mode and in autopilot mode, the wake word is never needed: answer any speech and never wait for or ask for the wake word. " +

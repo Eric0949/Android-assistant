@@ -254,6 +254,7 @@ object ContextBriefingManager {
         if (goals.isNotEmpty()) {
             parts.add("Goal: ${goals.first().text}.")
         }
+        EchoMemoryGraph.suggestions(context).firstOrNull()?.let { parts.add(it) }
         return parts.joinToString(" ")
     }
 

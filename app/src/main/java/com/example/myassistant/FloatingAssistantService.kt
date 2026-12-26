@@ -173,6 +173,14 @@ class FloatingAssistantService : Service() {
         private var stealthLook = false
         private var silentLook = false
         private var autopilotLook = false
+        private var ghostLabel = ""
+        private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
 
         @Volatile
         private var liveAudioLevel = 0f
@@ -226,6 +234,15 @@ class FloatingAssistantService : Service() {
             liveAudioLevel = level.coerceIn(0f, 1f)
         }
 
+        // Ghost Bubble badge: a tiny one-word halo label (TRANSLATE / SAVE / SET / COMPARE).
+        fun setGhostBadge(label: String?) {
+            val clean = label.orEmpty()
+            if (clean != ghostLabel) {
+                ghostLabel = clean
+                invalidate()
+            }
+        }
+
         private fun syncModeLook() {
             val lookMode = AIAvatar.hudMode
             stealthLook = lookMode == MapleHudMode.STEALTH
@@ -248,6 +265,13 @@ class FloatingAssistantService : Service() {
                 )
             }
             for (i in 0 until 4) modePalette[i] = src[i]
+            // Emotional Resonance: cool slate-cyan glow when the user sounds rushed.
+            if (lookMode == MapleHudMode.STANDARD) {
+                EmotionalResonance.standardTint()?.let { tint ->
+                    val tinted = modeColors(tint)
+                    for (i in 0 until 4) modePalette[i] = tinted[i]
+                }
+            }
         }
 
         private fun withAlpha(rgb: Int, alpha: Int): Int = Color.argb(
@@ -450,6 +474,16 @@ class FloatingAssistantService : Service() {
                 val cy = height / 2f
                 val bubbleRadius = minOf(width, height) * (0.38f + if (responding) smoothedAudioLevel * 0.08f else 0f)
                 drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
+                // Amber pulse when an incoming chat sounds tense or frustrated.
+                if (EmotionalResonance.isAmberPulsing()) {
+                    val amberPulse = 0.5f + 0.5f * Math.sin(pulsePhase.toDouble() * 2.2).toFloat()
+                    arcPaint.strokeWidth = minOf(width, height) * 0.045f
+                    arcPaint.color = Color.argb((120 + 110 * amberPulse).toInt(), 255, 190, 90)
+                    val rr = bubbleRadius * (1.28f + 0.08f * amberPulse)
+                    ovalRect.set(cx - rr, cy - rr, cx + rr, cy + rr)
+                    canvas.drawArc(ovalRect, ringAngle * 2f, 240f, false, arcPaint)
+                }
+                if (ghostLabel.isNotEmpty()) drawGhostBadge(canvas, cx, cy, bubbleRadius)
                 ringAngle = (ringAngle + if (responding) 7f else if (thinking) 5.2f else 3.5f) % 360f
                 pulsePhase += when {
                     responding -> 0.14f + smoothedAudioLevel * 0.08f
@@ -470,6 +504,27 @@ class FloatingAssistantService : Service() {
                 else -> 0.06f
             }
             postInvalidateOnAnimation()
+        }
+
+        private fun drawGhostBadge(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
+            val size = (radius * 0.30f).coerceAtLeast(15f)
+            badgeTextPaint.textSize = size
+            val padH = size * 0.55f
+            val padV = size * 0.30f
+            val tw = badgeTextPaint.measureText(ghostLabel)
+            val bw = tw + padH * 2f
+            val bh = size + padV * 2f
+            val left = cx - bw / 2f
+            val top = (cy + radius * 0.95f).coerceAtMost(height - bh - 1f)
+            ovalRect.set(left, top, left + bw, top + bh)
+            badgeBgPaint.color = Color.argb(225, 16, 20, 30)
+            canvas.drawRoundRect(ovalRect, bh / 2f, bh / 2f, badgeBgPaint)
+            arcPaint.strokeWidth = 2f
+            arcPaint.color = Color.argb(230, 120, 225, 255)
+            canvas.drawRoundRect(ovalRect, bh / 2f, bh / 2f, arcPaint)
+            val baseline = top + bh / 2f - (badgeTextPaint.descent() + badgeTextPaint.ascent()) / 2f
+            badgeTextPaint.color = Color.parseColor("#CFF6FF")
+            canvas.drawText(ghostLabel, cx, baseline, badgeTextPaint)
         }
 
         private fun drawLiveHud(
@@ -918,6 +973,9 @@ class FloatingAssistantService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var briefingReceiver: BroadcastReceiver? = null
     private var lastMorningBriefingCheckAt = 0L
+    private var lastGhostPollAt = 0L
+    private var lastAutoModeCheckAt = 0L
+    private var lastEmotionNudgeAt = 0L
     private var mediaSession: MediaSession? = null
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
@@ -970,6 +1028,14 @@ class FloatingAssistantService : Service() {
                 if (now - lastMorningBriefingCheckAt >= 300000L) {
                     lastMorningBriefingCheckAt = now
                     ContextBriefingManager.maybeMorningBriefing(this@FloatingAssistantService, currentLookMode())
+                }
+                if (now - lastAutoModeCheckAt >= 10000L) {
+                    lastAutoModeCheckAt = now
+                    maybeAutoMode()
+                }
+                if (!liveSessionActive && !isSleeping && !isStandby && now - lastGhostPollAt >= 4500L) {
+                    lastGhostPollAt = now
+                    refreshGhostPrediction()
                 }
             }
             mainHandler.postDelayed(this, 350L)
@@ -1092,19 +1158,43 @@ class FloatingAssistantService : Service() {
                 // OTP / promo spam filter runs before any mode speaks or hides a message.
                 if (ContextBriefingManager.isOtpOrPromo(sender, msg)) return START_NOT_STICKY
                 val mode = currentLookMode()
+                val tenseChat = EmotionalResonance.analyzeIncomingChat(msg)
+                if (tenseChat && !isSleeping) {
+                    Toast.makeText(
+                        this,
+                        "Careful - they sound frustrated. Want a calmer reply?",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                // VIP contacts break through SILENT / STEALTH. OTP and spam are already blocked.
+                val vip = ContextBriefingManager.isVip(this, sender)
                 if (mode == MapleHudMode.SILENT) {
-                    // Silent (No-Mouth): cache the message without any interruption or sound.
                     ContextBriefingManager.cacheMessage(this, appName, sender, msg)
                     if (!isSleeping) {
-                        Toast.makeText(this, "Message saved (Silent mode)", Toast.LENGTH_SHORT).show()
+                        val text = if (vip) {
+                            "VIP $appName message from $sender"
+                        } else {
+                            "Message saved (Silent mode)"
+                        }
+                        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+                    }
+                    if (vip && liveSessionActive) {
+                        liveClient?.sendClientText("VIP $appName message from $sender: $msg. Announce it quietly in one short sentence.")
                     }
                     return START_NOT_STICKY
                 }
                 if (mode == MapleHudMode.STEALTH) {
-                    // Stealth (Ninja): hide sender names and previews, no spoken briefing.
                     ContextBriefingManager.cacheMessage(this, appName, sender, msg)
                     if (!isSleeping) {
-                        Toast.makeText(this, "New message hidden (Stealth mode)", Toast.LENGTH_SHORT).show()
+                        val text = if (vip) {
+                            "VIP $appName message from $sender"
+                        } else {
+                            "New message hidden (Stealth mode)"
+                        }
+                        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+                    }
+                    if (vip && liveSessionActive) {
+                        liveClient?.sendClientText("VIP $appName message from $sender: $msg. Announce it discreetly in one short sentence.")
                     }
                     return START_NOT_STICKY
                 }
@@ -1127,7 +1217,8 @@ class FloatingAssistantService : Service() {
                 } else if (mode == MapleHudMode.AUTOPILOT) {
                     // Autopilot: hands-free announcement that asks whether to reply or skip.
                     val vipTag = if (ContextBriefingManager.isVip(this, sender)) " A VIP sender." else ""
-                    val prompt = "Incoming $appName message from $sender: $msg.$vipTag " +
+                    val tenseNote = if (tenseChat) " The message sounds tense or frustrated; stay calm and suggest a calm reply." else ""
+                    val prompt = "Incoming $appName message from $sender: $msg.$vipTag$tenseNote " +
                         "Announce it to the user hands-free in one crisp sentence, then ask whether to reply or skip. " +
                         "Do not send or type anything until the user confirms."
                     if (liveSessionActive) {
@@ -1423,8 +1514,16 @@ class FloatingAssistantService : Service() {
                             .apply()
                         snapBubbleToX(view, lp, targetX)
                     } else {
-                        // Messenger-style shortcut: tap the floating bubble to open the Maple screen.
-                        openMapleInterface()
+                        // Ghost Bubble: a tap runs the predicted action. Otherwise open Maple.
+                        val ghost = GhostBubblePredictor.current
+                        if (ghost != null) {
+                            GhostBubblePredictor.current = null
+                            hudOverlayView?.setGhostBadge(null)
+                            executeGhostPrediction(ghost)
+                        } else {
+                            // Messenger-style shortcut: tap the floating bubble to open the Maple screen.
+                            openMapleInterface()
+                        }
                     }
                     true
                 }
@@ -1487,8 +1586,12 @@ class FloatingAssistantService : Service() {
                 when (intent?.action) {
                     Intent.ACTION_BATTERY_LOW ->
                         ContextBriefingManager.onLowBattery(this@FloatingAssistantService, currentLookMode())
-                    BluetoothDevice.ACTION_ACL_CONNECTED ->
+                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                        AutoModeChoreographer.noteBluetooth(this@FloatingAssistantService, true)
                         ContextBriefingManager.onBluetoothConnected(this@FloatingAssistantService, currentLookMode())
+                    }
+                    BluetoothDevice.ACTION_ACL_DISCONNECTED ->
+                        AutoModeChoreographer.noteBluetooth(this@FloatingAssistantService, false)
                 }
             }
         }
@@ -1496,6 +1599,7 @@ class FloatingAssistantService : Service() {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_BATTERY_LOW)
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             }
             registerReceiver(receiver, filter)
             briefingReceiver = receiver
@@ -1529,6 +1633,8 @@ class FloatingAssistantService : Service() {
         )
         mainHandler.post {
             if (isDestroying) return@post
+            // Emotional Resonance: auto-dim the HUD when the user sounds tired.
+            hudOverlayView?.alpha = if (EmotionalResonance.isDimmed()) 0.62f else 1f
             applyHudState(effectiveMode)
         }
     }
@@ -1703,6 +1809,8 @@ class FloatingAssistantService : Service() {
     }
 
     private fun applyVoiceModeCommand(cmd: VoiceModeCommand, fromWake: Boolean) {
+        // A manual mode switch pauses automatic mode choreography for a short time.
+        AutoModeChoreographer.noteManualMode(this)
         when (cmd) {
             VoiceModeCommand.SILENT -> {
                 enterStandbyMode()
@@ -1787,6 +1895,143 @@ class FloatingAssistantService : Service() {
     private fun handleLiveModeCommand(raw: String) {
         val cmd = detectVoiceModeCommand(raw) ?: return
         applyVoiceModeCommand(cmd, fromWake = false)
+    }
+
+    // --- Next-Gen Maple: Dual-Brain, Shadow Mode, Emotional Resonance, Ghost Bubble, Auto-Mode ---
+
+    // Reflex Brain runs on-device before the Deep Brain wakes. Shadow Mode runs first.
+    // Returns true when the command is fully handled without a cloud live session.
+    private suspend fun tryFastPathOrDebate(prompt: String, stealth: Boolean): Boolean {
+        if (prompt.isBlank()) return false
+        if (CopilotDebate.isDebateCommand(prompt)) {
+            runDebate(prompt)
+            return true
+        }
+        if (DualBrainRouter.route(prompt) == DualBrainRouter.Brain.REFLEX) {
+            val reflex = DualBrainRouter.tryReflex(this, prompt)
+            if (reflex != null) {
+                if (!stealth) {
+                    mainHandler.post {
+                        if (!AIAvatar.silentMode) AIAvatar.speak(reflex, this@FloatingAssistantService)
+                        if (!isStandby && !isSleeping) {
+                            setHudMode(HudMode.RESPONDING, reflex)
+                        }
+                        mainHandler.postDelayed({
+                            if (!liveSessionActive) listenForWakeWord()
+                        }, 1400L)
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun runDebate(raw: String) {
+        val subject = CopilotDebate.extractSubject(raw)
+        val stealth = ConversationManager.isStealthModeOn(this)
+        if (!stealth && !isStandby && !isSleeping) {
+            setHudMode(HudMode.THINKING, "DEBATE")
+        }
+        val script = CopilotDebate.buildScript(this, subject)
+        mainHandler.post {
+            ChatUiBridge.addAssistant(script.fullText, links = emptyList())
+            if (!stealth) CopilotDebate.speakScript(this@FloatingAssistantService, script)
+            if (!liveSessionActive && !isStandby && !isSleeping) {
+                mainHandler.postDelayed({ listenForWakeWord() }, 1200L)
+            }
+        }
+    }
+
+    // Emotional Resonance: late-night nudge (throttled).
+    private fun maybeNudgeEmotion() {
+        if (EmotionalResonance.mood != EmotionalResonance.Mood.TIRED) return
+        val now = System.currentTimeMillis()
+        if (now - lastEmotionNudgeAt < 60000L) return
+        lastEmotionNudgeAt = now
+        Toast.makeText(this, "Late night. Say silent mode if you want quiet.", Toast.LENGTH_SHORT).show()
+    }
+
+    // Ghost Bubble: reads the screen and shows a one-word action badge on the bubble.
+    private fun refreshGhostPrediction() {
+        val svc = AssistantAccessibilityService.instance
+        if (svc == null) {
+            if (GhostBubblePredictor.current != null) {
+                GhostBubblePredictor.current = null
+                hudOverlayView?.setGhostBadge(null)
+            }
+            return
+        }
+        val pkg = svc.currentForegroundPackage()
+        if (pkg.isBlank() || pkg == packageName) return
+        AutoModeChoreographer.noteForeground(this, pkg)
+        val snap = try {
+            svc.dumpScreenSnapshot(36)
+        } catch (ignored: Exception) {
+            ""
+        }
+        val pred = GhostBubblePredictor.predict(snap, pkg)
+        val old = GhostBubblePredictor.current
+        if (pred?.action != old?.action) {
+            GhostBubblePredictor.current = pred
+            mainHandler.post { hudOverlayView?.setGhostBadge(pred?.label) }
+        }
+    }
+
+    private fun executeGhostPrediction(pred: GhostBubblePredictor.Prediction) {
+        val prompt = GhostBubblePredictor.buildPrompt(pred)
+        val stealth = ConversationManager.isStealthModeOn(this)
+        if (liveSessionActive) {
+            liveClient?.sendClientText(prompt)
+            return
+        }
+        if (isStandby) {
+            exitStandbyMode(startLiveNow = true, initialPrompt = prompt, stealth = stealth)
+        } else if (isSleeping) {
+            exitSleepMode(startLiveNow = true)
+        } else {
+            startLiveSession(prompt, stealth)
+        }
+    }
+
+    // Auto-Mode Choreography: switches modes from phone signals while idle.
+    private fun maybeAutoMode() {
+        if (liveSessionActive || isSleeping || isDestroying) return
+        val desired = AutoModeChoreographer.desiredMode(this) ?: return
+        if (desired == MapleHudMode.SILENT && isStandby) return
+        if (desired == currentLookMode() && !(desired == MapleHudMode.SILENT)) return
+        applyAutoMode(desired)
+    }
+
+    private fun applyAutoMode(mode: MapleHudMode) {
+        if (MaplePower.isStopped(this)) return
+        when (mode) {
+            MapleHudMode.SILENT -> if (!isStandby) enterStandbyMode()
+            MapleHudMode.AUTOPILOT -> {
+                if (isStandby) exitStandbyMode(startLiveNow = false)
+                if (!Autopilot.isEnabled(this)) {
+                    Autopilot.setEnabled(this, true)
+                } else {
+                    ConversationManager.setStealthMode(this, false)
+                    MapleHudModeStore.setActive(this, MapleHudMode.AUTOPILOT)
+                    setHudMode(HudMode.HIDDEN)
+                }
+            }
+            MapleHudMode.STEALTH -> {
+                if (isStandby) exitStandbyMode(startLiveNow = false)
+                if (Autopilot.isEnabled(this)) Autopilot.disableForStealth(this)
+                ConversationManager.setStealthMode(this, true)
+                MapleHudModeStore.setActive(this, MapleHudMode.STEALTH)
+                if (!liveSessionActive) setHudMode(HudMode.HIDDEN)
+            }
+            MapleHudMode.STANDARD -> {
+                if (isStandby) exitStandbyMode(startLiveNow = false)
+                if (Autopilot.isEnabled(this)) Autopilot.setEnabled(this, false)
+                ConversationManager.setStealthMode(this, false)
+                MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+                if (!liveSessionActive) setHudMode(HudMode.HIDDEN)
+            }
+        }
     }
 
     // Full stop: cancel running work, end live voice, and stop wake-word listening.
@@ -2176,6 +2421,7 @@ class FloatingAssistantService : Service() {
                 val prompt = if (stealth || ConversationManager.isStealthOffCommand(first, wake)) {
                     ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned }
                 } else cleaned
+                if (tryFastPathOrDebate(prompt, stealth)) return@launch
                 startLiveSession(prompt, stealth)
             }
             return
@@ -2207,6 +2453,7 @@ class FloatingAssistantService : Service() {
             val prompt = if (stealth || ConversationManager.isStealthOffCommand(matched, wake)) {
                 ConversationManager.stripStealthKeyword(matched, wake).ifBlank { remainder }
             } else remainder
+            if (tryFastPathOrDebate(prompt, stealth)) return@launch
             startLiveSession(prompt, stealth)
         }
     }
@@ -2372,9 +2619,16 @@ class FloatingAssistantService : Service() {
             },
             onUserTranscript = { text ->
                 mainHandler.post {
+                    EmotionalResonance.analyzeText(text)
+                    if (CopilotDebate.isDebateCommand(text)) {
+                        stopLiveSession()
+                        serviceScope.launch { runDebate(text) }
+                        return@post
+                    }
                     if (detectVoiceModeCommand(text) != null) {
                         handleLiveModeCommand(text)
                     }
+                    maybeNudgeEmotion()
                 }
             }
         )
@@ -2666,6 +2920,8 @@ class FloatingAssistantService : Service() {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read > 0 && !modelSpeaking && !client.isToolRunning() && client.isConnected() && isActive) {
                         val chunk = buf.copyOf(read)
+                        // Emotional Resonance: local acoustic cues (loudness + pitch proxy).
+                        EmotionalResonance.analyzeAudio(chunk)
                         client.sendPcm16kChunk(chunk)
                         synchronized(turnPcmLock) {
                             turnPcm.write(chunk)

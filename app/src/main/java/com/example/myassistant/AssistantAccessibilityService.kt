@@ -688,6 +688,12 @@ class AssistantAccessibilityService : AccessibilityService() {
         return pickedMode
     }
 
+    fun currentForegroundPackage(): String = try {
+        rootInActiveWindow?.packageName?.toString().orEmpty()
+    } catch (ignored: Exception) {
+        ""
+    }
+
     fun dumpScreenSnapshot(maxItems: Int = 60): String {
         val roots = getAllWindowRoots()
         if (roots.isEmpty()) return "Screen unavailable (Accessibility Service disconnected)."

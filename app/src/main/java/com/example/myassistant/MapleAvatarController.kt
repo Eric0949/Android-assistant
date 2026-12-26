@@ -220,7 +220,12 @@ object AIAvatar {
         )
     }
 
-    fun speak(text: String, context: Context? = appContext) {
+    fun speak(
+        text: String,
+        context: Context? = appContext,
+        styleOverride: MapleVoiceStyle? = null,
+        enqueue: Boolean = false
+    ) {
         val clean = text.trim()
         if (clean.isEmpty()) return
         // SILENT (No-Mouth) mode: mute offline TTS and lip-sync completely.
@@ -237,7 +242,7 @@ object AIAvatar {
         setState("responding")
         startTextLipSyncLoop(clean)
 
-        val voice = appContext?.let { MaplePersonaStore.getVoice(it) }
+        val voice = styleOverride ?: appContext?.let { MaplePersonaStore.getVoice(it) }
         if (ttsReady && tts != null) {
             if (voice != null) {
                 tts?.setPitch(voice.playbackPitch)
@@ -245,7 +250,8 @@ object AIAvatar {
             }
             val params = Bundle()
             ttsSpeaking = true
-            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "maple_avatar_tts")
+            val queueMode = if (enqueue) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
+            tts?.speak(clean, queueMode, params, "maple_avatar_tts")
         } else {
             // TTS is not ready yet: speak this line as soon as it is ready.
             pendingSpeech = clean
