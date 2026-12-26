@@ -11,6 +11,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.widget.Toast
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -60,13 +62,29 @@ object VoiceProfileManager {
     private const val VERIFY_CAPTURE_MS = 3000
     private const val MAX_VERIFY_SECONDS = 4
     private const val MAX_TURN_BUFFER_BYTES = 192000
-    // Own-voice scores are usually 78-95% with the current voiceprint.
-    // 0.70 lets the owner pass while the pitch and liveness checks still block other voices.
+    // Legacy 48-number voiceprint thresholds.
     private const val SIMILARITY_THRESHOLD = 0.70f
     // Voice dynamics (pitch/level swings) change between tries, so they get a small weight.
     private const val STD_FEATURE_WEIGHT = 0.15f
     private const val LEGACY_STD_FEATURE_WEIGHT = 0.35f
     private const val PROFILE_FORMAT_VERSION = 5
+
+    // Neural speaker embedding (sherpa-onnx + 3D-Speaker CAM++).
+    private const val SHERPA_MODEL_ASSET = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+    private const val LEGACY_EMBEDDING_DIM = NUM_BANDS * 2
+    private const val SHERPA_SIMILARITY_THRESHOLD = 0.50f
+    // A live sample is added to the voiceprint only after a strong, verified match.
+    private const val LEARN_MIN_SIMILARITY = 0.62f
+    private const val MAX_PROFILE_EMBEDDINGS = 12
+    private const val ADAPT_INTERVAL_MS = 45_000L
+
+    @Volatile
+    private var sherpaExtractor: SpeakerEmbeddingExtractor? = null
+    @Volatile
+    private var sherpaInitFailed = false
+    private val sherpaLock = Any()
+    private val adaptLock = Any()
+    private val lastAdaptAt = HashMap<String, Long>()
 
     data class VerificationResult(
         val verified: Boolean,
@@ -210,7 +228,7 @@ object VoiceProfileManager {
                 Thread.sleep(1100L)
                 continue
             }
-            val features = extractVoiceFeatures(pcm)
+            val features = extractVoiceFeatures(context, pcm)
             if (features == null) {
                 lastProblem = "Too quiet or no clear speech. Speak louder and retry."
                 emit(EnrollmentPhase.RETRY, sampleNumber, message = lastProblem)
@@ -303,11 +321,11 @@ object VoiceProfileManager {
         }
         // Capture two short takes if the first is too quiet, so the owner gets a fair retry.
         var pcm = capturePcmSamples(durationMs = VERIFY_CAPTURE_MS)
-        var live = pcm?.let { extractVoiceFeatures(it) }
+        var live = pcm?.let { extractVoiceFeatures(context, it) }
         if (live == null) {
             Thread.sleep(150L)
             pcm = capturePcmSamples(durationMs = VERIFY_CAPTURE_MS)
-            live = pcm?.let { extractVoiceFeatures(it) }
+            live = pcm?.let { extractVoiceFeatures(context, it) }
         }
         if (pcm == null) {
             return@withContext VerificationResult(
@@ -325,7 +343,7 @@ object VoiceProfileManager {
                 "Speech too quiet or noisy to verify."
             )
         }
-        compareWithProfiles(profiles, live)
+        compareWithProfiles(context, profiles, live)
     }
 
     fun verifyPcmSync(
@@ -356,7 +374,7 @@ object VoiceProfileManager {
         } else {
             samples
         }
-        val live = extractVoiceFeatures(trimmed)
+        val live = extractVoiceFeatures(context, trimmed)
             ?: return VerificationResult(false, 0f, false, "Speech too quiet or noisy to verify.")
         if (!live.livenessOk) {
             return VerificationResult(
@@ -366,7 +384,7 @@ object VoiceProfileManager {
                 "Spoof/replay check failed: ${live.livenessNote}"
             )
         }
-        return compareWithProfiles(profiles, live)
+        return compareWithProfiles(context, profiles, live)
     }
 
     private fun checkPassphrase(context: Context, spokenTranscript: String): String? {
@@ -379,12 +397,13 @@ object VoiceProfileManager {
     }
 
     private fun compareWithProfiles(
+        context: Context,
         profiles: List<EnrolledProfile>,
         live: VoiceFeatures
     ): VerificationResult {
         var best: VerificationResult? = null
         for (profile in profiles) {
-            val result = compareWithProfile(profile, live)
+            val result = compareWithProfile(context, profile, live)
             if (result.verified) return result
             if (best == null || result.similarity > best.similarity) best = result
         }
@@ -392,6 +411,7 @@ object VoiceProfileManager {
     }
 
     private fun compareWithProfile(
+        context: Context,
         profile: EnrolledProfile,
         live: VoiceFeatures
     ): VerificationResult {
@@ -448,7 +468,13 @@ object VoiceProfileManager {
             live.pitchHz in lowBound..highBound
         }
 
-        val passed = similarity >= SIMILARITY_THRESHOLD && pitchOk
+        val neural = live.embedding.size > LEGACY_EMBEDDING_DIM
+        val threshold = if (neural) SHERPA_SIMILARITY_THRESHOLD else SIMILARITY_THRESHOLD
+        val passed = similarity >= threshold && pitchOk
+        if (passed && neural && similarity >= LEARN_MIN_SIMILARITY) {
+            // Learn this verified voice sample so the voiceprint slowly follows the owner voice.
+            adaptProfile(context, profile, live)
+        }
         val reason = if (passed) {
             "Verified as ${profile.name} (${(similarity * 100).toInt()}%)"
         } else if (!pitchOk) {
@@ -554,7 +580,7 @@ object VoiceProfileManager {
         return out
     }
 
-    private fun extractVoiceFeatures(samples: ShortArray): VoiceFeatures? {
+    private fun extractVoiceFeatures(context: Context, samples: ShortArray): VoiceFeatures? {
         if (samples.size < FRAME_SIZE * 2) return null
 
         val bandFrameLogs = ArrayList<DoubleArray>()
@@ -646,27 +672,107 @@ object VoiceProfileManager {
             else -> "live"
         }
 
-        // Center and normalize spectral mean and temporal variance separately,
-        // then join them so both timbre shape and voice dynamics count.
-        normalizeCentered(meanVec)
-        normalizeCentered(stdVec)
-        val embedding = FloatArray(NUM_BANDS * 2)
-        var normSq = 0f
-        for (i in 0 until NUM_BANDS) {
-            embedding[i] = meanVec[i]
-            embedding[NUM_BANDS + i] = stdVec[i] * STD_FEATURE_WEIGHT
-            normSq += embedding[i] * embedding[i] + embedding[NUM_BANDS + i] * embedding[NUM_BANDS + i]
-        }
-        val norm = sqrt(normSq).coerceAtLeast(1e-6f)
-        for (i in embedding.indices) {
-            embedding[i] /= norm
-        }
+        // Use the neural CAM++ voiceprint when sherpa-onnx is ready.
+        // Fall back to the small spectral voiceprint only if the model cannot load.
+        val embedding = computeSherpaEmbedding(context, samples) ?: buildLegacyEmbedding(meanVec, stdVec)
         val medianPitch = if (pitches.isNotEmpty()) {
             pitches.sorted()[pitches.size / 2]
         } else {
             0f
         }
         return VoiceFeatures(embedding, medianPitch, livenessOk, livenessNote)
+    }
+
+    private fun getSherpaExtractor(context: Context): SpeakerEmbeddingExtractor? {
+        sherpaExtractor?.let { return it }
+        if (sherpaInitFailed) return null
+        synchronized(sherpaLock) {
+            sherpaExtractor?.let { return it }
+            if (sherpaInitFailed) return null
+            return try {
+                val extractor = SpeakerEmbeddingExtractor(
+                    assetManager = context.applicationContext.assets,
+                    config = SpeakerEmbeddingExtractorConfig(
+                        model = SHERPA_MODEL_ASSET,
+                        numThreads = 2,
+                        debug = false,
+                        provider = "cpu"
+                    )
+                )
+                sherpaExtractor = extractor
+                extractor
+            } catch (e: Throwable) {
+                sherpaInitFailed = true
+                null
+            }
+        }
+    }
+
+    // Extract a fixed-size neural speaker voiceprint from 16 kHz mono PCM.
+    private fun computeSherpaEmbedding(context: Context, samples: ShortArray): FloatArray? {
+        val extractor = getSherpaExtractor(context) ?: return null
+        return synchronized(sherpaLock) {
+            try {
+                val floats = FloatArray(samples.size) { i -> samples[i] / 32768f }
+                val stream = extractor.createStream()
+                stream.acceptWaveform(floats, SAMPLE_RATE)
+                stream.inputFinished()
+                val raw = extractor.compute(stream)
+                stream.release()
+                if (raw.isEmpty()) return null
+                l2Normalize(raw)
+                raw
+            } catch (e: Throwable) {
+                null
+            }
+        }
+    }
+
+    private fun l2Normalize(vec: FloatArray): FloatArray {
+        var normSq = 0f
+        for (v in vec) normSq += v * v
+        val norm = sqrt(normSq).coerceAtLeast(1e-6f)
+        for (i in vec.indices) vec[i] /= norm
+        return vec
+    }
+
+    // Center and normalize spectral mean and temporal variance separately,
+    // then join them so both timbre shape and voice dynamics count.
+    private fun buildLegacyEmbedding(meanVec: FloatArray, stdVec: FloatArray): FloatArray {
+        normalizeCentered(meanVec)
+        normalizeCentered(stdVec)
+        val embedding = FloatArray(LEGACY_EMBEDDING_DIM)
+        for (i in 0 until NUM_BANDS) {
+            embedding[i] = meanVec[i]
+            embedding[NUM_BANDS + i] = stdVec[i] * STD_FEATURE_WEIGHT
+        }
+        return l2Normalize(embedding)
+    }
+
+    // Add a strong verified sample to the profile so the voiceprint follows the owner voice over time.
+    private fun adaptProfile(context: Context, profile: EnrolledProfile, live: VoiceFeatures) {
+        synchronized(adaptLock) {
+            val now = System.currentTimeMillis()
+            val last = lastAdaptAt[profile.id] ?: 0L
+            if (now - last < ADAPT_INTERVAL_MS) return
+            val current = loadProfiles(context).firstOrNull { it.id == profile.id } ?: return
+            val embeddings = ArrayList(current.embeddings)
+            embeddings.add(live.embedding)
+            while (embeddings.size > MAX_PROFILE_EMBEDDINGS) {
+                embeddings.removeAt(1)
+            }
+            val pitches = ArrayList(current.pitches)
+            pitches.add(live.pitchHz)
+            while (pitches.size > MAX_PROFILE_EMBEDDINGS) {
+                pitches.removeAt(1)
+            }
+            val updated = current.copy(embeddings = embeddings, pitches = pitches)
+            val all = loadProfiles(context).map { if (it.id == updated.id) updated else it }
+            if (saveEncryptedProfiles(context, all)) {
+                cachedProfiles = null
+                lastAdaptAt[profile.id] = now
+            }
+        }
     }
 
     private fun normalizeCentered(vec: FloatArray) {
