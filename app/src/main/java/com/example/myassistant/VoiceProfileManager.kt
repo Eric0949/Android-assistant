@@ -453,6 +453,17 @@ object VoiceProfileManager {
         return VerificationResult(passed, similarity, true, reason)
     }
 
+    /** True when the speaker check failed because the voice does not match the enrolled voice. */
+    fun isSpeakerMismatch(result: VerificationResult): Boolean =
+        !result.verified && result.reason.startsWith("Speaker mismatch")
+
+    /** Maple says this out loud when the voice does not match the voice biometrics. */
+    fun sayNotRecognized(context: Context) {
+        Handler(Looper.getMainLooper()).post {
+            AIAvatar.speak("I don't recognize you.", context)
+        }
+    }
+
     private fun notifyRejected(context: Context, reason: String) {
         val message = "Command rejected: $reason"
         ChatUiBridge.addAssistant(message)

@@ -354,8 +354,15 @@ object Autopilot {
                 ByteArray(0)
             }
             scope.launch {
-                val ok = pcm.isNotEmpty() &&
-                    VoiceProfileManager.verifyPcmSync(context, pcm, text).verified
+                val result = if (pcm.isNotEmpty()) {
+                    VoiceProfileManager.verifyPcmSync(context, pcm, text)
+                } else {
+                    null
+                }
+                val ok = result?.verified == true
+                if (result != null && VoiceProfileManager.isSpeakerMismatch(result)) {
+                    VoiceProfileManager.sayNotRecognized(context)
+                }
                 resolveGate(gen, ok)
             }
         } else {

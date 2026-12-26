@@ -94,6 +94,7 @@ object AIAvatar {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var pendingSpeech: String? = null
     private var appContext: Context? = null
     private var lipSyncRunnable: Runnable? = null
 
@@ -128,6 +129,9 @@ object AIAvatar {
                         setState("idle")
                     }
                 })
+                val queued = pendingSpeech
+                pendingSpeech = null
+                if (queued != null) speak(queued)
             }
         }
     }
@@ -229,6 +233,9 @@ object AIAvatar {
             val params = Bundle()
             ttsSpeaking = true
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "maple_avatar_tts")
+        } else {
+            // TTS is not ready yet: speak this line as soon as it is ready.
+            pendingSpeech = clean
         }
     }
 

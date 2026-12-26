@@ -548,9 +548,18 @@ class GeminiLiveClient(
                                 val pcm = takeTurnPcm()
                                 // Verify off the read loop so audio and tool frames keep flowing.
                                 scope.launch {
-                                    val ownerOk = pcm.isNotEmpty() &&
-                                        VoiceProfileManager.verifyPcmSync(context, pcm, transcript).verified
-                                    finishTurnDecision(transcript, ownerOk, gen)
+                                    val result = if (pcm.isNotEmpty()) {
+                                        VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
+                                    } else {
+                                        null
+                                    }
+                                    val ownerOk = result?.verified == true
+                                    finishTurnDecision(
+                                        transcript,
+                                        ownerOk,
+                                        gen,
+                                        result != null && VoiceProfileManager.isSpeakerMismatch(result)
+                                    )
                                 }
                             } else {
                                 finishTurnDecision(transcript, true, gen)
@@ -701,7 +710,12 @@ class GeminiLiveClient(
         onTurnComplete()
     }
 
-    private fun finishTurnDecision(transcript: String, ownerOk: Boolean, gen: Long) {
+    private fun finishTurnDecision(
+        transcript: String,
+        ownerOk: Boolean,
+        gen: Long,
+        speakerMismatch: Boolean = false
+    ) {
         var stale = false
         var callsToRun: List<JSONArray> = emptyList()
         val buffered = synchronized(turnLock) {
@@ -727,6 +741,7 @@ class GeminiLiveClient(
         if (!ownerOk) {
             // Not the owner's voice: drop this turn and its tool calls.
             buffered.first.fill(0)
+            if (speakerMismatch && !stealthTurn) VoiceProfileManager.sayNotRecognized(context)
             return
         }
         if (stealthTurn) {
