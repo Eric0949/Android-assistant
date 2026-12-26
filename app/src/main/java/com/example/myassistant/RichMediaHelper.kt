@@ -143,6 +143,15 @@ object RichMediaHelper {
 
     suspend fun generateImageBitmap(context: Context, prompt: String): Pair<Bitmap?, String> =
         withContext(Dispatchers.IO) {
+            if (WebAiBridge.loadConfig(context).enabled) {
+                val web = WebAiBridge.askWebsiteAgent(context, prompt)
+                val bmp = web.images.firstOrNull()
+                if (web.ok && bmp != null) {
+                    pendingPhotoBitmap = bmp
+                    val caption = web.reply.ifBlank { "Generated image: $prompt" }
+                    return@withContext bmp to caption
+                }
+            }
             runGeminiImageRequest(context, prompt, sourceBitmap = null)
         }
 
