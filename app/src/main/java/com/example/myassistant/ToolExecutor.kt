@@ -527,10 +527,17 @@ object ToolExecutor {
 
             "open_app" -> {
                 val targetApp = args.optString("package_name")
-                val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, targetApp) }
-                toolDelay(1600)
-                val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
-                if (ok) "Opened $targetApp. $screen" else "App $targetApp not found."
+                val key = targetApp.trim().lowercase()
+                if (key.contains("maple") || key.contains("interface") || key.contains("floating bubble") || key == "bubble") {
+                    openMapleChat(context)
+                    toolDelay(400)
+                    "Opened Maple chat."
+                } else {
+                    val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, targetApp) }
+                    toolDelay(1600)
+                    val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
+                    if (ok) "Opened $targetApp. $screen" else "App $targetApp not found."
+                }
             }
 
             "search_in_app" -> {

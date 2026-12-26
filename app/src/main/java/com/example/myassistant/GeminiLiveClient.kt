@@ -457,6 +457,7 @@ class GeminiLiveClient(
             "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
             "When the user asks the price of a product (how much is X, magkano ang X), call check_shop_price first: it browses Shopee, Lazada, and TikTok Shop and returns the price and the product link. Say the price in one short sentence and say the link is shown on screen. " +
             "For any web search, live internet facts, news, weather, reviews, or product comparisons, always call web_search (or web_search_and_compare for two or more products) right away. The search result is shown on the user's screen; then give a 1-2 sentence spoken summary. " +
+            "When the user says \"tap the floating bubble\" or asks to open the Maple interface, call open_app with package_name \"Maple\" right away to open the Maple chat screen. " +
             "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
             "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +

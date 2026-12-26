@@ -2,8 +2,15 @@ package com.example.myassistant
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -20,9 +27,10 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.sin
 
-// Floating popup for web search and price checks.
-// It shows on top of any screen while Maple works, then shows the result and the first link.
+// Siri-style floating Maple panel for web search and price checks.
+// It shows on top of any app with a glowing orb, the request, the status line, and the reply.
 object SearchPopup {
     private const val AUTO_HIDE_RESULT_MS = 25_000L
     private const val AUTO_HIDE_SEARCH_MS = 150_000L
@@ -30,7 +38,9 @@ object SearchPopup {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var appContext: Context? = null
     private var root: View? = null
+    private var orb: GlowOrbView? = null
     private var titleView: TextView? = null
+    private var queryView: TextView? = null
     private var bodyView: TextView? = null
     private var spinner: ProgressBar? = null
     private var linkButton: TextView? = null
@@ -45,7 +55,15 @@ object SearchPopup {
                 Toast.makeText(ctx, title, Toast.LENGTH_SHORT).show()
                 return@post
             }
-            show(ctx, title, detail.ifBlank { "Please wait..." }, searching = true, link = null, autoHideMs = AUTO_HIDE_SEARCH_MS)
+            show(
+                ctx,
+                title,
+                detail.trim(),
+                "Please wait...",
+                searching = true,
+                link = null,
+                autoHideMs = AUTO_HIDE_SEARCH_MS
+            )
         }
     }
 
@@ -67,7 +85,15 @@ object SearchPopup {
                 Toast.makeText(ctx, body.take(240), Toast.LENGTH_LONG).show()
                 return@post
             }
-            show(ctx, title, body, searching = false, link = link, autoHideMs = AUTO_HIDE_RESULT_MS)
+            show(
+                ctx,
+                title,
+                null,
+                body,
+                searching = false,
+                link = link,
+                autoHideMs = AUTO_HIDE_RESULT_MS
+            )
         }
     }
 
@@ -84,6 +110,7 @@ object SearchPopup {
     private fun show(
         ctx: Context,
         title: String,
+        query: String?,
         body: String,
         searching: Boolean,
         link: String?,
@@ -91,8 +118,11 @@ object SearchPopup {
     ) {
         ensureCard(ctx)
         titleView?.text = title
+        if (query != null) queryView?.text = query
+        queryView?.visibility = if (queryView?.text.isNullOrBlank()) View.GONE else View.VISIBLE
         bodyView?.text = body
         spinner?.visibility = if (searching) View.VISIBLE else View.GONE
+        orb?.setSearching(searching)
         currentLink = link
         linkButton?.visibility = if (!link.isNullOrBlank()) View.VISIBLE else View.GONE
         mainHandler.removeCallbacks(hideTask)
@@ -103,51 +133,86 @@ object SearchPopup {
         if (root != null) return
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 10))
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(ctx, 18), dp(ctx, 16), dp(ctx, 18), dp(ctx, 14))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F21B1D22"))
-                cornerRadius = dp(ctx, 14).toFloat()
+                setColor(Color.parseColor("#F2131418"))
+                cornerRadius = dp(ctx, 28).toFloat()
+                setStroke(dp(ctx, 1), Color.parseColor("#33FFFFFF"))
             }
+            elevation = dp(ctx, 12).toFloat()
+        }
+        orb = GlowOrbView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(ctx, 88), dp(ctx, 88))
+        }
+        val brand = TextView(ctx).apply {
+            text = "MAPLE"
+            setTextColor(Color.parseColor("#9EA3B0"))
+            textSize = 11f
+            letterSpacing = 0.22f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
         }
         val head = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(ctx, 4) }
         }
         spinner = ProgressBar(ctx).apply {
             isIndeterminate = true
-            layoutParams = LinearLayout.LayoutParams(dp(ctx, 18), dp(ctx, 18)).apply {
-                rightMargin = dp(ctx, 8)
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#8AB4F8"))
+            layoutParams = LinearLayout.LayoutParams(dp(ctx, 16), dp(ctx, 16)).apply {
+                rightMargin = dp(ctx, 6)
             }
         }
         titleView = TextView(ctx).apply {
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
-            maxLines = 1
+            gravity = Gravity.CENTER
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
         head.addView(spinner)
         head.addView(titleView)
-        bodyView = TextView(ctx).apply {
-            setTextColor(Color.parseColor("#D7DAE0"))
+        queryView = TextView(ctx).apply {
+            setTextColor(Color.parseColor("#B8BECC"))
             textSize = 13f
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(ctx, 4) }
+        }
+        bodyView = TextView(ctx).apply {
+            setTextColor(Color.parseColor("#F1F3F7"))
+            textSize = 14f
             maxLines = 10
             ellipsize = TextUtils.TruncateAt.END
             setLineSpacing(0f, 1.15f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(ctx, 6) }
+            ).apply { topMargin = dp(ctx, 8) }
         }
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(ctx, 6) }
+            ).apply { topMargin = dp(ctx, 12) }
         }
-        linkButton = actionButton(ctx, "OPEN LINK", Color.parseColor("#8AB4F8")).apply {
+        linkButton = actionButton(ctx, "OPEN LINK", Color.parseColor("#8AB4F8"), Color.parseColor("#223A5E")).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(ctx, 10) }
             setOnClickListener {
                 val url = currentLink
                 if (!url.isNullOrBlank()) {
@@ -162,17 +227,20 @@ object SearchPopup {
                 removeCard()
             }
         }
-        val closeButton = actionButton(ctx, "CLOSE", Color.parseColor("#B8BCC4")).apply {
+        val closeButton = actionButton(ctx, "CLOSE", Color.parseColor("#C9CDD6"), Color.parseColor("#2A2C33")).apply {
             setOnClickListener { removeCard() }
         }
         row.addView(linkButton)
         row.addView(closeButton)
+        card.addView(orb)
+        card.addView(brand)
         card.addView(head)
+        card.addView(queryView)
         card.addView(bodyView)
         card.addView(row)
 
         val outer = FrameLayout(ctx).apply {
-            setPadding(dp(ctx, 12), 0, dp(ctx, 12), 0)
+            setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
             addView(card)
         }
         val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -191,31 +259,41 @@ object SearchPopup {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(ctx, 56)
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(ctx, 96)
         }
         try {
+            outer.alpha = 0f
             wm.addView(outer, params)
             root = outer
+            outer.animate().alpha(1f).setDuration(180L).start()
         } catch (ignored: Exception) {
             root = null
         }
     }
 
-    private fun actionButton(ctx: Context, label: String, color: Int): TextView =
+    private fun actionButton(ctx: Context, label: String, textColor: Int, fillColor: Int): TextView =
         TextView(ctx).apply {
             text = label
-            setTextColor(color)
+            setTextColor(textColor)
             textSize = 13f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+            letterSpacing = 0.05f
+            gravity = Gravity.CENTER
+            setPadding(dp(ctx, 18), dp(ctx, 9), dp(ctx, 18), dp(ctx, 9))
+            background = GradientDrawable().apply {
+                setColor(fillColor)
+                cornerRadius = dp(ctx, 20).toFloat()
+            }
         }
 
     private fun removeCard() {
         mainHandler.removeCallbacks(hideTask)
         val view = root ?: return
         root = null
+        orb = null
         titleView = null
+        queryView = null
         bodyView = null
         spinner = null
         linkButton = null
@@ -224,6 +302,109 @@ object SearchPopup {
             val wm = appContext?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             wm?.removeView(view)
         } catch (ignored: Exception) {
+        }
+    }
+
+    // Animated Siri-like glowing orb with soft colors and a rotating arc.
+    private class GlowOrbView(context: Context) : View(context) {
+        private var phase = 0f
+        private var searching = true
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val orbColors = intArrayOf(
+            Color.parseColor("#FF3B8BFF"),
+            Color.parseColor("#FF9B5CFF"),
+            Color.parseColor("#FFFF5CA8"),
+            Color.parseColor("#FF35E0FF"),
+            Color.parseColor("#FF3B8BFF")
+        )
+        private val ticker = object : Runnable {
+            override fun run() {
+                if (!isAttachedToWindow) return
+                phase += if (searching) 0.04f else 0.014f
+                if (phase > 1000f) phase = 0f
+                invalidate()
+                postOnAnimation(this)
+            }
+        }
+
+        fun setSearching(value: Boolean) {
+            searching = value
+            invalidate()
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            removeCallbacks(ticker)
+            postOnAnimation(ticker)
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(ticker)
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val base = minOf(width, height).toFloat()
+            val radius = base * 0.27f
+            val pulse = 0.5f + 0.5f * sin(phase * 1.6f)
+
+            val glowRadius = radius * (2.1f + if (searching) pulse * 0.45f else pulse * 0.12f)
+            glowPaint.shader = RadialGradient(
+                cx, cy, glowRadius,
+                intArrayOf(
+                    Color.argb(150, 80, 140, 255),
+                    Color.argb(90, 160, 90, 255),
+                    Color.argb(44, 255, 90, 180),
+                    Color.argb(0, 255, 90, 180)
+                ),
+                floatArrayOf(0f, 0.4f, 0.72f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, glowRadius, glowPaint)
+
+            val matrix = Matrix()
+            matrix.setRotate((phase * 52f) % 360f, cx, cy)
+            val sweep = SweepGradient(cx, cy, orbColors, null)
+            sweep.setLocalMatrix(matrix)
+            fillPaint.shader = sweep
+            canvas.drawCircle(cx, cy, radius, fillPaint)
+
+            // Soft bright center.
+            fillPaint.shader = RadialGradient(
+                cx - radius * 0.12f, cy - radius * 0.16f, radius * 1.05f,
+                intArrayOf(
+                    Color.argb(220, 255, 255, 255),
+                    Color.argb(60, 255, 255, 255),
+                    Color.argb(0, 255, 255, 255)
+                ),
+                floatArrayOf(0f, 0.42f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, radius, fillPaint)
+
+            val arcRadius = radius * 1.45f
+            val arcShade = SweepGradient(
+                cx, cy,
+                intArrayOf(Color.TRANSPARENT, Color.parseColor("#FF56E2FF")),
+                floatArrayOf(0f, 1f)
+            )
+            arcShade.setLocalMatrix(matrix)
+            arcPaint.shader = arcShade
+            arcPaint.strokeWidth = base * 0.05f
+            canvas.drawArc(
+                cx - arcRadius, cy - arcRadius, cx + arcRadius, cy + arcRadius,
+                (phase * 70f) % 360f,
+                if (searching) 240f else 130f,
+                false,
+                arcPaint
+            )
         }
     }
 }

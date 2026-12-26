@@ -113,6 +113,42 @@ object AppIntents {
         return true
     }
 
+    // Open the Maple chat screen. Used by the floating bubble shortcut and the voice command.
+    fun openMapleInterface(context: Context): Boolean {
+        return try {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // Voice and typed command that asks Maple to open its own chat screen.
+    fun isOpenInterfaceCommand(text: String): Boolean {
+        val lower = text.trim().lowercase().trim('.', '!', '?', ',')
+        return lower in OPEN_INTERFACE_PHRASES
+    }
+
+    private val OPEN_INTERFACE_PHRASES = setOf(
+        "tap the floating bubble",
+        "tap floating bubble",
+        "tap the bubble",
+        "open the floating bubble",
+        "open maple",
+        "open maple app",
+        "open maple interface",
+        "open interface",
+        "open the interface",
+        "open maple chat"
+    )
+
     fun listInstalledApps(context: Context): List<Pair<String, String>> {
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {

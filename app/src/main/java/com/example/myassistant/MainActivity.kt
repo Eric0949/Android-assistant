@@ -924,6 +924,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             return
         }
         if (!stealth) ChatUiBridge.addUser(text)
+        if (AppIntents.isOpenInterfaceCommand(command)) {
+            if (!stealth) appendAssistantMessage("Opening Maple.")
+            AppIntents.openMapleInterface(this)
+            return
+        }
         ChatUiBridge.updateStatus("Executing command...")
         isGenerating = true
         val currentPhoto = attachedPhoto ?: RichMediaHelper.pendingPhotoBitmap

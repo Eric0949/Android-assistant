@@ -1330,11 +1330,8 @@ class FloatingAssistantService : Service() {
                             .apply()
                         snapBubbleToX(view, lp, targetX)
                     } else {
-                        if (liveSessionActive) {
-                            enterStandbyMode()
-                        } else {
-                            startLiveSession("")
-                        }
+                        // Messenger-style shortcut: tap the floating bubble to open the Maple screen.
+                        openMapleInterface()
                     }
                     true
                 }
@@ -1348,6 +1345,12 @@ class FloatingAssistantService : Service() {
             hudLayoutParams = params
         } catch (ignored: Exception) {
         }
+    }
+
+    // Messenger-style shortcut: open the Maple chat screen from the floating bubble or a voice command.
+    private fun openMapleInterface() {
+        hideLiveCard()
+        AppIntents.openMapleInterface(this)
     }
 
     private fun snapBubbleToX(view: View, lp: WindowManager.LayoutParams, targetX: Int) {
@@ -1523,6 +1526,14 @@ class FloatingAssistantService : Service() {
         } else {
             mainHandler.postDelayed({ listenForWakeWord() }, 250L)
         }
+    }
+
+    private fun isOpenInterfaceVoiceCommand(text: String): Boolean {
+        val wake = ConversationManager.getWakeWord(this)
+        val spoken = text.trim()
+        val cleaned = ConversationManager.stripLeadingWakeWord(spoken, wake)
+            ?.ifBlank { spoken } ?: spoken
+        return AppIntents.isOpenInterfaceCommand(cleaned)
     }
 
     private fun isSleepCommand(text: String): Boolean {
@@ -1753,6 +1764,25 @@ class FloatingAssistantService : Service() {
             return
         }
         val wake = ConversationManager.getWakeWord(this)
+        // "tap the floating bubble" opens the Maple interface from any mode except sleep.
+        if (!isSleeping) {
+            val stealthOn = ConversationManager.isStealthModeOn(this)
+            val openHit = candidates.firstOrNull { raw ->
+                val spoken = raw.trim()
+                if (spoken.isEmpty()) return@firstOrNull false
+                if (stealthOn && !ConversationManager.hasLeadingWakeWord(spoken, wake)) {
+                    return@firstOrNull false
+                }
+                val cleaned = ConversationManager.stripLeadingWakeWord(spoken, wake)
+                    ?.ifBlank { spoken } ?: spoken
+                AppIntents.isOpenInterfaceCommand(cleaned)
+            }
+            if (openHit != null) {
+                openMapleInterface()
+                mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+                return
+            }
+        }
         if (isSleeping) {
             if (isWakeFromSleepCommand(candidates, wake)) {
                 continuousConversation = true
@@ -1945,7 +1975,9 @@ class FloatingAssistantService : Service() {
                 }
             },
             onTranscript = { text ->
-                if (isStandbyCommand(text)) {
+                if (isOpenInterfaceVoiceCommand(text)) {
+                    mainHandler.post { openMapleInterface() }
+                } else if (isStandbyCommand(text)) {
                     mainHandler.post { enterStandbyMode() }
                 } else if (isSleepCommand(text)) {
                     mainHandler.post { enterSleepMode() }

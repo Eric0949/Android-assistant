@@ -30,6 +30,11 @@ object LocalCommandEngine {
                 return MediaControllerHelper.controlMedia(context, "mute")
         }
 
+        if (AppIntents.isOpenInterfaceCommand(lower)) {
+            val ok = AppIntents.openMapleInterface(context)
+            return if (ok) "Opening Maple." else "Couldn't open Maple."
+        }
+
         val navPrefixes = listOf("navigate to ", "directions to ", "route to ", "go to ", "pumunta sa ", "papunta sa ")
         for (prefix in navPrefixes) {
             if (lower.startsWith(prefix) && lower.length > prefix.length) {
