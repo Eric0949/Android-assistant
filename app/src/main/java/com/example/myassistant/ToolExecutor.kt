@@ -19,6 +19,8 @@ object ToolExecutor {
             if (blocked != null) blocked else executeToolInner(context, name, argsJson)
         } catch (e: CommandCancelledException) {
             "Cancelled by the user. The command was stopped."
+        } catch (e: Exception) {
+            "Tool $name failed: ${e.message ?: "unknown error"}"
         } finally {
             CommandCancel.endTool()
         }

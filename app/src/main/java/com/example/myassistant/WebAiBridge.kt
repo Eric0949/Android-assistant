@@ -26,6 +26,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -70,6 +71,7 @@ object WebAiBridge {
     )
 
     private val cookieExecutor = Executors.newSingleThreadExecutor()
+    private const val ASK_TIMEOUT_MS = 90_000L
     // Only one prompt may use the Web AI page at a time.
     private val askMutex = Mutex()
     // Number of prompts sent in the current web chat. A long thread is reset.
@@ -79,7 +81,7 @@ object WebAiBridge {
     @Volatile
     private var hostActivityRef: java.lang.ref.WeakReference<Activity>? = null
     @Volatile
-    private var overlayAttached: Boolean = false
+    private var attachedWindow: String? = null
     @Volatile
     private var sharedWebView: WebView? = null
     @Volatile
@@ -282,23 +284,28 @@ object WebAiBridge {
     // input events work even when the Web AI settings dialog is closed.
     private fun attachToActivityWindow(context: Context, wv: WebView): Boolean {
         if (wv.isAttachedToWindow) return true
-        var ctx: Context? = context
-        while (ctx is ContextWrapper && ctx !is Activity) {
-            ctx = ctx.baseContext
+        return try {
+            var ctx: Context? = context
+            while (ctx is ContextWrapper && ctx !is Activity) {
+                ctx = ctx.baseContext
+            }
+            val host = hostActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+            val activity = (ctx as? Activity) ?: host ?: return false
+            val decor = activity.window?.decorView as? ViewGroup ?: return false
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.alpha = 0f
+            wv.isClickable = false
+            wv.isFocusable = false
+            wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            decor.addView(wv, 0, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            attachedWindow = "activity"
+            true
+        } catch (ignored: Exception) {
+            false
         }
-        val host = hostActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
-        val activity = (ctx as? Activity) ?: host ?: return false
-        val decor = activity.window?.decorView as? ViewGroup ?: return false
-        (wv.parent as? ViewGroup)?.removeView(wv)
-        wv.alpha = 0f
-        wv.isClickable = false
-        wv.isFocusable = false
-        wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        decor.addView(wv, 0, ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        return true
     }
 
     // Attach the WebView to an invisible overlay window so the bridge also works
@@ -334,7 +341,7 @@ object WebAiBridge {
                 y = 0
             }
             wm.addView(wv, lp)
-            overlayAttached = true
+            attachedWindow = "overlay"
             true
         } catch (e: Exception) {
             false
@@ -354,8 +361,9 @@ object WebAiBridge {
     }
 
     private fun detachFromWindow(context: Context, wv: WebView) {
-        if (overlayAttached) {
-            overlayAttached = false
+        val where = attachedWindow
+        attachedWindow = null
+        if (where == "overlay") {
             try {
                 val wm = context.applicationContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 wm.removeView(wv)
@@ -363,7 +371,10 @@ object WebAiBridge {
             }
             return
         }
-        (wv.parent as? ViewGroup)?.removeView(wv)
+        try {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+        } catch (ignored: Exception) {
+        }
     }
 
     fun reloadConfiguredUrl(context: Context) {
@@ -399,6 +410,21 @@ object WebAiBridge {
         jpegBytes: ByteArray? = null,
         onProgress: (String) -> Unit = {}
     ): WebAiResult = askMutex.withLock {
+        try {
+            withTimeoutOrNull(ASK_TIMEOUT_MS) {
+                askWebsiteAgentLocked(context, prompt, jpegBytes, onProgress)
+            } ?: WebAiResult(false, "Web AI took too long. Try the search again.")
+        } catch (e: Exception) {
+            WebAiResult(false, "Web AI bridge error: ${e.message ?: "unknown error"}")
+        }
+    }
+
+    private suspend fun askWebsiteAgentLocked(
+        context: Context,
+        prompt: String,
+        jpegBytes: ByteArray?,
+        onProgress: (String) -> Unit
+    ): WebAiResult {
         val cfg = loadConfig(context)
         var attachedByBridge = false
         var attachedOk = false
@@ -439,16 +465,16 @@ object WebAiBridge {
         }
         suspend fun release() {
             if (attachedByBridge) {
-                withContext(Dispatchers.Main) { detachFromWindow(context, wv) }
+                withContext(NonCancellable + Dispatchers.Main) { detachFromWindow(context, wv) }
             }
         }
         if (!attachedOk) {
             release()
-            return@withLock WebAiResult(false, "Web AI window is not available. Allow Display over other apps, or open Maple chat, then try again.")
+            return WebAiResult(false, "Web AI window is not available. Allow Display over other apps, or open Maple chat, then try again.")
         }
         if (attachedByBridge) delay(300L)
         try {
-            askWebsiteAgentInner(context, prompt, jpegBytes, cfg, wv, onProgress)
+            return askWebsiteAgentInner(context, prompt, jpegBytes, cfg, wv, onProgress)
         } finally {
             release()
         }

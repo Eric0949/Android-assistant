@@ -2283,7 +2283,7 @@ class FloatingAssistantService : Service() {
                         break
                     }
                     val read = recorder.read(buf, 0, buf.size)
-                    if (read > 0 && !modelSpeaking && client.isConnected() && isActive) {
+                    if (read > 0 && !modelSpeaking && !client.isToolRunning() && client.isConnected() && isActive) {
                         val chunk = buf.copyOf(read)
                         client.sendPcm16kChunk(chunk)
                         synchronized(turnPcmLock) {

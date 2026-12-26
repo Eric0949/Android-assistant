@@ -943,19 +943,27 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             val wantsWebAi = searchIntent || RichMediaHelper.isImageGenerationPrompt(command)
             if (!stealth && webCfg.enabled && wantsWebAi && !RichMediaHelper.isVideoGenerationPrompt(command)) {
                 val jpegBytes = currentPhoto?.let { bitmapToUploadJpeg(it) }
-                val result = WebAiBridge.askWebsiteAgent(
-                    context = this@MainActivity,
-                    prompt = command,
-                    jpegBytes = jpegBytes,
-                    onProgress = { ChatUiBridge.updateStatus(it) }
-                )
-                val webReply = result.reply
+                val result = try {
+                    WebAiBridge.askWebsiteAgent(
+                        context = this@MainActivity,
+                        prompt = command,
+                        jpegBytes = jpegBytes,
+                        onProgress = { ChatUiBridge.updateStatus(it) }
+                    )
+                } catch (e: Exception) {
+                    WebAiResult(false, "Web search failed: ${e.message ?: "unknown error"}")
+                }
+                val webReply = result.reply.ifBlank {
+                    if (result.ok) "Web AI returned an empty reply. Try the search again."
+                    else "Web search failed. Open Web AI URL Bridge and check the sign in."
+                }
                 val linkCards = if (result.ok) RichMediaHelper.extractLinksFromReply(command, webReply) else emptyList()
                 val videoCards = result.videos.map { uri ->
                     WebLinkCard(title = "Play Web AI video", url = uri, isVideo = true)
                 }
                 val cards = linkCards + videoCards
                 isGenerating = false
+                ChatUiBridge.updateStatus("")
                 appendAssistantMessage(
                     webReply,
                     bitmap = result.images.firstOrNull(),

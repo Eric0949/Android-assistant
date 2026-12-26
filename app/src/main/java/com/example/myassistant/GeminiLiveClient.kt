@@ -94,6 +94,8 @@ class GeminiLiveClient(
     private var interactionInProgress = false
     @Volatile
     private var cancelRequested = false
+    @Volatile
+    private var toolRunning = false
     private val replyBuffer = StringBuilder()
     private val replyLock = Any()
     private val writeLock = Any()
@@ -113,6 +115,9 @@ class GeminiLiveClient(
     fun isConnected(): Boolean = connected
 
     fun isStealthTurn(): Boolean = stealthTurn
+
+    // True while a tool is running (for example a long web search).
+    fun isToolRunning(): Boolean = toolRunning
 
     fun activeModel(): String = activeModelId
 
@@ -246,6 +251,7 @@ class GeminiLiveClient(
         connected = false
         setupComplete = false
         interactionInProgress = false
+        toolRunning = false
         if (activeInstance === this) activeInstance = null
         AgentRouter.clearActiveRole()
         lastFrameSig = ""
@@ -515,6 +521,8 @@ class GeminiLiveClient(
                 ?.let { transcript ->
                     if (Autopilot.handleGateSpeech(context, transcript, takeTurnPcm)) return
                     if (handleCancelSpeech(transcript)) return
+                    // Ignore extra speech while a tool is running, so a long search does not get cut off.
+                    if (toolRunning) return@let
                     val alreadyDecided = synchronized(turnLock) { turnDecided }
                     if (!alreadyDecided) {
                         val wake = ConversationManager.getWakeWord(context)
@@ -779,29 +787,38 @@ class GeminiLiveClient(
 
     private fun executeToolCalls(calls: JSONArray) {
         scope.launch {
-            val responses = JSONArray()
-            for (i in 0 until calls.length()) {
-                if (CommandCancel.isCancelled()) break
-                val c = calls.getJSONObject(i)
-                val id = c.optString("id")
-                val name = c.getString("name")
-                val args = c.optJSONObject("args")?.toString() ?: "{}"
-                val result = ToolExecutor.executeTool(context, name, args)
-                responses.put(
-                    JSONObject()
-                        .put("id", id)
-                        .put("name", name)
-                        .put("response", JSONObject().put("result", result))
-                )
-            }
-            Autopilot.clearGateMute()
-            sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
-            AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                if (b64 != null && connected) {
-                    lastFrameSig = computeQuickSignature(b64)
-                    lastFrameLen = b64.length
-                    sendScreenJpegBase64(b64)
+            toolRunning = true
+            try {
+                val responses = JSONArray()
+                for (i in 0 until calls.length()) {
+                    if (CommandCancel.isCancelled()) break
+                    val c = calls.getJSONObject(i)
+                    val id = c.optString("id")
+                    val name = c.getString("name")
+                    val args = c.optJSONObject("args")?.toString() ?: "{}"
+                    val result = try {
+                        ToolExecutor.executeTool(context, name, args)
+                    } catch (e: Exception) {
+                        "Tool failed: ${e.message ?: name}"
+                    }
+                    responses.put(
+                        JSONObject()
+                            .put("id", id)
+                            .put("name", name)
+                            .put("response", JSONObject().put("result", result))
+                    )
                 }
+                Autopilot.clearGateMute()
+                sendTextFrame(JSONObject().put("toolResponse", JSONObject().put("functionResponses", responses)).toString())
+                AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
+                    if (b64 != null && connected) {
+                        lastFrameSig = computeQuickSignature(b64)
+                        lastFrameLen = b64.length
+                        sendScreenJpegBase64(b64)
+                    }
+                }
+            } finally {
+                toolRunning = false
             }
         }
     }
