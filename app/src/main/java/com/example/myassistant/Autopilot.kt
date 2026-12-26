@@ -77,6 +77,7 @@ object Autopilot {
             .getBoolean(KEY_ENABLED, false)
 
     fun setEnabled(context: Context, enabled: Boolean) {
+        val wasEnabled = isEnabled(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ENABLED, enabled)
@@ -84,10 +85,15 @@ object Autopilot {
         if (enabled) {
             // Stealth mode and pilot mode never run at the same time.
             ConversationManager.setStealthMode(context, false)
+            MapleHudModeStore.setActive(context, MapleHudMode.AUTOPILOT)
             // Clear standby and start listening without a wake word.
             FloatingAssistantService.onAutopilotEnabled(context)
         } else {
             resolveGate(gateGeneration, false)
+            if (wasEnabled || MapleHudModeStore.active(context) == MapleHudMode.AUTOPILOT) {
+                MapleHudModeStore.setActive(context, MapleHudMode.STANDARD)
+                FloatingAssistantService.onAutopilotDisabled(context)
+            }
         }
     }
 
@@ -97,6 +103,9 @@ object Autopilot {
             .edit()
             .putBoolean(KEY_ENABLED, false)
             .apply()
+        if (MapleHudModeStore.active(context) == MapleHudMode.AUTOPILOT) {
+            MapleHudModeStore.setActive(context, MapleHudMode.STANDARD)
+        }
         resolveGate(gateGeneration, false)
     }
 

@@ -161,6 +161,9 @@ object ConversationManager {
         if (enabled) {
             // Stealth mode and pilot mode never run at the same time.
             Autopilot.disableForStealth(context)
+            MapleHudModeStore.setActive(context, MapleHudMode.STEALTH)
+        } else if (MapleHudModeStore.active(context) == MapleHudMode.STEALTH) {
+            MapleHudModeStore.setActive(context, MapleHudMode.STANDARD)
         }
     }
 

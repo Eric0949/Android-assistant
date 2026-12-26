@@ -83,6 +83,10 @@ object AIAvatar {
         private set
 
     @Volatile
+    var hudMode: MapleHudMode = MapleHudMode.STANDARD
+        private set
+
+    @Volatile
     private var lastAudioAtMs: Long = 0L
 
     @Volatile
@@ -157,6 +161,13 @@ object AIAvatar {
 
     fun setEmotion(nextEmotion: String) {
         emotion = AvatarEmotion.from(nextEmotion)
+    }
+
+    fun setHudMode(mode: MapleHudMode) {
+        hudMode = mode
+        stealthMode = mode == MapleHudMode.STEALTH
+        silentMode = mode == MapleHudMode.SILENT
+        autopilotMode = mode == MapleHudMode.AUTOPILOT
     }
 
     fun setStealthMode(enabled: Boolean) {

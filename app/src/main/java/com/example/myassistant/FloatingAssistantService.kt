@@ -121,6 +121,13 @@ class FloatingAssistantService : Service() {
                 .apply()
             activeInstance?.mainHandler?.post { activeInstance?.resumeForAutopilot() }
         }
+
+        // Autopilot was turned OFF: restore Standard mode and stop the pilot session.
+        fun onAutopilotDisabled(context: Context) {
+            val app = context.applicationContext
+            MapleHudModeStore.setActive(app, MapleHudMode.STANDARD)
+            activeInstance?.mainHandler?.post { activeInstance?.handleAutopilotDisabled() }
+        }
     }
 
     private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING, STEALTH, SILENT }
@@ -162,6 +169,7 @@ class FloatingAssistantService : Service() {
         private val modePalette = IntArray(4)
         private var stealthLook = false
         private var silentLook = false
+        private var autopilotLook = false
 
         @Volatile
         private var liveAudioLevel = 0f
@@ -204,7 +212,6 @@ class FloatingAssistantService : Service() {
         fun setState(newMode: HudMode, compact: Boolean) {
             mode = newMode
             compactMode = compact
-            AIAvatar.setAutopilotMode(Autopilot.isEnabled(context))
             liveHudStyle = MaplePersonaStore.getLiveHud(context)
             hudAvatarStyle = MaplePersonaStore.getAvatar(context)
             ModeLookStore.load(context)
@@ -217,17 +224,24 @@ class FloatingAssistantService : Service() {
         }
 
         private fun syncModeLook() {
-            stealthLook = mode == HudMode.STEALTH || AIAvatar.stealthMode
-            silentLook = mode == HudMode.SILENT || AIAvatar.silentMode
+            val lookMode = AIAvatar.hudMode
+            stealthLook = lookMode == MapleHudMode.STEALTH
+            silentLook = lookMode == MapleHudMode.SILENT
+            autopilotLook = lookMode == MapleHudMode.AUTOPILOT
             val src = when {
-                stealthLook -> modeColors(ModeLookStore.stealthColor)
-                silentLook -> modeColors(ModeLookStore.silentColor, 0.90f)
-                !ModeLookStore.isNormalDefault() -> modeColors(ModeLookStore.normalColor)
+                stealthLook -> modeColors(Color.parseColor("#35F5B8"))
+                silentLook -> modeColors(Color.parseColor("#9EC6E8"), 0.90f)
+                autopilotLook -> intArrayOf(
+                    Color.parseColor("#5CE1FF"),
+                    Color.parseColor("#FFD67A"),
+                    Color.parseColor("#5CE1FF"),
+                    Color.parseColor("#FFD67A")
+                )
                 else -> intArrayOf(
-                    Color.rgb(10, 132, 255),
-                    Color.rgb(191, 90, 242),
-                    Color.rgb(255, 55, 95),
-                    Color.rgb(48, 209, 255)
+                    Color.parseColor("#58E8FF"),
+                    Color.WHITE,
+                    Color.parseColor("#78E1FF"),
+                    Color.parseColor("#3AA0FF")
                 )
             }
             for (i in 0 until 4) modePalette[i] = src[i]
@@ -250,15 +264,19 @@ class FloatingAssistantService : Service() {
             val bright: Float
             if (stealthLook) {
                 mark = ModeLookStore.stealthMark
-                base = ModeLookStore.stealthColor
+                base = Color.parseColor("#35F5B8")
                 bright = 1f
             } else if (silentLook) {
                 mark = ModeLookStore.silentMark
-                base = ModeLookStore.silentColor
+                base = Color.parseColor("#9EC6E8")
                 bright = 0.95f
+            } else if (autopilotLook) {
+                mark = ModeLookStore.normalMark
+                base = Color.parseColor("#FFD67A")
+                bright = 1f
             } else {
                 mark = ModeLookStore.normalMark
-                base = ModeLookStore.normalColor
+                base = Color.parseColor("#58E8FF")
                 bright = 1f
             }
             if (mark == ModeMark.NONE) return
@@ -473,22 +491,23 @@ class FloatingAssistantService : Service() {
             thinking: Boolean
         ) {
             val isDataMesh = hudAvatarStyle == MapleAvatarStyle.DATA_MESH || hudAvatarStyle == MapleAvatarStyle.HOLO
-            val primary = when {
-                stealthLook -> ModeLookStore.stealthColor
-                silentLook -> ModeLookStore.silentColor
-                !ModeLookStore.isNormalDefault() -> ModeLookStore.normalColor
-                isDataMesh && thinking -> Color.parseColor("#A292FF")
-                isDataMesh && responding -> Color.parseColor("#78E1FF")
-                isDataMesh -> Color.parseColor("#58E8FF")
-                responding -> Color.parseColor("#FFAE19")
-                else -> Color.parseColor("#E08A12")
+            val primary = when (AIAvatar.hudMode) {
+                MapleHudMode.STEALTH -> Color.parseColor("#35F5B8")
+                MapleHudMode.SILENT -> Color.parseColor("#9EC6E8")
+                MapleHudMode.AUTOPILOT -> Color.parseColor("#5CE1FF")
+                else -> when {
+                    isDataMesh && thinking -> Color.parseColor("#A292FF")
+                    isDataMesh && responding -> Color.parseColor("#78E1FF")
+                    isDataMesh -> Color.parseColor("#58E8FF")
+                    responding -> Color.parseColor("#FFAE19")
+                    else -> Color.parseColor("#E08A12")
+                }
             }
-            val accent = when {
-                stealthLook -> ModeLookStore.tone(ModeLookStore.stealthColor, 0.85f, 1f)
-                silentLook -> ModeLookStore.tone(ModeLookStore.silentColor, 0.85f, 1f)
-                !ModeLookStore.isNormalDefault() -> ModeLookStore.tone(ModeLookStore.normalColor, 0.85f, 1f)
-                isDataMesh -> Color.WHITE
-                else -> Color.parseColor("#FFF4D2")
+            val accent = when (AIAvatar.hudMode) {
+                MapleHudMode.STEALTH -> Color.parseColor("#D8FFF4")
+                MapleHudMode.SILENT -> Color.parseColor("#EAF4FF")
+                MapleHudMode.AUTOPILOT -> Color.parseColor("#FFD67A")
+                else -> if (isDataMesh) Color.WHITE else Color.parseColor("#FFF4D2")
             }
             MaplePersonaStore.drawFloatingBubble(
                 canvas = canvas,
@@ -1397,10 +1416,8 @@ class FloatingAssistantService : Service() {
     }
 
     private fun setHudMode(mode: HudMode, detail: String = "") {
-        val stealthNow = mode == HudMode.STEALTH || liveClient?.isStealthTurn() == true
-        AIAvatar.setStealthMode(stealthNow)
-        AIAvatar.setSilentMode(isStandby)
-        AIAvatar.setAutopilotMode(Autopilot.isEnabled(this))
+        // Standby (Silent) always shows the SILENT mode; other modes use the saved active mode.
+        AIAvatar.setHudMode(MapleHudModeStore.lookMode(this, isStandby))
         val effectiveMode = when {
             isSleeping || isDestroying -> HudMode.HIDDEN
             isStandby -> HudMode.SILENT
@@ -1500,9 +1517,176 @@ class FloatingAssistantService : Service() {
         isSleeping = false
         saveStandbyState(false)
         refreshNotification()
-        if (!liveSessionActive) {
+        AIAvatar.setHudMode(MapleHudModeStore.lookMode(this, isStandby))
+        if (liveSessionActive) {
+            setHudMode(currentHudMode)
+        } else {
+            setHudMode(HudMode.HIDDEN)
             mainHandler.postDelayed({ listenForWakeWord() }, 250L)
         }
+    }
+
+    // Autopilot was turned OFF: restore Standard mode and stop the autopilot live session.
+    private fun handleAutopilotDisabled() {
+        if (isDestroying) return
+        MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+        if (liveSessionActive) {
+            stopLiveSession(unexpectedClose = false)
+        } else if (!isStandby && !isSleeping) {
+            setHudMode(HudMode.HIDDEN)
+        }
+        refreshNotification()
+    }
+
+    // --- Voice Mode Commands (Standard, Stealth, Silent, Autopilot on/off) ---
+
+    private enum class VoiceModeCommand { STANDARD, STEALTH, SILENT, AUTOPILOT_ON, AUTOPILOT_OFF }
+
+    private fun normalizeVoicePhrase(raw: String): String {
+        val wake = ConversationManager.getWakeWord(this)
+        var text = raw.trim().lowercase().trim('.', '!', '?', ',', ';', ':', '-')
+        val stripped = ConversationManager.stripLeadingWakeWord(text, wake)
+        if (!stripped.isNullOrBlank()) {
+            text = stripped.trim().lowercase().trim('.', '!', '?', ',', ';', ':', '-')
+        }
+        text = text
+            .replace(Regex("^(?:please|can you|could you|maple|hey maple|ok maple)\\s+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('.', '!', '?', ',', ';', ':', '-')
+        return text
+    }
+
+    private fun detectVoiceModeCommand(raw: String): VoiceModeCommand? {
+        val phrase = normalizeVoicePhrase(raw)
+        if (phrase.isEmpty()) return null
+        val autopilotOff = setOf(
+            "autopilot off", "pilot off", "pilot mode off", "autopilot mode off",
+            "turn off autopilot", "turn off pilot mode", "switch off autopilot",
+            "disable autopilot", "stop autopilot", "cancel autopilot", "exit autopilot",
+            "deactivate autopilot", "autopilot disabled", "pilot mode disable", "autopilot mode disable"
+        )
+        if (phrase in autopilotOff) return VoiceModeCommand.AUTOPILOT_OFF
+        val stealthOff = setOf(
+            "stealth off", "stealth mode off", "cancel stealth mode", "cancel stealth",
+            "exit stealth", "exit stealth mode", "disable stealth", "turn off stealth",
+            "turn off stealth mode"
+        )
+        if (phrase in stealthOff) return VoiceModeCommand.STANDARD
+        val autopilotOn = setOf(
+            "autopilot mode", "pilot mode", "autopilot on", "pilot on", "autopilot mode on",
+            "pilot mode on", "turn on autopilot", "turn on pilot mode", "switch on autopilot",
+            "enable autopilot", "start autopilot", "activate autopilot", "go autopilot",
+            "autopilot", "pilot mode activate", "autopilot mode activate"
+        )
+        if (phrase in autopilotOn) return VoiceModeCommand.AUTOPILOT_ON
+        val stealthOn = setOf(
+            "stealth mode", "ninja mode", "stealth mode on", "ninja mode on",
+            "activate stealth mode", "enter stealth mode", "go stealth", "stealth on",
+            "ninja", "stealth mode activate", "ninja data mesh", "stealth data mesh",
+            "ninja mode activate"
+        )
+        if (phrase in stealthOn) return VoiceModeCommand.STEALTH
+        val silent = setOf(
+            "silent mode", "silent mode on", "standby mode", "quiet mode", "go silent",
+            "enter silent mode", "enter standby", "standby", "silent", "tahimik muna",
+            "tahimik", "be quiet", "stay silent", "go on standby", "go quiet"
+        )
+        if (phrase in silent) return VoiceModeCommand.SILENT
+        val standard = setOf(
+            "standard mode", "normal mode", "standard", "normal", "standard mode on",
+            "normal mode on", "default mode", "standard data mesh", "normal data mesh",
+            "switch to standard", "switch to normal", "standard mode activate"
+        )
+        if (phrase in standard) return VoiceModeCommand.STANDARD
+        return null
+    }
+
+    private fun applyVoiceModeCommand(cmd: VoiceModeCommand, fromWake: Boolean) {
+        when (cmd) {
+            VoiceModeCommand.SILENT -> {
+                enterStandbyMode()
+            }
+            VoiceModeCommand.AUTOPILOT_OFF -> {
+                if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                val wasOn = Autopilot.isEnabled(this)
+                if (wasOn) {
+                    Autopilot.setEnabled(this, false)
+                } else {
+                    MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+                    setHudMode(HudMode.HIDDEN)
+                }
+                AIAvatar.speak("Autopilot mode is off.", this)
+            }
+            VoiceModeCommand.AUTOPILOT_ON -> {
+                if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                if (!Autopilot.isEnabled(this)) {
+                    Autopilot.setEnabled(this, true)
+                } else {
+                    isStandby = false
+                    isSleeping = false
+                    MapleHudModeStore.setActive(this, MapleHudMode.AUTOPILOT)
+                    setHudMode(if (liveSessionActive) currentHudMode else HudMode.HIDDEN)
+                    if (!liveSessionActive) {
+                        mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+                    }
+                }
+                if (liveSessionActive) {
+                    mainHandler.postDelayed({
+                        if (liveSessionActive) liveClient?.sendClientText(
+                            "Maple mode update: Autopilot mode is now ON and stealth mode is OFF. " +
+                                "The wake word is not needed. Run tasks step by step; the app handles spoken yes gates and checkpoints. " +
+                                "Reply with one short sentence confirming autopilot is on."
+                        )
+                    }, 900L)
+                }
+                if (fromWake && !liveSessionActive) {
+                    AIAvatar.speak("Autopilot mode is on.", this)
+                }
+            }
+            VoiceModeCommand.STEALTH -> {
+                if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                ConversationManager.setStealthMode(this, true)
+                if (liveSessionActive) {
+                    setHudMode(HudMode.STEALTH)
+                } else if (!isStandby && !isSleeping) {
+                    continuousConversation = true
+                    startLiveSession("", true)
+                }
+            }
+            VoiceModeCommand.STANDARD -> {
+                if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                val wasAutopilot = Autopilot.isEnabled(this)
+                if (wasAutopilot) {
+                    Autopilot.setEnabled(this, false)
+                }
+                ConversationManager.setStealthMode(this, false)
+                MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+                if (liveSessionActive) {
+                    setHudMode(if (modelSpeaking) HudMode.RESPONDING else HudMode.LISTENING, "STANDARD MODE")
+                    mainHandler.postDelayed({
+                        if (liveSessionActive) liveClient?.sendClientText(
+                            "Maple mode update: Standard mode is now ON. Autopilot and stealth are OFF. " +
+                                "Reply with one short sentence confirming standard mode."
+                        )
+                    }, 700L)
+                } else if (wasAutopilot) {
+                    setHudMode(HudMode.HIDDEN)
+                    AIAvatar.speak("Standard mode.", this)
+                } else if (fromWake) {
+                    continuousConversation = true
+                    startLiveSession("Maple mode is now Standard mode. Confirm with one short sentence.")
+                } else {
+                    setHudMode(HudMode.HIDDEN)
+                    AIAvatar.speak("Standard mode.", this)
+                }
+            }
+        }
+    }
+
+    private fun handleLiveModeCommand(raw: String) {
+        val cmd = detectVoiceModeCommand(raw) ?: return
+        applyVoiceModeCommand(cmd, fromWake = false)
     }
 
     // Full stop: cancel running work, end live voice, and stop wake-word listening.
@@ -1527,6 +1711,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun enterStandbyMode() {
+        if (isStandby) return
         isStandby = true
         isSleeping = false
         continuousConversation = false
@@ -1833,6 +2018,16 @@ class FloatingAssistantService : Service() {
                     listenForWakeWord()
                     return@launch
                 }
+                val standbyModeCmd = detectVoiceModeCommand(wakeHit)
+                if (standbyModeCmd != null) {
+                    if (standbyModeCmd == VoiceModeCommand.SILENT) {
+                        listenForWakeWord()
+                        return@launch
+                    }
+                    exitStandbyMode(startLiveNow = false)
+                    applyVoiceModeCommand(standbyModeCmd, fromWake = true)
+                    return@launch
+                }
                 val remainder = ConversationManager.stripLeadingWakeWord(wakeHit, wake)
                     ?: ConversationManager.stripWakeWord(wakeHit, wake)
                 val stealth = applyStealthCommand(wakeHit, wake)
@@ -1870,6 +2065,11 @@ class FloatingAssistantService : Service() {
                     listenForWakeWord()
                     return@launch
                 }
+                val contModeCmd = detectVoiceModeCommand(first)
+                if (contModeCmd != null) {
+                    applyVoiceModeCommand(contModeCmd, fromWake = true)
+                    return@launch
+                }
                 val cleaned = ConversationManager.stripLeadingWakeWord(first, wake)
                     ?: ConversationManager.stripWakeWord(first, wake).ifBlank { first }
                 val stealth = applyStealthCommand(first, wake)
@@ -1896,6 +2096,11 @@ class FloatingAssistantService : Service() {
                 return@launch
             }
             continuousConversation = true
+            val wakeModeCmd = detectVoiceModeCommand(matched)
+            if (wakeModeCmd != null) {
+                applyVoiceModeCommand(wakeModeCmd, fromWake = true)
+                return@launch
+            }
             val remainder = ConversationManager.stripLeadingWakeWord(matched, wake)
                 ?: ConversationManager.stripWakeWord(matched, wake)
             val stealth = applyStealthCommand(matched, wake)
@@ -2061,6 +2266,13 @@ class FloatingAssistantService : Service() {
             },
             onUserCancel = {
                 mainHandler.post { stopEverything() }
+            },
+            onUserTranscript = { text ->
+                mainHandler.post {
+                    if (detectVoiceModeCommand(text) != null) {
+                        handleLiveModeCommand(text)
+                    }
+                }
             }
         )
         liveClient = client

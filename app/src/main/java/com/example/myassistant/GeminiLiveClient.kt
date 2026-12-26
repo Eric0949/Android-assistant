@@ -27,7 +27,8 @@ class GeminiLiveClient(
     private val onTranscript: (String) -> Unit,
     private val onStatus: (String) -> Unit,
     private val takeTurnPcm: () -> ByteArray = { ByteArray(0) },
-    private val onUserCancel: () -> Unit = {}
+    private val onUserCancel: () -> Unit = {},
+    private val onUserTranscript: (String) -> Unit = {}
 ) {
     companion object {
         const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
@@ -464,6 +465,7 @@ class GeminiLiveClient(
             "Google Search is built in: when a question needs live facts (prices, news, sports, stores, weather, software versions, reviews), search on your own and answer naturally in voice without extra code. " +
             "When a chat message arrives through the proactive Second Brain flow, give a 2-sentence opinion in the user's style, then ask if the user wants a draft reply. Never send or type anything without the user's yes. " +
             "When the user says \"tap the floating bubble\" or asks to open the Maple interface, call open_app with package_name \"Maple\" right away to open the Maple chat screen. " +
+            "Maple HUD modes can change by voice: \"stealth mode\" or \"ninja mode\" (Stealth), \"autopilot mode\" or \"pilot mode\" (Autopilot), \"autopilot off\" (Autopilot off), \"silent mode\" or \"standby mode\" (Silent / Standby), and \"standard mode\" or \"normal mode\" (Standard). The app switches the mode itself; when the user gives a mode command, keep any spoken reply to one short confirmation sentence. " +
             "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
             "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +
@@ -588,6 +590,7 @@ class GeminiLiveClient(
                         val rejected = synchronized(turnLock) { turnOwnerRejected }
                         if (!rejected) {
                             if (!stealthTurn) ChatUiBridge.addUser(transcript)
+                            onUserTranscript(transcript)
                             onTranscript(transcript)
                         }
                     }
@@ -764,6 +767,7 @@ class GeminiLiveClient(
             if (speakerMismatch && !stealthTurn) VoiceProfileManager.sayNotRecognized(context)
             return
         }
+        onUserTranscript(transcript)
         if (stealthTurn) {
             buffered.first.fill(0)
         } else {
