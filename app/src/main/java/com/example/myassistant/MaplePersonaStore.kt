@@ -1053,6 +1053,7 @@ object MaplePersonaStore {
         }
 
         val jawOpen = vis.open.coerceIn(0f, 1f)
+        val noMouth = AIAvatar.silentMode
         val lipWide = vis.wide.coerceIn(0f, 1f)
         val lipRound = vis.round.coerceIn(0f, 1f)
         val smile = clamp(emo.smileCurve * 6.5f + 0.22f, -0.2f, 1f)
@@ -1111,29 +1112,31 @@ object MaplePersonaStore {
                 y -= v.cheekW * smile * 0.032f
                 z += v.cheekW * smile * 0.02f
 
-                val cW = v.cornerLW + v.cornerRW
-                if (cW > 0.001f) {
-                    val sign = if (v.cornerRW > v.cornerLW) 1f else -1f
-                    y -= cW * smile * 0.062f
-                    x += sign * cW * (smile * 0.04f + lipWide * 0.04f - lipRound * 0.045f)
-                    z -= cW * smile * 0.028f
-                }
+                if (!noMouth) {
+                    val cW = v.cornerLW + v.cornerRW
+                    if (cW > 0.001f) {
+                        val sign = if (v.cornerRW > v.cornerLW) 1f else -1f
+                        y -= cW * smile * 0.062f
+                        x += sign * cW * (smile * 0.04f + lipWide * 0.04f - lipRound * 0.045f)
+                        z -= cW * smile * 0.028f
+                    }
 
-                if (v.upperLipW > 0.001f) {
-                    y -= v.upperLipW * (jawOpen * 0.036f + lipWide * 0.01f)
-                    z += v.upperLipW * (lipRound * 0.052f + jawOpen * 0.014f)
-                }
-                if (v.lowerLipW > 0.001f) {
-                    y += v.lowerLipW * jawOpen * 0.044f
-                    z += v.lowerLipW * lipRound * 0.055f
-                }
-                if (v.jawW > 0.001f && jawOpen > 0.001f) {
-                    val ang = jawOpen * 0.24f * v.jawW
-                    val dy = y - jawPivotY
-                    val ca = cos(ang.toDouble()).toFloat()
-                    val sa = sin(ang.toDouble()).toFloat()
-                    y = jawPivotY + dy * ca + z * sa
-                    z = -dy * sa + z * ca
+                    if (v.upperLipW > 0.001f) {
+                        y -= v.upperLipW * (jawOpen * 0.036f + lipWide * 0.01f)
+                        z += v.upperLipW * (lipRound * 0.052f + jawOpen * 0.014f)
+                    }
+                    if (v.lowerLipW > 0.001f) {
+                        y += v.lowerLipW * jawOpen * 0.044f
+                        z += v.lowerLipW * lipRound * 0.055f
+                    }
+                    if (v.jawW > 0.001f && jawOpen > 0.001f) {
+                        val ang = jawOpen * 0.24f * v.jawW
+                        val dy = y - jawPivotY
+                        val ca = cos(ang.toDouble()).toFloat()
+                        val sa = sin(ang.toDouble()).toFloat()
+                        y = jawPivotY + dy * ca + z * sa
+                        z = -dy * sa + z * ca
+                    }
                 }
             }
 
@@ -1299,7 +1302,7 @@ object MaplePersonaStore {
             canvas.drawPath(tmpPath, wirePaint)
         }
 
-        val closedFade = clamp(1f - jawOpen * 2.8f, 0f, 1f)
+        val closedFade = if (noMouth) 0f else clamp(1f - jawOpen * 2.8f, 0f, 1f)
         if (closedFade > 0.05f) {
             val smileLift = smile * 0.068f
             val wMod = 0.25f + smile * 0.03f
@@ -1318,7 +1321,7 @@ object MaplePersonaStore {
                 canvas.drawLine(p0[0], p0[1], p1[0], p1[1], wirePaint)
             }
         }
-        if (jawOpen > 0.04f) {
+        if (!noMouth && jawOpen > 0.04f) {
             val wMod = 0.215f + lipWide * 0.055f - lipRound * 0.06f
             val hMod = 0.012f + jawOpen * 0.078f
             val centerY = -0.556f + smile * 0.024f - jawOpen * 0.016f
@@ -1428,6 +1431,217 @@ object MaplePersonaStore {
             for (i in 1..eyeSteps) tmpPath.lineTo(upperX[i], upperY[i])
             wirePaint.strokeWidth = (scale * 0.0042f).coerceAtLeast(1.25f)
             wirePaint.color = Color.argb(245, 255, 255, 255)
+            canvas.drawPath(tmpPath, wirePaint)
+        }
+
+        if (AIAvatar.stealthMode) {
+            drawNinjaUniform(canvas, cam, scale, pal)
+        } else if (AIAvatar.autopilotMode) {
+            drawPilotUniform(canvas, cam, scale, pal)
+        }
+    }
+
+    // Ninja uniform for stealth mode: headband with knot tails and a face mask.
+    private fun drawNinjaUniform(
+        canvas: Canvas,
+        cam: CameraFrame,
+        scale: Float,
+        pal: Palette
+    ) {
+        val p = FloatArray(3)
+        val steps = 14
+        fun headZ(x: Float): Float = 0.80f - x * x * 0.62f
+
+        // Forehead headband.
+        val bandTop = 0.74f
+        val bandBot = 0.52f
+        val topPts = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.70f
+            projectHeadPoint(x, bandTop, headZ(x), cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        val botPts = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.70f
+            projectHeadPoint(x, bandBot, headZ(x), cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        tmpPath.reset()
+        tmpPath.moveTo(topPts[0][0], topPts[0][1])
+        for (i in 1..steps) tmpPath.lineTo(topPts[i][0], topPts[i][1])
+        for (i in steps downTo 0) tmpPath.lineTo(botPts[i][0], botPts[i][1])
+        tmpPath.close()
+        fillPaint.color = Color.argb(205, 6, 10, 24)
+        canvas.drawPath(tmpPath, fillPaint)
+        wirePaint.strokeWidth = (scale * 0.0052f).coerceAtLeast(1.4f)
+        wirePaint.color = rgb(pal.rim, 235)
+        canvas.drawPath(tmpPath, wirePaint)
+
+        // Accent stripe on the band.
+        tmpPath.reset()
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.66f
+            projectHeadPoint(x, (bandTop + bandBot) * 0.5f, headZ(x) + 0.01f, cam, p)
+            if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
+        }
+        wirePaint.strokeWidth = (scale * 0.0026f).coerceAtLeast(1.0f)
+        wirePaint.color = rgb(pal.accent, 230)
+        canvas.drawPath(tmpPath, wirePaint)
+
+        // Knot tails.
+        val knot = FloatArray(3)
+        projectHeadPoint(0.74f, 0.58f, headZ(0.70f), cam, knot)
+        for (k in 0 until 2) {
+            val drop = (0.11f + k * 0.05f) * scale
+            tmpPath.reset()
+            tmpPath.moveTo(knot[0], knot[1])
+            tmpPath.quadTo(
+                knot[0] + drop * 0.9f, knot[1] + drop * 0.2f,
+                knot[0] + drop * 1.3f, knot[1] + drop * (0.9f + k * 0.35f)
+            )
+            wirePaint.strokeWidth = (scale * 0.0042f).coerceAtLeast(1.2f)
+            wirePaint.color = rgb(pal.accent, 220)
+            canvas.drawPath(tmpPath, wirePaint)
+        }
+
+        // Face mask over the nose and mouth.
+        val maskTop = 0.03f
+        val maskBot = -0.98f
+        val maskTopPts = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.72f
+            projectHeadPoint(x, maskTop, headZ(x) + 0.01f, cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        val maskBotPts = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.50f
+            projectHeadPoint(x, maskBot, headZ(x) + 0.01f, cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        tmpPath.reset()
+        tmpPath.moveTo(maskTopPts[0][0], maskTopPts[0][1])
+        for (i in 1..steps) tmpPath.lineTo(maskTopPts[i][0], maskTopPts[i][1])
+        for (i in steps downTo 0) tmpPath.lineTo(maskBotPts[i][0], maskBotPts[i][1])
+        tmpPath.close()
+        fillPaint.color = Color.argb(215, 4, 8, 20)
+        canvas.drawPath(tmpPath, fillPaint)
+        wirePaint.strokeWidth = (scale * 0.0050f).coerceAtLeast(1.4f)
+        wirePaint.color = rgb(pal.rim, 230)
+        canvas.drawPath(tmpPath, wirePaint)
+
+        // Mesh lines across the mask.
+        for (row in 1..3) {
+            val f = row / 4f
+            val yUp = lerp(maskTop, maskBot, f)
+            val w = lerp(0.70f, 0.50f, f)
+            tmpPath.reset()
+            for (i in 0..12) {
+                val t = i.toFloat() / 12f * 2f - 1f
+                val x = t * w
+                projectHeadPoint(x, yUp, headZ(x) + 0.012f, cam, p)
+                if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
+            }
+            wirePaint.strokeWidth = (scale * 0.0022f).coerceAtLeast(0.9f)
+            wirePaint.color = rgb(pal.accent, 170)
+            canvas.drawPath(tmpPath, wirePaint)
+        }
+    }
+
+    // Pilot uniform for autopilot mode: pilot cap with brim, seams, and a wing badge.
+    private fun drawPilotUniform(
+        canvas: Canvas,
+        cam: CameraFrame,
+        scale: Float,
+        pal: Palette
+    ) {
+        val p = FloatArray(3)
+        val steps = 14
+        fun headZ(x: Float): Float = 0.80f - x * x * 0.60f
+
+        // Cap crown.
+        val crown = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.74f
+            val yUp = 1.34f - 0.62f * t * t
+            projectHeadPoint(x, yUp, headZ(x) * 0.86f, cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        val base = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.74f
+            projectHeadPoint(x, 0.70f, headZ(x), cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        tmpPath.reset()
+        tmpPath.moveTo(crown[0][0], crown[0][1])
+        for (i in 1..steps) tmpPath.lineTo(crown[i][0], crown[i][1])
+        for (i in steps downTo 0) tmpPath.lineTo(base[i][0], base[i][1])
+        tmpPath.close()
+        fillPaint.color = Color.argb(210, 8, 14, 30)
+        canvas.drawPath(tmpPath, fillPaint)
+        wirePaint.strokeWidth = (scale * 0.0052f).coerceAtLeast(1.4f)
+        wirePaint.color = rgb(pal.rim, 235)
+        canvas.drawPath(tmpPath, wirePaint)
+
+        // Cap seam lines.
+        for (k in -1..1) {
+            if (k == 0) continue
+            tmpPath.reset()
+            for (i in 0..8) {
+                val f = i.toFloat() / 8f
+                val yUp = lerp(0.72f, 1.16f, f)
+                val x = k * 0.34f * (1f - f * 0.55f)
+                projectHeadPoint(x, yUp, headZ(x) * 0.88f + 0.02f, cam, p)
+                if (i == 0) tmpPath.moveTo(p[0], p[1]) else tmpPath.lineTo(p[0], p[1])
+            }
+            wirePaint.strokeWidth = (scale * 0.0022f).coerceAtLeast(0.9f)
+            wirePaint.color = rgb(pal.accent, 160)
+            canvas.drawPath(tmpPath, wirePaint)
+        }
+
+        // Brim.
+        val brimTop = 0.74f
+        val brimBot = 0.52f
+        val brimTopPts = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.74f
+            projectHeadPoint(x, brimTop, headZ(x) + 0.08f, cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        val brimBotPts = Array(steps + 1) { i ->
+            val t = i.toFloat() / steps * 2f - 1f
+            val x = t * 0.76f
+            projectHeadPoint(x, brimBot, headZ(x) + 0.22f, cam, p)
+            floatArrayOf(p[0], p[1])
+        }
+        tmpPath.reset()
+        tmpPath.moveTo(brimTopPts[0][0], brimTopPts[0][1])
+        for (i in 1..steps) tmpPath.lineTo(brimTopPts[i][0], brimTopPts[i][1])
+        for (i in steps downTo 0) tmpPath.lineTo(brimBotPts[i][0], brimBotPts[i][1])
+        tmpPath.close()
+        fillPaint.color = Color.argb(190, 10, 18, 36)
+        canvas.drawPath(tmpPath, fillPaint)
+        wirePaint.strokeWidth = (scale * 0.0042f).coerceAtLeast(1.2f)
+        wirePaint.color = rgb(pal.accent, 225)
+        canvas.drawPath(tmpPath, wirePaint)
+
+        // Wing badge at the front of the cap.
+        val badge = FloatArray(3)
+        projectHeadPoint(0f, 0.86f, 0.90f, cam, badge)
+        val bR = (scale * 0.016f).coerceAtLeast(2.2f)
+        fillPaint.color = rgb(pal.accent, 235)
+        canvas.drawCircle(badge[0], badge[1], bR, fillPaint)
+        wirePaint.strokeWidth = (scale * 0.0028f).coerceAtLeast(1.0f)
+        wirePaint.color = rgb(pal.rim, 230)
+        for (side in floatArrayOf(-1f, 1f)) {
+            tmpPath.reset()
+            tmpPath.moveTo(badge[0] + side * bR, badge[1])
+            tmpPath.lineTo(badge[0] + side * bR * 3.4f, badge[1] - bR * 1.4f)
+            tmpPath.lineTo(badge[0] + side * bR * 2.6f, badge[1] + bR * 0.2f)
+            tmpPath.lineTo(badge[0] + side * bR * 3.8f, badge[1] - bR * 0.3f)
             canvas.drawPath(tmpPath, wirePaint)
         }
     }

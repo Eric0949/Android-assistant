@@ -184,6 +184,7 @@ class FloatingAssistantService : Service() {
         fun setState(newMode: HudMode, compact: Boolean) {
             mode = newMode
             compactMode = compact
+            AIAvatar.setAutopilotMode(Autopilot.isEnabled(context))
             liveHudStyle = MaplePersonaStore.getLiveHud(context)
             hudAvatarStyle = MaplePersonaStore.getAvatar(context)
             ModeLookStore.load(context)
@@ -438,13 +439,8 @@ class FloatingAssistantService : Service() {
             responding: Boolean,
             thinking: Boolean
         ) {
-            when (liveHudStyle) {
-                MapleLiveHudStyle.ORB -> drawSiriOrb(canvas, cx, cy, radius, responding, thinking)
-                MapleLiveHudStyle.AVATAR -> drawAvatarBubble(canvas, cx, cy, radius, responding, thinking)
-                MapleLiveHudStyle.RINGS -> drawNeonRings(canvas, cx, cy, radius, responding, thinking)
-                MapleLiveHudStyle.DOT -> drawPulseDot(canvas, cx, cy, radius, responding, thinking)
-                MapleLiveHudStyle.WAVE -> drawVoiceWave(canvas, cx, cy, radius, responding, thinking)
-            }
+            // The live HUD is always the Data Mesh bubble.
+            drawAvatarBubble(canvas, cx, cy, radius, responding, thinking)
             drawModeMark(canvas, cx, cy, radius * 0.55f)
         }
 
@@ -476,7 +472,7 @@ class FloatingAssistantService : Service() {
             }
             MaplePersonaStore.drawFloatingBubble(
                 canvas = canvas,
-                style = hudAvatarStyle,
+                style = MapleAvatarStyle.DATA_MESH,
                 cx = cx,
                 cy = cy,
                 bubbleRadius = radius,
@@ -1329,6 +1325,7 @@ class FloatingAssistantService : Service() {
         val stealthNow = mode == HudMode.STEALTH || liveClient?.isStealthTurn() == true
         AIAvatar.setStealthMode(stealthNow)
         AIAvatar.setSilentMode(isStandby)
+        AIAvatar.setAutopilotMode(Autopilot.isEnabled(this))
         val effectiveMode = when {
             isSleeping || isDestroying -> HudMode.HIDDEN
             isStandby -> HudMode.SILENT
@@ -1349,7 +1346,8 @@ class FloatingAssistantService : Service() {
     private fun applyHudState(effectiveMode: HudMode) {
             val view = hudOverlayView ?: return
             val params = hudLayoutParams
-            val compact = isOtherAppOpen()
+            // The live HUD stays as a floating bubble at all times.
+            val compact = true
             if (effectiveMode != HudMode.HIDDEN && params != null) {
                 val switchingLayout = (isCompactOverlay != compact) ||
                     (compact && params.gravity != (Gravity.TOP or Gravity.START)) ||

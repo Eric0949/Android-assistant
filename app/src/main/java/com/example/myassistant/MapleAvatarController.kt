@@ -79,6 +79,10 @@ object AIAvatar {
         private set
 
     @Volatile
+    var autopilotMode: Boolean = false
+        private set
+
+    @Volatile
     private var lastAudioAtMs: Long = 0L
 
     @Volatile
@@ -157,6 +161,10 @@ object AIAvatar {
 
     fun setSilentMode(enabled: Boolean) {
         silentMode = enabled
+    }
+
+    fun setAutopilotMode(enabled: Boolean) {
+        autopilotMode = enabled
     }
 
     fun setAudioLevel(level: Float) {
