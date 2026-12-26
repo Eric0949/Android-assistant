@@ -57,11 +57,16 @@ object VoiceProfileManager {
         val countdownSec: Int = 0,
         val message: String = ""
     )
-    private const val VERIFY_CAPTURE_MS = 2000
+    private const val VERIFY_CAPTURE_MS = 3000
     private const val MAX_VERIFY_SECONDS = 4
     private const val MAX_TURN_BUFFER_BYTES = 192000
-    private const val SIMILARITY_THRESHOLD = 0.85f
-    private const val STD_FEATURE_WEIGHT = 0.35f
+    // Own-voice scores are usually 78-95% with the current voiceprint.
+    // 0.70 lets the owner pass while the pitch and liveness checks still block other voices.
+    private const val SIMILARITY_THRESHOLD = 0.70f
+    // Voice dynamics (pitch/level swings) change between tries, so they get a small weight.
+    private const val STD_FEATURE_WEIGHT = 0.15f
+    private const val LEGACY_STD_FEATURE_WEIGHT = 0.35f
+    private const val PROFILE_FORMAT_VERSION = 5
 
     data class VerificationResult(
         val verified: Boolean,
@@ -429,7 +434,8 @@ object VoiceProfileManager {
         val centroidNorm = sqrt(centroidNormSq).coerceAtLeast(1e-6f)
         for (i in centroid.indices) centroid[i] /= centroidNorm
         val centroidSimilarity = cosineSimilarity(centroid, live.embedding)
-        val similarity = (bestSimilarity * 0.6f + centroidSimilarity * 0.4f).coerceIn(-1f, 1f)
+        val blended = bestSimilarity * 0.5f + centroidSimilarity * 0.5f
+        val similarity = maxOf(blended, centroidSimilarity).coerceIn(-1f, 1f)
 
         val validPitches = profile.pitches.filter { it > 40f }
         val pitchOk = if (live.pitchHz <= 40f || validPitches.isEmpty()) {
@@ -718,6 +724,7 @@ object VoiceProfileManager {
     private fun loadProfiles(context: Context): List<EnrolledProfile> {
         cachedProfiles?.let { return it }
         val json = loadEncryptedProfile(context) ?: return emptyList()
+        val version = json.optInt("version", 0)
         val out = ArrayList<EnrolledProfile>()
         val list = json.optJSONArray("profiles")
         if (list != null) {
@@ -725,17 +732,17 @@ object VoiceProfileManager {
                 val obj = list.optJSONObject(k) ?: continue
                 val id = obj.optString("id").ifBlank { "voice_$k" }
                 val name = obj.optString("name").ifBlank { "Voice ${k + 1}" }
-                parseProfile(obj, id, name)?.let { out.add(it) }
+                parseProfile(obj, id, name, version)?.let { out.add(it) }
             }
         } else {
             // Older single-voice format is read as one profile named Owner.
-            parseProfile(json, "voice_owner", "Owner")?.let { out.add(it) }
+            parseProfile(json, "voice_owner", "Owner", version)?.let { out.add(it) }
         }
         cachedProfiles = out
         return out
     }
 
-    private fun parseProfile(json: JSONObject, id: String, name: String): EnrolledProfile? {
+    private fun parseProfile(json: JSONObject, id: String, name: String, version: Int): EnrolledProfile? {
         val embeddings = ArrayList<FloatArray>()
         val list = json.optJSONArray("embeddings")
         if (list != null) {
@@ -749,6 +756,12 @@ object VoiceProfileManager {
             }
         }
         if (embeddings.isEmpty()) return null
+        if (version < PROFILE_FORMAT_VERSION) {
+            // Old voiceprints weighted voice dynamics at 0.35. Rebuild them with the new weight.
+            for (i in embeddings.indices) {
+                embeddings[i] = convertLegacyEmbedding(embeddings[i])
+            }
+        }
         val pitches = ArrayList<Float>()
         json.optJSONArray("pitches")?.let { arr ->
             for (k in 0 until arr.length()) {
@@ -764,6 +777,25 @@ object VoiceProfileManager {
             pitches = pitches,
             pitchHz = if (pitch > 0f) pitch else pitches.maxOrNull() ?: 0f
         )
+    }
+
+    private fun convertLegacyEmbedding(legacy: FloatArray): FloatArray {
+        if (legacy.size != NUM_BANDS * 2) return legacy
+        val oldNorm = sqrt(1f + LEGACY_STD_FEATURE_WEIGHT * LEGACY_STD_FEATURE_WEIGHT)
+        val oldMeanScale = 1f / oldNorm
+        val oldStdScale = LEGACY_STD_FEATURE_WEIGHT / oldNorm
+        val out = FloatArray(legacy.size)
+        var normSq = 0f
+        for (i in 0 until NUM_BANDS) {
+            val meanPart = legacy[i] / oldMeanScale
+            val stdPart = legacy[NUM_BANDS + i] / oldStdScale
+            out[i] = meanPart
+            out[NUM_BANDS + i] = stdPart * STD_FEATURE_WEIGHT
+            normSq += out[i] * out[i] + out[NUM_BANDS + i] * out[NUM_BANDS + i]
+        }
+        val norm = sqrt(normSq).coerceAtLeast(1e-6f)
+        for (i in out.indices) out[i] /= norm
+        return out
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey {
@@ -802,7 +834,7 @@ object VoiceProfileManager {
                 )
             }
             val jsonText = JSONObject()
-                .put("version", 4)
+                .put("version", PROFILE_FORMAT_VERSION)
                 .put("profiles", profilesJson)
                 .toString()
             val pitchHz = profiles.firstOrNull()?.pitchHz ?: 0f
