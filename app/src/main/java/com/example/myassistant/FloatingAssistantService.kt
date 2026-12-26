@@ -105,6 +105,13 @@ class FloatingAssistantService : Service() {
             activeInstance?.handleForegroundAppChanged()
         }
 
+        // While a web search runs: switch the floating bubble to THINKING (violet ring).
+        fun showSearchThinking() {
+            activeInstance?.mainHandler?.post {
+                activeInstance?.setHudMode(HudMode.THINKING, "CHECKING THAT...")
+            }
+        }
+
         // Autopilot was turned ON: drop a saved standby state and start listening now.
         fun onAutopilotEnabled(context: Context) {
             val app = context.applicationContext
@@ -1053,15 +1060,33 @@ class FloatingAssistantService : Service() {
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty().trim()
                 val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().trim().ifEmpty { "Messenger" }
                 if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
-                    val prompt = if (StyleMemoryStore.isAutoReplyEnabled(this)) {
-                        "New $appName message from $sender: $msg. Call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content. Do not speak or announce the sent reply."
+                    if (StyleMemoryStore.isAutoReplyEnabled(this)) {
+                        val prompt = "New $appName message from $sender: $msg. Call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content. Do not speak or announce the sent reply."
+                        if (liveSessionActive) {
+                            liveClient?.sendClientText(prompt)
+                        } else {
+                            startLiveSession(prompt)
+                        }
                     } else {
-                        "Announce this new $appName message from $sender: $msg, and ask if I want to reply."
-                    }
-                    if (liveSessionActive) {
-                        liveClient?.sendClientText(prompt)
-                    } else {
-                        startLiveSession(prompt)
+                        // Proactive Second Brain flow: read chat, pull memories, web check, then a 2-sentence opinion.
+                        serviceScope.launch {
+                            val prompt = SecondBrain.buildIncomingPrompt(
+                                context = this@FloatingAssistantService,
+                                appName = appName,
+                                sender = sender,
+                                message = msg,
+                                onStatus = { status ->
+                                    if (!GeminiLiveClient.isStealthActive()) ChatUiBridge.updateStatus(status)
+                                }
+                            )
+                            mainHandler.post {
+                                if (liveSessionActive) {
+                                    liveClient?.sendClientText(prompt)
+                                } else {
+                                    startLiveSession(prompt)
+                                }
+                            }
+                        }
                     }
                 }
             }

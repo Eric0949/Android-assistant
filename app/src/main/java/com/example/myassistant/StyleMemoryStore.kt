@@ -35,6 +35,17 @@ object StyleMemoryStore {
             .apply()
     }
 
+    fun recentSamples(context: Context, limit: Int = 8): List<String> {
+        val arr = loadSamples(context)
+        val out = ArrayList<String>()
+        val start = (arr.length() - limit).coerceAtLeast(0)
+        for (i in start until arr.length()) {
+            val item = arr.optString(i).trim()
+            if (item.isNotEmpty()) out.add(item)
+        }
+        return out
+    }
+
     private fun loadSamples(context: Context): JSONArray {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_SAMPLES, "[]") ?: "[]"

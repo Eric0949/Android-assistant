@@ -947,11 +947,33 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             // App commands stay on the local agent and tools.
             val wantsWebAi = searchIntent || RichMediaHelper.isImageGenerationPrompt(command)
             if (!stealth && webCfg.enabled && wantsWebAi && !RichMediaHelper.isVideoGenerationPrompt(command)) {
+                if (!LlmClient.isOnline(this@MainActivity)) {
+                    val cached = SearchCache.find(this@MainActivity, command)
+                    if (cached != null) {
+                        isGenerating = false
+                        ChatUiBridge.updateStatus("")
+                        appendAssistantMessage(cached, silent = stealth)
+                        MemoryExtractor.scheduleExtract(this@MainActivity, command, cached)
+                        return@launch
+                    }
+                }
+                val searchPrompt = buildString {
+                    val packet = OpinionContext.buildPacket(
+                        this@MainActivity,
+                        command,
+                        liveSituation = "Visible screen: " +
+                            (AssistantAccessibilityService.instance?.dumpScreenSnapshot(12).orEmpty())
+                    )
+                    val rules = OpinionContext.buildRuleBlock(this@MainActivity, command)
+                    if (packet.isNotBlank()) append(packet).append("\n\n")
+                    if (rules.isNotBlank()) append(rules).append("\n\n")
+                    append(command)
+                }
                 val jpegBytes = currentPhoto?.let { bitmapToUploadJpeg(it) }
                 val result = try {
                     WebAiBridge.askWebsiteAgent(
                         context = this@MainActivity,
-                        prompt = command,
+                        prompt = searchPrompt,
                         jpegBytes = jpegBytes,
                         onProgress = { ChatUiBridge.updateStatus(it) },
                         showPopup = searchIntent
@@ -959,9 +981,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 } catch (e: Exception) {
                     WebAiResult(false, "Web search failed: ${e.message ?: "unknown error"}")
                 }
-                val webReply = result.reply.ifBlank {
+                var webReply = result.reply.ifBlank {
                     if (result.ok) "Web AI returned an empty reply. Try the search again."
                     else "Web search failed. Open Web AI URL Bridge and check the sign in."
+                }
+                if (result.ok) {
+                    if (webReply.isNotBlank()) SearchCache.put(this@MainActivity, command, webReply)
+                } else {
+                    val cached = SearchCache.find(this@MainActivity, command)
+                    if (cached != null) webReply = cached
                 }
                 val linkCards = if (result.ok) RichMediaHelper.extractLinksFromReply(command, webReply) else emptyList()
                 val videoCards = result.videos.map { uri ->
@@ -977,6 +1005,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     silent = stealth,
                     images = if (result.images.size > 1) result.images.drop(1) else emptyList()
                 )
+                MemoryExtractor.scheduleExtract(this@MainActivity, command, webReply)
                 return@launch
             }
             when {
@@ -1051,6 +1080,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     val cards = RichMediaHelper.extractLinksFromReply(command, reply)
                     isGenerating = false
                     appendAssistantMessage(reply, links = cards, silent = stealth)
+                    MemoryExtractor.scheduleExtract(this@MainActivity, command, reply)
                 }
             }
         }

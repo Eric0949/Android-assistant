@@ -71,6 +71,7 @@ object LocalCommandEngine {
             if (lower.startsWith(prefix) && lower.length > prefix.length) {
                 val fact = q.substring(prefix.length).trim()
                 MemoryStore.addFact(context, fact)
+                LongTermMemoryStore.upsert(context, "preferences", fact)
                 return "Got it, I'll remember that."
             }
         }

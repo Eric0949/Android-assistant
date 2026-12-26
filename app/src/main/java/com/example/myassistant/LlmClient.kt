@@ -43,6 +43,7 @@ class LlmClient(
             val (ok, compared) = runMultiAgentCompare(context, userText, detectedCompare)
             if (ok) {
                 recordHistory(userText, compared)
+                MemoryExtractor.scheduleExtract(context, userText, compared)
                 return@withContext compared
             }
         }
@@ -66,6 +67,7 @@ class LlmClient(
             }
             if (result.first) {
                 recordHistory(userText, result.second)
+                MemoryExtractor.scheduleExtract(context, userText, result.second)
                 return@withContext result.second
             }
             lastError = result.second
@@ -87,7 +89,22 @@ class LlmClient(
         val trimmed = rawBaseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
         val endpoint = "$trimmed/chat/completions"
         val msgs = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", "You are Maple. ${AgentRouter.systemExtra(role)} ${SelfUpgradeStore.buildPromptBlock(context)}Screen: $screenContext"))
+            .put(
+                JSONObject().put("role", "system").put(
+                    "content",
+                    buildString {
+                        append("You are Maple. ").append(AgentRouter.systemExtra(role)).append(' ')
+                        append(SelfUpgradeStore.buildPromptBlock(context)).append(' ')
+                        val mem = LongTermMemoryStore.buildPromptBlock(context, userText, 6)
+                        if (mem.isNotBlank()) append(mem).append(' ')
+                        val packet = OpinionContext.buildPacket(context, userText, liveSituation = screenContext)
+                        if (packet.isNotBlank()) append(packet).append(' ')
+                        val rules = OpinionContext.buildRuleBlock(context, userText)
+                        if (rules.isNotBlank()) append(rules).append(' ')
+                        append("Screen: ").append(screenContext)
+                    }
+                )
+            )
             .put(JSONObject().put("role", "user").put("content", userText))
         val body = JSONObject()
             .put("model", cleanModel)
@@ -137,6 +154,14 @@ class LlmClient(
 
         fun clearHistory() {
             chatHistory.clear()
+        }
+
+        fun recentThreadText(maxEntries: Int = 4): String {
+            if (chatHistory.isEmpty()) return ""
+            return chatHistory.takeLast(maxEntries * 2).joinToString("\n") { (role, msg) ->
+                val who = if (role == "user") "User" else "Maple"
+                "$who: ${msg.take(500)}"
+            }
         }
 
         private fun recordHistory(userText: String, reply: String) {
@@ -224,7 +249,7 @@ class LlmClient(
 
         // Multi-agent tool loop (text chat)
 
-        private fun buildAgentSystemPrompt(context: Context, role: AgentRole, screenContext: String): String = buildString {
+        private fun buildAgentSystemPrompt(context: Context, role: AgentRole, screenContext: String, userText: String): String = buildString {
             append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
             val upgrades = SelfUpgradeStore.buildPromptBlock(context)
             if (upgrades.isNotBlank()) append(upgrades)
@@ -243,6 +268,12 @@ class LlmClient(
                 append("Always call web_search (or web_search_and_compare for two or more products) before you answer. ")
             }
             append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish in 1-3 short sentences. ")
+            val longMem = LongTermMemoryStore.buildPromptBlock(context, userText, 6)
+            if (longMem.isNotBlank()) append(longMem).append(' ')
+            val packet = OpinionContext.buildPacket(context, userText, liveSituation = screenContext)
+            if (packet.isNotBlank()) append(packet).append(' ')
+            val opinionRules = OpinionContext.buildRuleBlock(context, userText)
+            if (opinionRules.isNotBlank()) append(opinionRules).append(' ')
             if (screenContext.isNotBlank()) {
                 append("Screen snapshot: ").append(screenContext)
             }
@@ -264,7 +295,7 @@ class LlmClient(
 
             val declarations = ToolSchema.declarations(AgentRouter.exposedTools(role) - "assign_agent")
             val tools = JSONArray().put(JSONObject().put("functionDeclarations", declarations))
-            val systemText = buildAgentSystemPrompt(context, role, screenContext)
+            val systemText = buildAgentSystemPrompt(context, role, screenContext, userText)
             val history = chatHistory.takeLast(6)
             val tried = HashSet<String>()
             var lastErr = "Agent request failed."
@@ -429,9 +460,17 @@ class LlmClient(
             tryBridge: Boolean = true
         ): Pair<Boolean, String> {
             // All searches go to the Web AI bridge first.
+            if (!isOnline(context)) {
+                val cached = SearchCache.find(context, query)
+                if (cached != null) return true to cached
+                return false to "You are offline and no saved answer was found for that search."
+            }
             if (tryBridge) {
                 val bridged = runBlocking { WebAiBridge.trySearch(context, query) }
-                if (bridged != null) return true to bridged.reply
+                if (bridged != null) {
+                    SearchCache.put(context, query, bridged.reply)
+                    return true to bridged.reply
+                }
             }
             val key = resolveGeminiKey(context)
             if (key.isBlank()) {
@@ -456,6 +495,12 @@ class LlmClient(
                 append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
                 val upgrades = SelfUpgradeStore.buildPromptBlock(context)
                 if (upgrades.isNotBlank()) append(upgrades).append(" ")
+                val longMem = LongTermMemoryStore.buildPromptBlock(context, query, 6)
+                if (longMem.isNotBlank()) append(longMem).append(" ")
+                val opinionRule = OpinionContext.buildRuleBlock(context, query)
+                if (opinionRule.isNotBlank()) append(opinionRule).append(" ")
+                val packet = OpinionContext.buildPacket(context, query, liveSituation = screenContext)
+                if (packet.isNotBlank()) append(packet).append(" ")
                 append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish. ")
                 if (extraSystem.isNotBlank()) {
                     append(extraSystem).append(" ")
@@ -498,7 +543,10 @@ class LlmClient(
                     if (code in 200..299) {
                         cachedWorkingModel = candidateModel
                         val reply = extractGeminiTextAndSourcesStatic(raw)
-                        if (reply.isNotBlank()) return true to reply
+                        if (reply.isNotBlank()) {
+                            SearchCache.put(context, query, reply)
+                            return true to reply
+                        }
                     }
                     val msg = parseApiErrorMessageStatic(raw)
                     lastErr = "HTTP $code ($candidateModel${if (withSearchTool) "+search" else ""})${if (msg.isNotBlank()) ": $msg" else ""}"

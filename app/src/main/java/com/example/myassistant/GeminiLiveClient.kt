@@ -109,6 +109,8 @@ class GeminiLiveClient(
     private var turnOwnerRejected = false
     private var ownerCheckInFlight = false
     private var turnGeneration = 0L
+    @Volatile
+    private var lastUserTranscript = ""
 
     // Connection & lifecycle
 
@@ -419,6 +421,8 @@ class GeminiLiveClient(
         val wakeWord = ConversationManager.getWakeWord(context)
         val voice = MaplePersonaStore.getVoice(context)
         val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
+        val longTermMem = LongTermMemoryStore.buildPromptBlock(context)
+        val opinionRules = OpinionContext.liveRuleBlock(context)
         val upgradeBlock = SelfUpgradeStore.buildPromptBlock(context)
         val observeOn = MaplePersonaStore.isLiveObserveEnabled(context)
         val observeRule = if (observeOn) {
@@ -457,6 +461,8 @@ class GeminiLiveClient(
             "When the user asks to generate, create, or draw an image, call generate_image with a clear prompt so it renders inside the Maple chat screen. " +
             "When the user asks the price of a product (how much is X, magkano ang X), call check_shop_price first: it browses Shopee, Lazada, and TikTok Shop and returns the price and the product link. Say the price in one short sentence and say the link is shown on screen. " +
             "For any web search, live internet facts, news, weather, reviews, or product comparisons, always call web_search (or web_search_and_compare for two or more products) right away. The search result is shown on the user's screen; then give a 1-2 sentence spoken summary. " +
+            "Google Search is built in: when a question needs live facts (prices, news, sports, stores, weather, software versions, reviews), search on your own and answer naturally in voice without extra code. " +
+            "When a chat message arrives through the proactive Second Brain flow, give a 2-sentence opinion in the user's style, then ask if the user wants a draft reply. Never send or type anything without the user's yes. " +
             "When the user says \"tap the floating bubble\" or asks to open the Maple interface, call open_app with package_name \"Maple\" right away to open the Maple chat screen. " +
             "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
@@ -470,7 +476,7 @@ class GeminiLiveClient(
             "When the user asks you to improve yourself, learn a new behavior rule, or change your own voice, avatar, or HUD, call self_upgrade. " +
             "Call screen_observe to turn live screen observing on or off. " +
             replyRule + autopilotRule + observeRule + upgradeBlock +
-            "$mem Installed apps: $apps. Current screen: $screen"
+            "$opinionRules $longTermMem $mem Installed apps: $apps. Current screen: $screen"
         val thinkingModel = isThinkingModel()
         val normalizedModel = if (activeModelId.startsWith("models/")) activeModelId else "models/$activeModelId"
         val generationConfig = JSONObject()
@@ -488,6 +494,9 @@ class GeminiLiveClient(
         if (thinkingModel) {
             generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", THINKING_LEVEL))
         }
+        val liveTools = JSONArray()
+            .put(JSONObject().put("googleSearch", JSONObject()))
+            .put(JSONObject().put("functionDeclarations", ToolSchema.liveDeclarations(thinkingModel)))
         return JSONObject().put(
             "setup",
             JSONObject()
@@ -496,7 +505,7 @@ class GeminiLiveClient(
                 .put("inputAudioTranscription", JSONObject())
                 .put("outputAudioTranscription", JSONObject())
                 .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
-                .put("tools", JSONObject().put("functionDeclarations", ToolSchema.liveDeclarations(thinkingModel)))
+                .put("tools", liveTools)
         )
     }
 
@@ -715,6 +724,7 @@ class GeminiLiveClient(
                 links = RichMediaHelper.extractLinksFromReply("", fullReply)
             )
             onTranscript(fullReply)
+            MemoryExtractor.scheduleExtract(context, lastUserTranscript, fullReply)
         }
         pauseFramesForAudio = false
         onTurnComplete()
@@ -757,6 +767,7 @@ class GeminiLiveClient(
         if (stealthTurn) {
             buffered.first.fill(0)
         } else {
+            lastUserTranscript = transcript
             if (buffered.first.isNotEmpty()) onAudioPcm24k(buffered.first)
             if (buffered.second.isNotEmpty()) {
                 ChatUiBridge.addAssistant(

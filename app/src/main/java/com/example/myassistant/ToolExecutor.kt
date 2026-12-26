@@ -247,6 +247,7 @@ object ToolExecutor {
                 if (query.isEmpty()) return "No search query provided."
                 val quiet = GeminiLiveClient.isStealthActive()
                 if (!quiet) ChatUiBridge.updateStatus("Searching the web...")
+                if (!quiet) FloatingAssistantService.showSearchThinking()
                 var webResult: WebAiResult? = null
                 var failure = ""
                 val res = WebAiBridge.askWebsiteAgent(
@@ -259,8 +260,17 @@ object ToolExecutor {
                 } else {
                     failure = res.reply.ifBlank { "Could not get a reply from Web AI." }
                 }
-                val ok = webResult != null
-                val reply = if (ok) webResult!!.reply else "Web search failed: $failure"
+                var ok = webResult != null
+                var reply = if (ok) webResult!!.reply else "Web search failed: $failure"
+                if (ok) {
+                    SearchCache.put(context, query, reply)
+                } else {
+                    val cached = SearchCache.find(context, query)
+                    if (cached != null) {
+                        ok = true
+                        reply = cached
+                    }
+                }
                 if (!quiet) {
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(query, reply) else emptyList()
                     val out = webResult
@@ -287,6 +297,7 @@ object ToolExecutor {
                 if (query.isEmpty()) return "No search query provided."
                 val quiet = GeminiLiveClient.isStealthActive()
                 if (!quiet) ChatUiBridge.updateStatus("Searching the web...")
+                if (!quiet) FloatingAssistantService.showSearchThinking()
                 var webResult: WebAiResult? = null
                 var failure = ""
                 val res = WebAiBridge.askWebsiteAgent(
@@ -300,8 +311,17 @@ object ToolExecutor {
                 } else {
                     failure = res.reply.ifBlank { "Could not get a reply from Web AI." }
                 }
-                val ok = webResult != null
-                val output = if (ok) webResult!!.reply else "Web search failed: $failure"
+                var ok = webResult != null
+                var output = if (ok) webResult!!.reply else "Web search failed: $failure"
+                if (ok) {
+                    SearchCache.put(context, query, output)
+                } else {
+                    val cached = SearchCache.find(context, query)
+                    if (cached != null) {
+                        ok = true
+                        output = cached
+                    }
+                }
                 if (!quiet) {
                     ChatUiBridge.addUser(query)
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
@@ -330,11 +350,21 @@ object ToolExecutor {
                 val store = args.optString("store").trim()
                 val quiet = GeminiLiveClient.isStealthActive()
                 if (!quiet) ChatUiBridge.updateStatus("Checking prices on Shopee, Lazada, TikTok Shop...")
+                if (!quiet) FloatingAssistantService.showSearchThinking()
                 val res = WebAiBridge.checkShopPrice(context, product, store) { status ->
                     if (!quiet) ChatUiBridge.updateStatus(status)
                 }
-                val ok = res.ok && res.reply.isNotBlank()
-                val reply = if (ok) res.reply else "Price check failed: ${res.reply.ifBlank { "Could not read prices from the shops." }}"
+                var ok = res.ok && res.reply.isNotBlank()
+                var reply = if (ok) res.reply else "Price check failed: ${res.reply.ifBlank { "Could not read prices from the shops." }}"
+                if (ok) {
+                    SearchCache.put(context, "price $product", reply)
+                } else {
+                    val cached = SearchCache.find(context, "price $product")
+                    if (cached != null) {
+                        ok = true
+                        reply = cached
+                    }
+                }
                 if (!quiet) {
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(product, reply) else emptyList()
                     ChatUiBridge.addAssistant(reply, links = cards)
@@ -779,8 +809,14 @@ object ToolExecutor {
             }
 
             "remember_fact" -> {
-                val fact = args.optString("fact")
+                val fact = args.optString("fact").trim()
+                val category = args.optString("category").trim().ifBlank { "preferences" }
+                val keywords = args.optString("keywords").split(',', ';')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                val subject = args.optString("subject").trim()
                 MemoryStore.addFact(context, fact)
+                LongTermMemoryStore.upsert(context, category, fact, keywords, subject)
                 "Learned: $fact."
             }
 

@@ -85,7 +85,7 @@ object ToolSchema {
             .put(fn("go_back", "Press Android Back button", JSONObject().put("confirm", str("true")), listOf("confirm")))
             .put(fn("swipe_up", "Swipe up to scroll or advance video", JSONObject().put("direction", str("up")), listOf("direction")))
             .put(fn("wait_and_read_screen", "Wait 1-5 seconds then read the screen", JSONObject().put("seconds", str("2")), listOf("seconds")))
-            .put(fn("remember_fact", "Save user preference, contact, or habit", JSONObject().put("fact", str("Fact")), listOf("fact")))
+            .put(fn("remember_fact", "Save a compact long-term memory: a person or relationship, a goal or constraint, a preference or style, or an open loop or decision to follow up later", JSONObject().put("fact", str("Short fact, for example 'Alex - coworker, tends to ask for last-minute shifts'")).put("category", str("people, goals, preferences, or open_loops")).put("keywords", str("Optional comma-separated tags")).put("subject", str("Optional person name for people memories")), listOf("fact")))
             .put(fn("save_custom_routine", "Save a reusable multi-step routine", JSONObject().put("trigger_phrase", str("Trigger")).put("steps", str("Steps")), listOf("trigger_phrase", "steps")))
                 .put(fn("generate_video", "Generate a short video clip and show it inside the Maple chat UI", JSONObject().put("prompt", str("Detailed video description")), listOf("prompt")))
             .put(fn("edit_photo", "Edit the attached or last photo with an instruction and show it in the Maple chat UI", JSONObject().put("prompt", str("Edit instruction")), listOf("prompt")))
