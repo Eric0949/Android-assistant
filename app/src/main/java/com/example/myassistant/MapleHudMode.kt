@@ -3,11 +3,19 @@ package com.example.myassistant
 import android.content.Context
 
 // The 4 Live HUD modes. SILENT is linked to Standby and is never stored as an active mode.
-enum class MapleHudMode(val id: String, val label: String) {
-    STANDARD("standard", "Standard"),
-    STEALTH("stealth", "Stealth"),
-    SILENT("silent", "Silent"),
-    AUTOPILOT("autopilot", "Autopilot");
+// bubbleScale = floating bubble size, voiceVolume = Maple voice output volume,
+// autoBriefings = spoken morning / Bluetooth / low-battery briefings.
+enum class MapleHudMode(
+    val id: String,
+    val label: String,
+    val bubbleScale: Float,
+    val voiceVolume: Float,
+    val autoBriefings: Boolean
+) {
+    STANDARD("standard", "Standard", 1.00f, 1.00f, true),
+    STEALTH("stealth", "Stealth", 0.78f, 0.30f, false),
+    SILENT("silent", "Silent", 0.88f, 0.00f, false),
+    AUTOPILOT("autopilot", "Autopilot", 1.05f, 1.00f, true);
 
     companion object {
         fun from(raw: String?): MapleHudMode =

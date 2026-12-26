@@ -47,6 +47,18 @@ class GeminiLiveClient(
 
         fun isStealthActive(): Boolean = activeInstance?.isStealthTurn() == true
 
+        fun isLiveConnected(): Boolean = activeInstance?.connected == true
+
+        // Sends a proactive prompt (for example an auto-briefing) to the active live session.
+        fun sendProactiveText(text: String): Boolean {
+            val client = activeInstance ?: return false
+            if (!client.connected || text.isBlank()) return false
+            client.lastFrameSig = ""
+            client.lastFrameLen = 0
+            client.sendClientText(text)
+            return true
+        }
+
         fun speakGatePrompt(text: String): Boolean {
             val client = activeInstance ?: return false
             if (!client.connected) return false
@@ -449,8 +461,30 @@ class GeminiLiveClient(
         } else {
             ""
         }
+        val lookMode = if (AIAvatar.hudMode == MapleHudMode.SILENT) {
+            MapleHudMode.SILENT
+        } else {
+            MapleHudModeStore.active(context)
+        }
+        val silentModality = lookMode == MapleHudMode.SILENT
+        val modeRule = when (lookMode) {
+            MapleHudMode.STEALTH ->
+                "HUD mode is STEALTH (Ninja) - Whisper and Privacy. Give ultra-brief, discreet 1-sentence answers. " +
+                    "Never speak sender names, phone numbers, or message previews aloud. " +
+                    "Skip automatic spoken briefings. "
+            MapleHudMode.SILENT ->
+                "HUD mode is SILENT (No-Mouth) - Eyes-only. Do not produce speech audio. Reply with short text only. " +
+                    "Suppress spoken briefings. "
+            MapleHudMode.AUTOPILOT ->
+                "HUD mode is AUTOPILOT (Pilot) - Hands-free copilot. Lead with crisp 1-2 sentence answers. " +
+                    "Always ask for confirmation before sending any reply or message. " +
+                    "Automatically announce incoming messages hands-free and ask whether to reply or skip. "
+            MapleHudMode.STANDARD ->
+                "HUD mode is STANDARD. Use normal voice volume and 1-2 short spoken sentences. "
+        }
         val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
             "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+            modeRule +
             "Voice style: ${voice.speakingStyleInstruction} " +
             "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth mode activate\", \"go into stealth mode\", or \"$wakeWord stealth open YouTube\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "The wake-word rule applies ONLY while stealth mode is ON. In normal mode and in autopilot mode, the wake word is never needed: answer any speech and never wait for or ask for the wake word. " +
@@ -481,9 +515,11 @@ class GeminiLiveClient(
             "$opinionRules $longTermMem $mem Installed apps: $apps. Current screen: $screen"
         val thinkingModel = isThinkingModel()
         val normalizedModel = if (activeModelId.startsWith("models/")) activeModelId else "models/$activeModelId"
+        // SILENT mode uses TEXT modality (no audio output) to save tokens and data.
         val generationConfig = JSONObject()
-            .put("responseModalities", JSONArray().put("AUDIO"))
-            .put(
+            .put("responseModalities", JSONArray().put(if (silentModality) "TEXT" else "AUDIO"))
+        if (!silentModality) {
+            generationConfig.put(
                 "speechConfig",
                 JSONObject().put(
                     "voiceConfig",
@@ -493,22 +529,21 @@ class GeminiLiveClient(
                     )
                 )
             )
+        }
         if (thinkingModel) {
             generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", THINKING_LEVEL))
         }
         val liveTools = JSONArray()
             .put(JSONObject().put("googleSearch", JSONObject()))
             .put(JSONObject().put("functionDeclarations", ToolSchema.liveDeclarations(thinkingModel)))
-        return JSONObject().put(
-            "setup",
-            JSONObject()
-                .put("model", normalizedModel)
-                .put("generationConfig", generationConfig)
-                .put("inputAudioTranscription", JSONObject())
-                .put("outputAudioTranscription", JSONObject())
-                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
-                .put("tools", liveTools)
-        )
+        val setupJson = JSONObject()
+            .put("model", normalizedModel)
+            .put("generationConfig", generationConfig)
+            .put("inputAudioTranscription", JSONObject())
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+            .put("tools", liveTools)
+        if (!silentModality) setupJson.put("outputAudioTranscription", JSONObject())
+        return JSONObject().put("setup", setupJson)
     }
 
     // WebSocket I/O & server messages

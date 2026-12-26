@@ -42,6 +42,8 @@ class MessengerNotificationListener : NotificationListenerService() {
 
         if (sender.isBlank() || message.isBlank()) return
         if (sender.equals("Chat heads active", ignoreCase = true)) return
+        // OTP and promo spam never wakes Maple or the HUD modes.
+        if (ContextBriefingManager.isOtpOrPromo(sender, message)) return
 
         val fingerprint = "$appName|$sender|$message"
         val now = System.currentTimeMillis()

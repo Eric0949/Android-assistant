@@ -8,8 +8,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Canvas
@@ -913,6 +916,8 @@ class FloatingAssistantService : Service() {
     private var hudLayoutRefresh: Runnable? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var briefingReceiver: BroadcastReceiver? = null
+    private var lastMorningBriefingCheckAt = 0L
     private var mediaSession: MediaSession? = null
     private var liveClient: GeminiLiveClient? = null
     private var micJob: Job? = null
@@ -961,6 +966,11 @@ class FloatingAssistantService : Service() {
             if (isRunning && !isDestroying) {
                 syncWakeWithMedia()
                 maybeStartAutopilotSession()
+                val now = System.currentTimeMillis()
+                if (now - lastMorningBriefingCheckAt >= 300000L) {
+                    lastMorningBriefingCheckAt = now
+                    ContextBriefingManager.maybeMorningBriefing(this@FloatingAssistantService, currentLookMode())
+                }
             }
             mainHandler.postDelayed(this, 350L)
         }
@@ -1023,6 +1033,7 @@ class FloatingAssistantService : Service() {
         }
         setupTopHudOverlay()
         setHudMode(HudMode.HIDDEN)
+        registerBriefingReceivers()
         setupHeadsetMediaSession()
         syncMediaSessionWithPlayback()
         mainHandler.postDelayed({ listenForWakeWord() }, 300L)
@@ -1074,36 +1085,73 @@ class FloatingAssistantService : Service() {
             }
             ACTION_INCOMING_MESSAGE -> {
                 if (MaplePower.isStopped(this)) return START_NOT_STICKY
-                if (isSleeping || isStandby) return START_NOT_STICKY
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty().trim()
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty().trim()
                 val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().trim().ifEmpty { "Messenger" }
-                if (sender.isNotBlank() && msg.isNotBlank() && LlmClient.isOnline(this)) {
-                    if (StyleMemoryStore.isAutoReplyEnabled(this)) {
-                        val prompt = "New $appName message from $sender: $msg. Call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content. Do not speak or announce the sent reply."
-                        if (liveSessionActive) {
-                            liveClient?.sendClientText(prompt)
-                        } else {
-                            startLiveSession(prompt)
-                        }
+                if (sender.isBlank() || msg.isBlank()) return START_NOT_STICKY
+                // OTP / promo spam filter runs before any mode speaks or hides a message.
+                if (ContextBriefingManager.isOtpOrPromo(sender, msg)) return START_NOT_STICKY
+                val mode = currentLookMode()
+                if (mode == MapleHudMode.SILENT) {
+                    // Silent (No-Mouth): cache the message without any interruption or sound.
+                    ContextBriefingManager.cacheMessage(this, appName, sender, msg)
+                    if (!isSleeping) {
+                        Toast.makeText(this, "Message saved (Silent mode)", Toast.LENGTH_SHORT).show()
+                    }
+                    return START_NOT_STICKY
+                }
+                if (mode == MapleHudMode.STEALTH) {
+                    // Stealth (Ninja): hide sender names and previews, no spoken briefing.
+                    ContextBriefingManager.cacheMessage(this, appName, sender, msg)
+                    if (!isSleeping) {
+                        Toast.makeText(this, "New message hidden (Stealth mode)", Toast.LENGTH_SHORT).show()
+                    }
+                    return START_NOT_STICKY
+                }
+                if (isSleeping || isStandby) return START_NOT_STICKY
+                if (!LlmClient.isOnline(this)) return START_NOT_STICKY
+                ContextBriefingManager.cacheMessage(this, appName, sender, msg)
+                if (mode == MapleHudMode.AUTOPILOT && !ContextBriefingManager.shouldAnnounceInAutopilot(this, sender)) {
+                    // Non-VIP sender in Autopilot: keep it in the context cache only.
+                    Toast.makeText(this, "Message saved", Toast.LENGTH_SHORT).show()
+                    return START_NOT_STICKY
+                }
+                val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(this)
+                if (autoReplyOn) {
+                    val prompt = "New $appName message from $sender: $msg. Call open_and_read_chat with app_name $appName and sender $sender to inspect the full conversation, then call send_chat_reply with a direct reply based strictly on the chat content. Do not speak or announce the sent reply."
+                    if (liveSessionActive) {
+                        liveClient?.sendClientText(prompt)
                     } else {
-                        // Proactive Second Brain flow: read chat, pull memories, web check, then a 2-sentence opinion.
-                        serviceScope.launch {
-                            val prompt = SecondBrain.buildIncomingPrompt(
-                                context = this@FloatingAssistantService,
-                                appName = appName,
-                                sender = sender,
-                                message = msg,
-                                onStatus = { status ->
-                                    if (!GeminiLiveClient.isStealthActive()) ChatUiBridge.updateStatus(status)
-                                }
-                            )
-                            mainHandler.post {
-                                if (liveSessionActive) {
-                                    liveClient?.sendClientText(prompt)
-                                } else {
-                                    startLiveSession(prompt)
-                                }
+                        startLiveSession(prompt)
+                    }
+                } else if (mode == MapleHudMode.AUTOPILOT) {
+                    // Autopilot: hands-free announcement that asks whether to reply or skip.
+                    val vipTag = if (ContextBriefingManager.isVip(this, sender)) " A VIP sender." else ""
+                    val prompt = "Incoming $appName message from $sender: $msg.$vipTag " +
+                        "Announce it to the user hands-free in one crisp sentence, then ask whether to reply or skip. " +
+                        "Do not send or type anything until the user confirms."
+                    if (liveSessionActive) {
+                        liveClient?.sendClientText(prompt)
+                    } else {
+                        startLiveSession(prompt)
+                    }
+                } else {
+                    // Proactive Second Brain flow: read chat, pull memories, web check, then a 2-sentence opinion.
+                    serviceScope.launch {
+                        val prompt = SecondBrain.buildIncomingPrompt(
+                            context = this@FloatingAssistantService,
+                            appName = appName,
+                            sender = sender,
+                            message = msg,
+                            onStatus = { status ->
+                                if (!GeminiLiveClient.isStealthActive()) ChatUiBridge.updateStatus(status)
+                            }
+                        )
+                        mainHandler.post {
+                            if (liveSessionActive) {
+                                liveClient?.sendClientText(prompt)
+                            } else {
+                                startLiveSession(prompt)
                             }
                         }
                     }
@@ -1135,6 +1183,7 @@ class FloatingAssistantService : Service() {
         liveCardParams = null
         liveCardTitle = null
         liveCardBody = null
+        unregisterBriefingReceivers()
         setHudMode(HudMode.HIDDEN)
         stopLiveSession()
         routeBluetoothMic(false)
@@ -1329,7 +1378,7 @@ class FloatingAssistantService : Service() {
             if (!isCompactOverlay) return@setOnTouchListener false
             val lp = hudLayoutParams ?: return@setOnTouchListener false
             val dm = resources.displayMetrics
-            val bubblePx = dpToPx(BUBBLE_SIZE_DP)
+            val bubblePx = bubbleSizePx()
             val marginPx = dpToPx(BUBBLE_EDGE_MARGIN_DP)
             val minY = dpToPx(44f)
             val maxY = (dm.heightPixels - bubblePx - dpToPx(72f)).coerceAtLeast(minY)
@@ -1415,9 +1464,58 @@ class FloatingAssistantService : Service() {
         }
     }
 
+    // Current look mode: SILENT while on standby, otherwise the saved active mode.
+    private fun currentLookMode(): MapleHudMode = MapleHudModeStore.lookMode(this, isStandby)
+
+    // Bubble size follows the mode: STANDARD 1.0x, STEALTH 0.78x, SILENT 0.88x, AUTOPILOT 1.05x.
+    private fun bubbleSizePx(): Int = dpToPx(BUBBLE_SIZE_DP * currentLookMode().bubbleScale)
+
+    // Caps or mutes Maple voice output per mode without touching the system media volume.
+    private fun applyModeAudioVolume() {
+        val vol = currentLookMode().voiceVolume
+        try {
+            audioTrack?.setVolume(vol)
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun registerBriefingReceivers() {
+        if (briefingReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (isDestroying || MaplePower.isStopped(this@FloatingAssistantService)) return
+                when (intent?.action) {
+                    Intent.ACTION_BATTERY_LOW ->
+                        ContextBriefingManager.onLowBattery(this@FloatingAssistantService, currentLookMode())
+                    BluetoothDevice.ACTION_ACL_CONNECTED ->
+                        ContextBriefingManager.onBluetoothConnected(this@FloatingAssistantService, currentLookMode())
+                }
+            }
+        }
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_BATTERY_LOW)
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            }
+            registerReceiver(receiver, filter)
+            briefingReceiver = receiver
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun unregisterBriefingReceivers() {
+        val receiver = briefingReceiver ?: return
+        briefingReceiver = null
+        try {
+            unregisterReceiver(receiver)
+        } catch (ignored: Exception) {
+        }
+    }
+
     private fun setHudMode(mode: HudMode, detail: String = "") {
         // Standby (Silent) always shows the SILENT mode; other modes use the saved active mode.
         AIAvatar.setHudMode(MapleHudModeStore.lookMode(this, isStandby))
+        applyModeAudioVolume()
         val effectiveMode = when {
             isSleeping || isDestroying -> HudMode.HIDDEN
             isStandby -> HudMode.SILENT
@@ -1441,15 +1539,17 @@ class FloatingAssistantService : Service() {
             // The live HUD stays as a floating bubble at all times.
             val compact = true
             if (effectiveMode != HudMode.HIDDEN && params != null) {
+                val modeBubblePx = bubbleSizePx()
                 val switchingLayout = (isCompactOverlay != compact) ||
                     (compact && params.gravity != (Gravity.TOP or Gravity.START)) ||
+                    (compact && (params.width != modeBubblePx || params.height != modeBubblePx)) ||
                     (!compact && params.width != WindowManager.LayoutParams.MATCH_PARENT)
                 if (switchingLayout) {
                     snapAnimator?.cancel()
                     isCompactOverlay = compact
                     if (compact) {
                         val dm = resources.displayMetrics
-                        val bubblePx = dpToPx(BUBBLE_SIZE_DP)
+                        val bubblePx = modeBubblePx
                         val marginPx = dpToPx(BUBBLE_EDGE_MARGIN_DP)
                         val prefs = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
                         val dockRight = prefs.getBoolean(KEY_BUBBLE_RIGHT, true)
@@ -2158,6 +2258,7 @@ class FloatingAssistantService : Service() {
         requestDuckFocus()
         routeBluetoothMic(true)
         initAudioTrack()
+        applyModeAudioVolume()
         startPlaybackLoop()
         val client = GeminiLiveClient(
             context = this,
@@ -2166,6 +2267,8 @@ class FloatingAssistantService : Service() {
             onAudioPcm24k = { pcm ->
                 if (CommandCancel.isCancelled()) {
                     // User stopped the command: stay silent.
+                } else if (AIAvatar.hudMode == MapleHudMode.SILENT) {
+                    // Silent (No-Mouth) mode: drop all model audio.
                 } else if (liveClient?.isStealthTurn() == true) {
                     // Stealth mode: never play model voice.
                 } else {
@@ -2481,6 +2584,7 @@ class FloatingAssistantService : Service() {
                 MaplePersonaStore.applyVoiceToAudioTrack(this, MaplePersonaStore.getVoice(this@FloatingAssistantService))
                 play()
             }
+        applyModeAudioVolume()
     }
 
     private fun startPlaybackLoop() {
@@ -2494,6 +2598,12 @@ class FloatingAssistantService : Service() {
                     break
                 } ?: continue
                 try {
+                    val voiceMode = AIAvatar.hudMode
+                    if (voiceMode == MapleHudMode.SILENT) {
+                        // Silent (No-Mouth): muted voice, no lip-sync.
+                        audioTrack?.setVolume(0f)
+                        continue
+                    }
                     val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
                     val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
                     hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
@@ -2502,6 +2612,8 @@ class FloatingAssistantService : Service() {
                     if (currentHudMode != HudMode.RESPONDING) {
                         setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
                     }
+                    // Per-mode voice cap: STANDARD/AUTOPILOT 100%, STEALTH 30%, SILENT 0%.
+                    audioTrack?.setVolume(voiceMode.voiceVolume)
                     audioTrack?.write(processed, 0, processed.size)
                 } catch (ignored: Exception) {
                 }

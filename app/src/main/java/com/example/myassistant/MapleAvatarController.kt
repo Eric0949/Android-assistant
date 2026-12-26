@@ -223,6 +223,8 @@ object AIAvatar {
     fun speak(text: String, context: Context? = appContext) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        // SILENT (No-Mouth) mode: mute offline TTS and lip-sync completely.
+        if (silentMode || hudMode == MapleHudMode.SILENT) return
         if (context != null) init(context)
 
         val lower = clean.lowercase()
