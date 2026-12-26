@@ -323,6 +323,25 @@ object ToolExecutor {
                 output
             }
 
+            "check_shop_price" -> {
+                val product = args.optString("product").trim()
+                if (product.isEmpty()) return "No product name provided."
+                val store = args.optString("store").trim()
+                val quiet = GeminiLiveClient.isStealthActive()
+                if (!quiet) ChatUiBridge.updateStatus("Checking prices on Shopee, Lazada, TikTok Shop...")
+                val res = WebAiBridge.checkShopPrice(context, product, store) { status ->
+                    if (!quiet) ChatUiBridge.updateStatus(status)
+                }
+                val ok = res.ok && res.reply.isNotBlank()
+                val reply = if (ok) res.reply else "Price check failed: ${res.reply.ifBlank { "Could not read prices from the shops." }}"
+                if (!quiet) {
+                    val cards = if (ok) RichMediaHelper.extractLinksFromReply(product, reply) else emptyList()
+                    ChatUiBridge.addAssistant(reply, links = cards)
+                    ChatUiBridge.updateStatus("")
+                }
+                reply
+            }
+
             // Chat & messaging
             "open_and_read_chat" -> {
                 val appName = args.optString("app_name", "Messenger").trim().ifEmpty { "Messenger" }

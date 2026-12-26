@@ -41,9 +41,9 @@ enum class AgentRole(
     SHOPPING(
         "shopping",
         "Shopping Agent",
-        "You are the Shopping Specialist. Check current PHP prices, reviews, and product comparisons with web_search or web_search_and_compare, and search or buy items in Shopee, Lazada, TikTok Shop, and other shopping apps.",
+        "You are the Shopping Specialist. For product price questions (how much is X, magkano ang X), call check_shop_price first: it browses Shopee, Lazada, and TikTok Shop and returns the price and the product link. For other shopping facts, reviews, and comparisons, use web_search or web_search_and_compare, and search or buy items in Shopee, Lazada, TikTok Shop, and other shopping apps.",
         listOf("shopping", "shop", "shopee", "lazada", "buy", "price", "order"),
-        setOf("search_in_app", "web_search", "web_search_and_compare")
+        setOf("search_in_app", "check_shop_price", "web_search", "web_search_and_compare")
     ),
     MEDIA(
         "media",

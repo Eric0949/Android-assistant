@@ -85,6 +85,11 @@ object WebAiBridge {
     @Volatile
     private var sharedWebView: WebView? = null
     @Volatile
+    private var sharedShopWebView: WebView? = null
+    @Volatile
+    private var shopPageReady: Boolean = false
+    private val shopMutex = Mutex()
+    @Volatile
     private var lastLoadedConfigUrl: String = ""
     @Volatile
     private var pageReady: Boolean = false
@@ -489,6 +494,317 @@ object WebAiBridge {
         val res = askWebsiteAgent(context, query, null, onProgress)
         return if (res.ok && res.reply.isNotBlank()) res else null
     }
+
+    // --- Shop Browsing (Shopee, Lazada, TikTok Shop) ---
+
+    private data class ShopHit(val title: String, val price: String, val url: String)
+
+    // Browse the shopping sites in a hidden WebView and return the price and product link.
+    suspend fun checkShopPrice(
+        context: Context,
+        product: String,
+        store: String = "",
+        onProgress: (String) -> Unit = {}
+    ): WebAiResult = shopMutex.withLock {
+        val query = product.trim()
+        if (query.isEmpty()) return@withLock WebAiResult(false, "No product name provided.")
+        val storeChoice = store.trim().lowercase()
+        val stores = when {
+            storeChoice.contains("shopee") -> listOf("Shopee")
+            storeChoice.contains("lazada") -> listOf("Lazada")
+            storeChoice.contains("tiktok") -> listOf("TikTok Shop")
+            else -> listOf("Shopee", "Lazada", "TikTok Shop")
+        }
+        val fromStores = try {
+            withTimeoutOrNull(60_000L) { tryShopStores(context, query, stores, onProgress) }
+        } catch (e: Exception) {
+            WebAiResult(false, "Shop browser error: ${e.message ?: "unknown error"}")
+        }
+        if (fromStores != null && fromStores.ok && fromStores.reply.isNotBlank()) {
+            return@withLock fromStores
+        }
+        // Fallback: ask Web AI for the price and link when the shop pages block the browser.
+        if (loadConfig(context).enabled) {
+            val prompt = "What is the current price in PHP of \"$query\" on Shopee or Lazada Philippines? " +
+                "Reply with the price and the product link."
+            val web = try {
+                withTimeoutOrNull(ASK_TIMEOUT_MS) { askWebsiteAgent(context, prompt, null, onProgress) }
+            } catch (e: Exception) {
+                null
+            }
+            if (web != null && web.ok && web.reply.isNotBlank()) return@withLock web
+        }
+        return@withLock fromStores
+            ?: WebAiResult(false, "Could not read prices from Shopee, Lazada, or TikTok Shop. Try again.")
+    }
+
+    private suspend fun tryShopStores(
+        context: Context,
+        query: String,
+        stores: List<String>,
+        onProgress: (String) -> Unit
+    ): WebAiResult {
+        var attachedWhere: String? = null
+        val wv = withContext(Dispatchers.Main) {
+            val view = getOrCreateShopWebView(context)
+            if (!view.isAttachedToWindow) {
+                val host = hostActivityRef?.get()
+                val hostFocused = host != null && !host.isFinishing && !host.isDestroyed && host.hasWindowFocus()
+                attachedWhere = if (hostFocused) {
+                    attachShopToActivity(context, view)
+                } else {
+                    attachShopToOverlay(context, view)
+                }
+                if (attachedWhere == null && !view.isAttachedToWindow) {
+                    attachedWhere = attachShopToActivity(context, view)
+                }
+            }
+            view
+        }
+        if (!wv.isAttachedToWindow && attachedWhere == null) {
+            return WebAiResult(false, "Shop browser window is not available. Allow Display over other apps, or open Maple chat, then try again.")
+        }
+        if (attachedWhere != null) delay(300L)
+        try {
+            for (storeName in stores) {
+                if (CommandCancel.isCancelled()) break
+                onProgress("Checking $storeName...")
+                val hits = readStoreHits(wv, storeName, query)
+                if (hits.isNotEmpty()) {
+                    val lines = hits.take(3).joinToString("\n") { hit ->
+                        "• ${hit.title} — ${hit.price}\n  ${hit.url}"
+                    }
+                    val reply = "Price for $query on $storeName:\n$lines\nPrices can change. Tap the link to open the product page."
+                    return WebAiResult(true, reply)
+                }
+            }
+            return WebAiResult(false, "No product price found on ${stores.joinToString(", ")}.")
+        } finally {
+            val where = attachedWhere
+            if (where != null) {
+                withContext(NonCancellable + Dispatchers.Main) { detachShopView(context, wv, where) }
+            }
+        }
+    }
+
+    private suspend fun readStoreHits(wv: WebView, storeName: String, query: String): List<ShopHit> {
+        val url = when (storeName) {
+            "Shopee" -> "https://shopee.ph/search?keyword=${Uri.encode(query)}"
+            "Lazada" -> "https://www.lazada.com.ph/catalog/?q=${Uri.encode(query)}"
+            else -> "https://www.tiktok.com/shop/search?q=${Uri.encode(query)}"
+        }
+        withContext(Dispatchers.Main) {
+            shopPageReady = false
+            wv.loadUrl(url)
+        }
+        var waited = 0
+        while (!shopPageReady && waited < 16) {
+            if (CommandCancel.isCancelled()) return emptyList()
+            delay(500L)
+            waited++
+        }
+        // Product cards render after the page load event, so poll for a while.
+        repeat(12) {
+            if (CommandCancel.isCancelled()) return emptyList()
+            val res = evalJs(wv, shopExtractJs())
+            if (res.ok && res.value.isNotBlank() && res.value != "[]") {
+                val hits = parseShopHits(res.value, query, storeName)
+                if (hits.isNotEmpty()) return hits
+            }
+            delay(600L)
+        }
+        return emptyList()
+    }
+
+    private fun parseShopHits(raw: String, query: String, storeName: String): List<ShopHit> {
+        val hits = ArrayList<ShopHit>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                var title = obj.optString("title").trim()
+                val price = obj.optString("price").trim()
+                val url = obj.optString("url").trim()
+                if (price.isEmpty() || url.isEmpty()) continue
+                if (title.isEmpty()) title = "$query ($storeName)"
+                hits.add(ShopHit(title.replace(Regex("\\s+"), " ").take(100), price, url))
+                if (hits.size >= 3) break
+            }
+        } catch (ignored: Exception) {
+        }
+        return hits
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun getOrCreateShopWebView(context: Context): WebView {
+        sharedShopWebView?.let { return it }
+        val appCtx = context.applicationContext
+        val wv = WebView(appCtx).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.userAgentString = MOBILE_CHROME_UA
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                    return scheme != "http" && scheme != "https"
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    shopPageReady = false
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    shopPageReady = true
+                    cookieExecutor.execute {
+                        try {
+                            CookieManager.getInstance().flush()
+                        } catch (ignored: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+        sharedShopWebView = wv
+        return wv
+    }
+
+    private fun attachShopToActivity(context: Context, wv: WebView): String? {
+        if (wv.isAttachedToWindow) return null
+        return try {
+            var ctx: Context? = context
+            while (ctx is ContextWrapper && ctx !is Activity) {
+                ctx = ctx.baseContext
+            }
+            val host = hostActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+            val activity = (ctx as? Activity) ?: host ?: return null
+            val decor = activity.window?.decorView as? ViewGroup ?: return null
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.alpha = 0f
+            wv.isClickable = false
+            wv.isFocusable = false
+            wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            decor.addView(wv, 0, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            "activity"
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    private fun attachShopToOverlay(context: Context, wv: WebView): String? {
+        val appCtx = context.applicationContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(appCtx)) return null
+        return try {
+            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.alpha = 0f
+            wv.isClickable = false
+            wv.isFocusable = false
+            wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            val dm = appCtx.resources.displayMetrics
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+            val lp = WindowManager.LayoutParams(
+                dm.widthPixels.coerceAtLeast(1),
+                dm.heightPixels.coerceAtLeast(1),
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            wm.addView(wv, lp)
+            "overlay"
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    private fun detachShopView(context: Context, wv: WebView, where: String) {
+        if (where == "overlay") {
+            try {
+                val wm = context.applicationContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                wm.removeView(wv)
+            } catch (ignored: Exception) {
+            }
+            return
+        }
+        try {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun shopExtractJs(): String = """
+        (function() {
+            try {
+                var priceRe = /(?:₱|PHP|Php|php)\s?[\d][\d,.]*/;
+                var anchors = document.querySelectorAll('a[href]');
+                var out = [];
+                var seen = {};
+                for (var i = 0; i < anchors.length && out.length < 12; i++) {
+                    var a = anchors[i];
+                    var href = a.href || '';
+                    if (!/^https?:/i.test(href)) continue;
+                    var isProduct = /-i\.\d+\.\d+/.test(href) || /-i\d{4,}/.test(href) ||
+                        /\/products?\//.test(href) || /\/shop\/p\//.test(href) || /\/view\/product\//.test(href);
+                    if (!isProduct) continue;
+                    if (seen[href]) continue;
+                    var text = '';
+                    var card = a;
+                    for (var up = 0; up < 5 && card; up++) {
+                        var t = (card.innerText || card.textContent || '').trim();
+                        if (t.length > 400) break;
+                        text = t;
+                        if (priceRe.test(t)) break;
+                        card = card.parentElement;
+                    }
+                    if (!priceRe.test(text)) continue;
+                    var pm = text.match(priceRe);
+                    var price = pm ? pm[0] : '';
+                    var title = '';
+                    var box = card || a;
+                    var img = box.querySelector ? box.querySelector('img') : null;
+                    if (img && img.alt) title = String(img.alt).trim();
+                    if (!title) {
+                        var lines = text.split(/\n+/);
+                        for (var li = 0; li < lines.length; li++) {
+                            var line = lines[li].trim();
+                            if (line && !priceRe.test(line) && line.length > 2) { title = line; break; }
+                        }
+                    }
+                    title = title.replace(/\s+/g, ' ').slice(0, 100);
+                    if (!title) {
+                        try {
+                            var slug = href.split('?')[0].split('/').filter(Boolean).pop() || '';
+                            title = decodeURIComponent(slug).replace(/[-_]+/g, ' ').slice(0, 100);
+                        } catch (e) { title = ''; }
+                    }
+                    seen[href] = true;
+                    out.push({ title: title, price: price, url: href.split('?')[0] });
+                }
+                return JSON.stringify(out);
+            } catch (e) {
+                return '[]';
+            }
+        })();
+    """.trimIndent()
 
     private suspend fun askWebsiteAgentInner(
         context: Context,

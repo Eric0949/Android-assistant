@@ -237,7 +237,9 @@ class LlmClient(
             }
             append("Maple is a team of specialist agents. Active agent: ${role.title}. ${role.focusPrompt} ")
             append("Use the tools of this agent. For multi-step tasks, call tools one after another until the task is done. ")
-            if (role == AgentRole.WEB_SEARCH || role == AgentRole.SHOPPING) {
+            if (role == AgentRole.SHOPPING) {
+                append("For product price questions (how much is X, magkano ang X), call check_shop_price first: it browses Shopee, Lazada, and TikTok Shop and returns the price and the product link. Give the price and the link in your answer. For other shopping facts or comparisons, call web_search or web_search_and_compare. ")
+            } else if (role == AgentRole.WEB_SEARCH) {
                 append("Always call web_search (or web_search_and_compare for two or more products) before you answer. ")
             }
             append("Use PHP prices when relevant. Answer in English, Tagalog, or Taglish in 1-3 short sentences. ")
