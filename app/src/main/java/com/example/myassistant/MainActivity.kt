@@ -938,7 +938,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
             val webCfg = WebAiBridge.loadConfig(this@MainActivity)
             val searchIntent = AgentRouter.selectAgentForQuery(command) == AgentRole.WEB_SEARCH
-            if (!stealth && (webCfg.enabled || searchIntent) && !RichMediaHelper.isVideoGenerationPrompt(command)) {
+            // Use the Web AI bridge for web answers and image prompts only.
+            // App commands stay on the local agent and tools.
+            val wantsWebAi = searchIntent || RichMediaHelper.isImageGenerationPrompt(command)
+            if (!stealth && webCfg.enabled && wantsWebAi && !RichMediaHelper.isVideoGenerationPrompt(command)) {
                 val jpegBytes = currentPhoto?.let { bitmapToUploadJpeg(it) }
                 val result = WebAiBridge.askWebsiteAgent(
                     context = this@MainActivity,

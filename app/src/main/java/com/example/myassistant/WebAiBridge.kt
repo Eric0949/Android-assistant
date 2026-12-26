@@ -29,6 +29,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -68,6 +70,11 @@ object WebAiBridge {
     )
 
     private val cookieExecutor = Executors.newSingleThreadExecutor()
+    // Only one prompt may use the Web AI page at a time.
+    private val askMutex = Mutex()
+    // Number of prompts sent in the current web chat. A long thread is reset.
+    private var loadedTurns = 0
+    private const val MAX_TURNS_PER_CHAT = 10
 
     @Volatile
     private var hostActivityRef: java.lang.ref.WeakReference<Activity>? = null
@@ -391,17 +398,24 @@ object WebAiBridge {
         prompt: String,
         jpegBytes: ByteArray? = null,
         onProgress: (String) -> Unit = {}
-    ): WebAiResult {
-        withContext(Dispatchers.Main) { bringChatToFront(context) }
+    ): WebAiResult = askMutex.withLock {
         val cfg = loadConfig(context)
         var attachedByBridge = false
         var attachedOk = false
         val wv = withContext(Dispatchers.Main) {
             val view = getOrCreateWebView(context)
             if (!view.isAttachedToWindow) {
-                attachedByBridge = attachToActivityWindow(context, view)
+                // Use the hidden overlay when Maple chat is not in front.
+                // This keeps the user's current app open.
+                val host = hostActivityRef?.get()
+                val hostFocused = host != null && !host.isFinishing && !host.isDestroyed && host.hasWindowFocus()
+                attachedByBridge = if (hostFocused) {
+                    attachToActivityWindow(context, view)
+                } else {
+                    attachToOverlayWindow(context, view)
+                }
                 if (!attachedByBridge || !view.isAttachedToWindow) {
-                    attachedByBridge = attachToOverlayWindow(context, view)
+                    attachedByBridge = attachToActivityWindow(context, view)
                 }
             }
             attachedOk = view.isAttachedToWindow || attachedByBridge
@@ -410,6 +424,13 @@ object WebAiBridge {
                 lastLoadedConfigUrl = cfg.siteUrl
                 pageReady = false
                 lastLoadError = ""
+                loadedTurns = 0
+                view.loadUrl(cfg.siteUrl)
+            } else if (loadedTurns >= MAX_TURNS_PER_CHAT) {
+                // Fresh chat: a short thread stays fast and replies are easier to match.
+                pageReady = false
+                lastLoadError = ""
+                loadedTurns = 0
                 view.loadUrl(cfg.siteUrl)
             }
             view.onResume()
@@ -423,11 +444,11 @@ object WebAiBridge {
         }
         if (!attachedOk) {
             release()
-            return WebAiResult(false, "Web AI window is not available. Allow Display over other apps, or open Maple chat, then try again.")
+            return@withLock WebAiResult(false, "Web AI window is not available. Allow Display over other apps, or open Maple chat, then try again.")
         }
-        if (attachedByBridge) delay(600L)
+        if (attachedByBridge) delay(300L)
         try {
-            return askWebsiteAgentInner(context, prompt, jpegBytes, cfg, wv, onProgress)
+            askWebsiteAgentInner(context, prompt, jpegBytes, cfg, wv, onProgress)
         } finally {
             release()
         }
@@ -529,22 +550,30 @@ object WebAiBridge {
         if (!submitted) {
             return WebAiResult(false, "Could not find a visible chat input on ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and sign in first.")
         }
+        loadedTurns += 1
         onProgress("Waiting for Web AI reply...")
 
         val normalizedPrompt = normalizeCompare(prompt)
         val beforeNorm = normalizeCompare(before.text)
         val beforeBodyNorm = normalizeCompare(before.body)
+        val expectsMedia = Regex(
+            "\\b(generate|create|draw|make|render|image|picture|photo|video|poster|logo|wallpaper|illustration|art)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(prompt)
         var lastSeen = ""
         var lastSeenNorm = ""
         var stableTicks = 0
+        var sendRetried = false
+        var ticksSinceSend = 0
         suspend fun finish(): WebAiResult {
             onProgress("Reading reply...")
             val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
-            val (images, videos) = collectMedia(context, wv)
+            val (images, videos) = collectMedia(context, wv, waitForMedia = expectsMedia)
             return WebAiResult(true, finalAnswer, images, videos)
         }
-        repeat(100) {
-            delay(600L)
+        repeat(160) {
+            delay(350L)
+            ticksSinceSend++
             if (lastLoadError.isNotBlank()) {
                 return WebAiResult(false, "Page load failed: $lastLoadError")
             }
@@ -559,6 +588,12 @@ object WebAiBridge {
             val isNewTurn = (snap.count > before.count) ||
                 (effectiveText.isNotEmpty() && curNorm != beforeNorm)
             val isEchoOfUserPrompt = curNorm.isNotEmpty() && curNorm == normalizedPrompt
+            if (!sendRetried && ticksSinceSend >= 25 && lastSeen.isEmpty() && !snap.busy && !isNewTurn) {
+                // The page did not react to the first send: press send once more.
+                sendRetried = true
+                evalJs(wv, pressSendJs())
+                onProgress("Sending again...")
+            }
             if (isNewTurn && effectiveText.isNotEmpty() && !isEchoOfUserPrompt) {
                 val newText = effectiveText
                 if (curNorm == lastSeenNorm) {
@@ -569,10 +604,10 @@ object WebAiBridge {
                     stableTicks = 0
                     onProgress("Web AI is responding...")
                 }
-                // Do not trust busy flags alone (they can stick on some pages).
-                // Use a longer quiet window while the page says it is busy.
-                val needTicks = if (snap.busy) 10 else 4
-                if (stableTicks >= needTicks) {
+                // Finish when the text is quiet and the page is not busy.
+                // A stuck busy flag still finishes after a longer quiet window.
+                val stableEnough = (!snap.busy && stableTicks >= 4) || stableTicks >= 16
+                if (stableEnough) {
                     return finish()
                 }
             }
@@ -585,7 +620,11 @@ object WebAiBridge {
 
     // --- Media Capture ---
 
-    private suspend fun collectMedia(context: Context, wv: WebView): Pair<List<Bitmap>, List<String>> {
+    private suspend fun collectMedia(
+        context: Context,
+        wv: WebView,
+        waitForMedia: Boolean = false
+    ): Pair<List<Bitmap>, List<String>> {
         val images = ArrayList<Bitmap>()
         val videos = ArrayList<String>()
         try {
@@ -596,7 +635,17 @@ object WebAiBridge {
                 val res = evalJs(wv, "window.__mapleMediaResult || ''")
                 if (res.ok && res.value.isNotBlank() && res.value != "null") {
                     raw = res.value
-                    break
+                    if (!waitForMedia) break
+                    val parsed = try {
+                        JSONArray(raw)
+                    } catch (ignored: Exception) {
+                        null
+                    }
+                    if (parsed != null && parsed.length() > 0) break
+                    // A generated image can render after the text. Ask the page again.
+                    if (i == 5 || i == 12 || i == 19) {
+                        evalJs(wv, startMediaCollectJs())
+                    }
                 }
             }
             if (raw.isBlank()) return images to videos
@@ -1017,6 +1066,45 @@ object WebAiBridge {
         })();
     """.trimIndent()
 
+    // Press the send button (or Enter) again when the first send did nothing.
+    private fun pressSendJs(): String = """
+        (function() {
+            function isVisible(el) {
+                if (!el || el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+                var cs = window.getComputedStyle(el);
+                if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+                var rect = el.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            }
+            var btnSelectors = [
+                'button[aria-label*="Send" i]',
+                'button[aria-label*="Submit" i]',
+                'button[data-testid*="send" i]',
+                'button[type="submit"]',
+                'button.send-button'
+            ];
+            for (var s = 0; s < btnSelectors.length; s++) {
+                var found = document.querySelectorAll(btnSelectors[s]);
+                for (var k = found.length - 1; k >= 0; k--) {
+                    if (isVisible(found[k]) && !found[k].disabled && found[k].getAttribute('aria-disabled') !== 'true') {
+                        found[k].click();
+                        return 'CLICKED';
+                    }
+                }
+            }
+            var boxes = document.querySelectorAll('textarea, [contenteditable="true"]');
+            for (var i = boxes.length - 1; i >= 0; i--) {
+                if (isVisible(boxes[i])) {
+                    boxes[i].focus();
+                    boxes[i].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                    boxes[i].dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                    return 'ENTER';
+                }
+            }
+            return 'NO_BUTTON';
+        })();
+    """.trimIndent()
+
     private fun snapshotAssistantJs(): String = """
         (function() {
             function isUserNode(el) {
@@ -1028,7 +1116,7 @@ object WebAiBridge {
                 return String(el.innerText || el.textContent || '').trim();
             }
             var busy = !!document.querySelector(
-                'button[aria-label*="Stop" i], button[data-test-id*="stop" i], button[data-test-id="stop-button"], button.stop-button, [data-test-id="thinking-overlay-content"]'
+                'button[aria-label*="Stop" i], button[data-test-id*="stop" i], button[data-test-id="stop-button"], button.stop-button, [data-test-id="thinking-overlay-content"], [aria-busy="true"], mat-progress-spinner'
             );
             var selectors = [
                 'model-response .markdown',
