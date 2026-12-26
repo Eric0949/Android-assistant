@@ -49,7 +49,8 @@ data class WebAiResult(
     val ok: Boolean,
     val reply: String,
     val images: List<Bitmap> = emptyList(),
-    val videos: List<String> = emptyList()
+    val videos: List<String> = emptyList(),
+    val fromCache: Boolean = false
 )
 
 object WebAiBridge {
@@ -57,6 +58,8 @@ object WebAiBridge {
     private const val KEY_ENABLED = "web_ai_enabled"
     private const val KEY_URL = "web_ai_url"
     private const val KEY_SUMMARIZE = "web_ai_summarize"
+    private const val KEY_REPLY_CACHE = "reply_cache_json"
+    private const val MAX_CACHED_REPLIES = 25
 
     const val DEFAULT_URL = "https://gemini.google.com/app"
     private const val MOBILE_CHROME_UA =
@@ -171,6 +174,84 @@ object WebAiBridge {
                 sharedWebView?.loadUrl(normalized)
             }
         }
+    }
+
+    // --- Offline Reply Cache (25 entries) & Popup Visibility ---
+
+    // Popups stay hidden in STEALTH and SILENT modes.
+    fun isPopupHidden(): Boolean {
+        if (GeminiLiveClient.isStealthActive()) return true
+        val behavior = MaplePersonaStore.getActiveModeBehavior()
+        return behavior.hideMessagePreviews || behavior.muteVoice
+    }
+
+    @Synchronized
+    fun cacheReply(context: Context, query: String, reply: String) {
+        val q = query.trim().take(200)
+        val r = reply.trim().take(1500)
+        if (q.length < 2 || r.isEmpty()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val old = try {
+            JSONArray(prefs.getString(KEY_REPLY_CACHE, "[]").orEmpty())
+        } catch (ignored: Exception) {
+            JSONArray()
+        }
+        val out = JSONArray()
+        out.put(JSONObject().put("q", q).put("r", r).put("t", System.currentTimeMillis()))
+        var kept = 1
+        for (i in 0 until old.length()) {
+            if (kept >= MAX_CACHED_REPLIES) break
+            val obj = old.optJSONObject(i) ?: continue
+            if (obj.optString("q").trim().equals(q, ignoreCase = true)) continue
+            out.put(obj)
+            kept++
+        }
+        prefs.edit().putString(KEY_REPLY_CACHE, out.toString()).apply()
+    }
+
+    // Keyword-overlap match for words >= 3 chars. Newest entries win ties.
+    @Synchronized
+    fun lookupCachedReply(context: Context, query: String): String {
+        val clean = query.trim()
+        if (clean.length < 3) return ""
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val arr = try {
+            JSONArray(prefs.getString(KEY_REPLY_CACHE, "[]").orEmpty())
+        } catch (ignored: Exception) {
+            return ""
+        }
+        val tokens = Regex("[a-zA-Z0-9]+").findAll(clean.lowercase())
+            .map { it.value }.filter { it.length >= 3 }.toSet()
+        if (tokens.isEmpty()) return ""
+        var best = ""
+        var bestScore = Int.MIN_VALUE
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val cq = obj.optString("q").lowercase()
+            val cr = obj.optString("r")
+            if (cq.isBlank() || cr.isBlank()) continue
+            val ct = Regex("[a-zA-Z0-9]+").findAll(cq)
+                .map { it.value }.filter { it.length >= 3 }.toSet()
+            if (ct.isEmpty()) continue
+            val overlap = tokens.count { it in ct }
+            val needed = if (tokens.size == 1 || ct.size == 1) 1 else minOf(2, ct.size)
+            if (overlap >= needed) {
+                val score = overlap * 10 - kotlin.math.abs(ct.size - tokens.size)
+                if (score > bestScore) {
+                    bestScore = score
+                    best = cr
+                }
+            }
+        }
+        return best
+    }
+
+    @Synchronized
+    fun clearReplyCache(context: Context) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_REPLY_CACHE)
+            .apply()
     }
 
     // --- WebView Lifecycle ---
@@ -395,7 +476,7 @@ object WebAiBridge {
 
     // Show the Maple chat screen so the user can see the search result.
     private fun bringChatToFront(context: Context) {
-        if (GeminiLiveClient.isStealthActive()) return
+        if (isPopupHidden()) return
         try {
             val intent = Intent(context, MainActivity::class.java).apply {
                 addFlags(
@@ -417,7 +498,7 @@ object WebAiBridge {
         showPopup: Boolean = true,
         popupTitle: String = "Searching the web"
     ): WebAiResult = askMutex.withLock {
-        val popup = showPopup && !GeminiLiveClient.isStealthActive()
+        val popup = showPopup && !isPopupHidden()
         val progress: (String) -> Unit = { msg ->
             onProgress(msg)
             if (popup) SearchPopup.status(msg)
@@ -429,6 +510,9 @@ object WebAiBridge {
             } ?: WebAiResult(false, "Web AI took too long. Try the search again.")
         } catch (e: Exception) {
             WebAiResult(false, "Web AI bridge error: ${e.message ?: "unknown error"}")
+        }
+        if (result.ok && result.reply.isNotBlank()) {
+            cacheReply(context, prompt, result.reply)
         }
         if (popup) finishSearchPopup(context, prompt, result, popupTitle)
         result
@@ -521,6 +605,65 @@ object WebAiBridge {
         return if (res.ok && res.reply.isNotBlank()) res else null
     }
 
+    // Ask Web AI with a compact local context header (time, battery, weather, mode, notes, unread, screen).
+    suspend fun askWithContext(
+        context: Context,
+        userPrompt: String,
+        jpegBytes: ByteArray? = null,
+        screenContext: String = "",
+        onProgress: (String) -> Unit = {},
+        showPopup: Boolean = true,
+        popupTitle: String = "Searching the web"
+    ): WebAiResult {
+        val header = buildString {
+            append("[Maple context]\n")
+            append("Time: ")
+                .append(java.text.SimpleDateFormat("EEE, MMM d, h:mm a", java.util.Locale.US).format(java.util.Date()))
+                .append("\n")
+            append("Battery: ").append(OfflineCommandEngine.getBatteryStatus(context)).append("\n")
+            val weather = ContextBriefingManager.getCachedWeatherSummary(context)
+            if (weather.isNotBlank()) {
+                append("Weather (").append(ContextBriefingManager.DEFAULT_CITY).append("): ")
+                    .append(weather).append("\n")
+            }
+            val behavior = MaplePersonaStore.getActiveModeBehavior()
+            append("HUD mode: ").append(AIAvatar.hudMode.label)
+            if (behavior.muteVoice) append(" (muted: reply in short text only)")
+            if (behavior.hideMessagePreviews) append(" (stealth: ultra-brief and discreet, no previews)")
+            append(". Voice: ").append(MaplePersonaStore.buildVoiceStylePrompt(context)).append("\n")
+            val notes = LongTermMemoryStore.getAll(context)
+                .sortedByDescending { it.updatedAt }
+                .map { it.text }
+                .take(4)
+            if (notes.isNotEmpty()) {
+                append("Saved notes: ").append(notes.joinToString(" | ").take(600)).append("\n")
+            }
+            val unread = ContextBriefingManager.recentMessages(context, 4)
+            if (unread.isNotEmpty()) {
+                append("Unread messages: ")
+                    .append(unread.joinToString(" | ") {
+                        "${it.appName} from ${it.sender}: ${it.message.take(80)}"
+                    })
+                    .append("\n")
+            }
+            val screen = screenContext.trim().take(900)
+            if (screen.isNotBlank()) append("Screen: ").append(screen).append("\n")
+            append("[End context]\n\n")
+        }
+        val result = askWebsiteAgent(
+            context = context,
+            prompt = header + userPrompt,
+            jpegBytes = jpegBytes,
+            onProgress = onProgress,
+            showPopup = showPopup,
+            popupTitle = popupTitle
+        )
+        if (result.ok && result.reply.isNotBlank()) {
+            cacheReply(context, userPrompt, result.reply)
+        }
+        return result
+    }
+
     // --- Shop Browsing (Shopee, Lazada, TikTok Shop) ---
 
     private data class ShopHit(val title: String, val price: String, val url: String)
@@ -534,7 +677,7 @@ object WebAiBridge {
     ): WebAiResult = shopMutex.withLock {
         val query = product.trim()
         if (query.isEmpty()) return@withLock WebAiResult(false, "No product name provided.")
-        val popup = !GeminiLiveClient.isStealthActive()
+        val popup = !isPopupHidden()
         val progress: (String) -> Unit = { msg ->
             onProgress(msg)
             if (popup) SearchPopup.status(msg)
@@ -547,6 +690,9 @@ object WebAiBridge {
             )
         }
         fun done(res: WebAiResult): WebAiResult {
+            if (res.ok && res.reply.isNotBlank()) {
+                cacheReply(context, query, res.reply)
+            }
             if (popup) finishSearchPopup(context, query, res, "Price check")
             return res
         }
@@ -879,6 +1025,8 @@ object WebAiBridge {
         }
         val currentAfterLoad = withContext(Dispatchers.Main) { wv.url.orEmpty() }
         if (isSignInUrl(currentAfterLoad)) {
+            // Reset the turn counter when a sign-in redirect sends us to a fresh page.
+            loadedTurns = 0
             return WebAiResult(false, "Sign in required at $currentAfterLoad. Open Settings > Web AI URL Bridge to finish logging in.")
         }
 

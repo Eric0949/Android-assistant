@@ -65,6 +65,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -79,6 +80,7 @@ class FloatingAssistantService : Service() {
         const val ACTION_TOGGLE_STANDBY = "com.example.myassistant.TOGGLE_STANDBY"
         const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
         const val ACTION_AUTOPILOT_START = "com.example.myassistant.AUTOPILOT_START"
+        const val ACTION_TOGGLE_LOCAL_AI = "com.example.myassistant.TOGGLE_LOCAL_AI"
         const val EXTRA_SENDER = "sender"
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_APP_NAME = "app_name"
@@ -1156,6 +1158,16 @@ class FloatingAssistantService : Service() {
             }
             ACTION_AUTOPILOT_START -> {
                 resumeForAutopilot()
+            }
+            ACTION_TOGGLE_LOCAL_AI -> {
+                val next = !LocalAiBridge.isEnabled(this)
+                LocalAiBridge.setEnabled(this, next)
+                Toast.makeText(
+                    this,
+                    if (next) "Local AI mode ON" else "Local AI mode OFF",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshNotification()
             }
             ACTION_TOGGLE_SLEEP -> {
                 if (isSleeping) exitSleepMode(startLiveNow = false) else enterSleepMode()
@@ -2701,9 +2713,66 @@ class FloatingAssistantService : Service() {
 
     // --- Live Session & Audio ---
 
+    // Local AI turn: zero-setup hybrid brain (local reflex + Web AI bridge + offline cache).
+    private fun runLocalAiTurn(prompt: String) {
+        if (MaplePower.isStopped(this) || isDestroying || liveSessionActive) return
+        val clean = prompt.trim()
+        if (clean.isEmpty()) {
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+            return
+        }
+        releaseSpeechRecognizer()
+        isSleeping = false
+        setHudMode(HudMode.THINKING, "LOCAL AI")
+        serviceScope.launch(Dispatchers.IO) {
+            val result = LocalAiBridge.ask(
+                context = this@FloatingAssistantService,
+                userPrompt = clean,
+                onlineAvailable = LlmClient.isOnline(this@FloatingAssistantService),
+                jpegBytes = null,
+                screenContext = "",
+                onStatusUpdate = { status ->
+                    mainHandler.post {
+                        if (!isDestroying) {
+                            setHudMode(HudMode.THINKING, status.uppercase(Locale.US).take(32))
+                            if (!MaplePersonaStore.getActiveModeBehavior().hideMessagePreviews) {
+                                showLiveCard(status, status = true)
+                            }
+                        }
+                    }
+                }
+            )
+            mainHandler.post {
+                if (isDestroying) return@post
+                val behavior = MaplePersonaStore.getActiveModeBehavior()
+                if (behavior.muteVoice) {
+                    setHudMode(HudMode.LISTENING, "LOCAL AI")
+                } else {
+                    val label = if (result.source == "web" || result.source == "shop") "LOCAL + WEB" else "LOCAL AI"
+                    setHudMode(HudMode.RESPONDING, label)
+                }
+                if (result.reply.isNotBlank()) {
+                    if (!behavior.hideMessagePreviews) showLiveCard(result.reply, status = false)
+                    OfflineCommandEngine.speak(this@FloatingAssistantService, result.reply)
+                }
+                mainHandler.postDelayed({
+                    if (isDestroying) return@postDelayed
+                    setHudMode(HudMode.HIDDEN)
+                    if (!liveSessionActive && !isStandby && !isSleeping) listenForWakeWord()
+                }, 1200L)
+            }
+        }
+    }
+
     private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
         if (MaplePower.isStopped(this)) return
         if (isDestroying || liveSessionActive) return
+        // Optional Local AI mode, or no Gemini key: use the zero-setup hybrid brain.
+        // When Local AI is off and a Gemini key exists, the Gemini Live path below is unchanged.
+        if (LocalAiBridge.isEnabled(this) || resolveGeminiApiKey().isBlank()) {
+            runLocalAiTurn(initialPrompt)
+            return
+        }
         val stealthNow = stealth || ConversationManager.isStealthModeOn(this)
         isSleeping = false
         isStandby = false

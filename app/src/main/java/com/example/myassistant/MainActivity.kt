@@ -2377,6 +2377,8 @@ fun MemoryAndRoutinesDialog(onDismiss: () -> Unit) {
     var routines by remember { mutableStateOf(MemoryStore.getRoutines(ctx).toList()) }
     var graph by remember { mutableStateOf(EchoMemoryGraph.buildGraph(ctx)) }
     var graphHints by remember { mutableStateOf(EchoMemoryGraph.suggestions(ctx)) }
+    var localAiOn by remember { mutableStateOf(LocalAiBridge.isEnabled(ctx)) }
+    var localAiWeb by remember { mutableStateOf(LocalAiBridge.isWebAccessEnabled(ctx)) }
     fun refreshGraph() {
         graph = EchoMemoryGraph.buildGraph(ctx)
         graphHints = EchoMemoryGraph.suggestions(ctx)
@@ -2418,6 +2420,35 @@ fun MemoryAndRoutinesDialog(onDismiss: () -> Unit) {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Local AI (optional): ${if (localAiOn) "ON" else "OFF"}",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    TextButton(onClick = {
+                        val next = !localAiOn
+                        LocalAiBridge.setEnabled(ctx, next)
+                        localAiOn = next
+                    }) { Text(if (localAiOn) "Turn off" else "Turn on") }
+                }
+                if (localAiOn) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Web & shop search in Local AI", style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = {
+                            val next = !localAiWeb
+                            LocalAiBridge.setWebAccessEnabled(ctx, next)
+                            localAiWeb = next
+                        }) { Text(if (localAiWeb) "ON" else "OFF") }
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,

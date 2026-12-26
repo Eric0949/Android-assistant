@@ -1,9 +1,11 @@
 package com.example.myassistant
 
 import android.content.Context
+import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.provider.AlarmClock
 
 object LocalCommandEngine {
 
@@ -62,6 +64,27 @@ object LocalCommandEngine {
                 "Flashlight needs camera permission. Open Maple once to grant it."
             }
         }
+
+        // Alarm command (opens the system alarm clock with the time filled in).
+        Regex("(?i)^(?:set )?(?:an? )?alarm (?:for |at )?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?$")
+            .find(q)?.let { m ->
+                val hour = m.groupValues[1].toIntOrNull() ?: -1
+                val minute = m.groupValues[2].toIntOrNull() ?: 0
+                if (hour in 0..23 && minute in 0..59) {
+                    return try {
+                        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                            putExtra(AlarmClock.EXTRA_HOUR, hour)
+                            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                        "Alarm set for $hour:${if (minute < 10) "0$minute" else minute.toString()}."
+                    } catch (e: Exception) {
+                        "Could not set the alarm."
+                    }
+                }
+            }
 
         // Timer command (local timer with cancel for Undo).
         Regex("(?i)^(?:set )?(?:a )?timer (?:for )?(\\d{1,3})\\s*(second|seconds|sec|secs|minute|minutes|min|mins)$")

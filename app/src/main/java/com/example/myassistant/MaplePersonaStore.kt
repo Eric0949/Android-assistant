@@ -366,6 +366,20 @@ object MaplePersonaStore {
             .apply()
     }
 
+    // Behavior flags for the current HUD look mode (used by popups and Local AI speech).
+    data class ModeBehavior(
+        val hideMessagePreviews: Boolean,
+        val muteVoice: Boolean,
+        val label: String
+    )
+
+    fun getActiveModeBehavior(): ModeBehavior = when (AIAvatar.hudMode) {
+        MapleHudMode.STEALTH -> ModeBehavior(hideMessagePreviews = true, muteVoice = false, label = "STEALTH")
+        MapleHudMode.SILENT -> ModeBehavior(hideMessagePreviews = true, muteVoice = true, label = "SILENT")
+        MapleHudMode.AUTOPILOT -> ModeBehavior(hideMessagePreviews = false, muteVoice = false, label = "AUTOPILOT")
+        MapleHudMode.STANDARD -> ModeBehavior(hideMessagePreviews = false, muteVoice = false, label = "STANDARD")
+    }
+
     fun buildVoiceStylePrompt(context: Context): String {
         return getVoice(context).speakingStyleInstruction
     }

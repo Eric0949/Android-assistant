@@ -2,12 +2,17 @@ package com.example.myassistant
 
 import android.content.Context
 import android.widget.Toast
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 // Silent context cache, auto-briefings (morning / Bluetooth / low battery),
 // OTP-promo spam filter, and VIP sender list used by the HUD modes.
@@ -16,7 +21,15 @@ object ContextBriefingManager {
     private const val KEY_MESSAGES = "cached_messages_json"
     private const val KEY_VIPS = "vip_senders_json"
     private const val KEY_LAST_MORNING = "last_morning_day"
+    private const val KEY_WEATHER_SUMMARY = "weather_summary"
+    private const val KEY_WEATHER_AT = "weather_summary_at"
+    private const val WEATHER_MAX_AGE_MS = 15 * 60 * 1000L
     private const val MAX_MESSAGES = 20
+
+    // Real default location: San Rafael, Bulacan, Philippines (Asia/Manila).
+    const val DEFAULT_CITY = "San Rafael"
+    const val DEFAULT_LAT = 14.9547
+    const val DEFAULT_LON = 120.9647
 
     data class CachedMessage(
         val appName: String,
@@ -275,6 +288,78 @@ object ContextBriefingManager {
         ) return
         // No live voice session: use Maple offline TTS.
         AIAvatar.speak(text, context)
+    }
+
+    // --- Weather (Open-Meteo, no API key) ---
+
+    fun hasWeatherQuery(text: String): Boolean = Regex(
+        "(?i)\\b(weather|rain|umbrella|forecast|ulan|temperature|temp|init|lalamig|mainit)\\b"
+    ).containsMatchIn(text)
+
+    fun getCachedWeatherSummary(context: Context): String =
+        prefs(context).getString(KEY_WEATHER_SUMMARY, "").orEmpty()
+
+    // Fetches a 1-line weather summary for San Rafael and caches it for 15 minutes.
+    suspend fun refreshWeather(context: Context, force: Boolean = false): String {
+        val app = context.applicationContext
+        val now = System.currentTimeMillis()
+        val cached = getCachedWeatherSummary(app)
+        if (!force && cached.isNotBlank() &&
+            now - prefs(app).getLong(KEY_WEATHER_AT, 0L) < WEATHER_MAX_AGE_MS
+        ) return cached
+        return withContext(Dispatchers.IO) {
+            try {
+                val url = "https://api.open-meteo.com/v1/forecast?latitude=$DEFAULT_LAT&longitude=$DEFAULT_LON" +
+                    "&current=temperature_2m,relative_humidity_2m,precipitation,weather_code" +
+                    "&daily=precipitation_probability_max,temperature_2m_max,temperature_2m_min" +
+                    "&timezone=auto&forecast_days=1"
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8000
+                    readTimeout = 10000
+                    setRequestProperty("User-Agent", "Maple/1.0")
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                val root = JSONObject(body)
+                val cur = root.optJSONObject("current") ?: JSONObject()
+                val daily = root.optJSONObject("daily") ?: JSONObject()
+                val temp = cur.optDouble("temperature_2m", Double.NaN)
+                if (temp.isNaN()) return@withContext cached
+                val code = cur.optInt("weather_code", -1)
+                val rain = daily.optJSONArray("precipitation_probability_max")?.optDouble(0, Double.NaN) ?: Double.NaN
+                val hi = daily.optJSONArray("temperature_2m_max")?.optDouble(0, Double.NaN) ?: Double.NaN
+                val lo = daily.optJSONArray("temperature_2m_min")?.optDouble(0, Double.NaN) ?: Double.NaN
+                val summary = buildString {
+                    append("$DEFAULT_CITY: ${temp.roundToInt()}\u00B0C ${weatherCodeText(code)}")
+                    if (!rain.isNaN()) append(", rain ${rain.roundToInt()}%")
+                    if (!hi.isNaN() && !lo.isNaN()) {
+                        append(" (${lo.roundToInt()}-${hi.roundToInt()}\u00B0C)")
+                    }
+                    append(".")
+                }
+                prefs(app).edit()
+                    .putString(KEY_WEATHER_SUMMARY, summary)
+                    .putLong(KEY_WEATHER_AT, now)
+                    .apply()
+                summary
+            } catch (ignored: Exception) {
+                cached
+            }
+        }
+    }
+
+    private fun weatherCodeText(code: Int): String = when (code) {
+        0 -> "clear"
+        1, 2 -> "partly cloudy"
+        3 -> "cloudy"
+        45, 48 -> "fog"
+        in 51..57 -> "drizzle"
+        in 61..67 -> "rain"
+        in 71..77 -> "snow"
+        in 80..82 -> "rain showers"
+        in 95..99 -> "thunderstorm"
+        else -> "cloudy"
     }
 
     private fun toast(context: Context, text: String) {
