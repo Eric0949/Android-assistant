@@ -60,6 +60,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -880,6 +882,10 @@ class FloatingAssistantService : Service() {
     private var audioTrack: AudioTrack? = null
     private val turnPcmLock = Any()
     private val turnPcm = ByteArrayOutputStream()
+    private val playbackQueue = LinkedBlockingQueue<ByteArray>(128)
+    @Volatile
+    private var playbackGeneration = 0L
+    private var playbackThread: Thread? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -919,7 +925,7 @@ class FloatingAssistantService : Service() {
                 syncWakeWithMedia()
                 maybeStartAutopilotSession()
             }
-            mainHandler.postDelayed(this, 600L)
+            mainHandler.postDelayed(this, 350L)
         }
     }
 
@@ -1815,6 +1821,7 @@ class FloatingAssistantService : Service() {
         requestDuckFocus()
         routeBluetoothMic(true)
         initAudioTrack()
+        startPlaybackLoop()
         val client = GeminiLiveClient(
             context = this,
             apiKey = apiKey,
@@ -1828,15 +1835,10 @@ class FloatingAssistantService : Service() {
                     modelSpeaking = true
                     liveClient?.setAudioPriority(true)
                     lastAudioChunkAt = System.currentTimeMillis()
-                    val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
-                    val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
-                    hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
-                    AIAvatar.driveFromPcm16(processed)
-                    AIAvatar.setState("responding")
-                    setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
-                    try {
-                        audioTrack?.write(processed, 0, processed.size)
-                    } catch (ignored: Exception) {
+                    // Hand audio to the playback thread so the socket read loop never stalls.
+                    if (!playbackQueue.offer(pcm)) {
+                        playbackQueue.clear()
+                        playbackQueue.offer(pcm)
                     }
                 }
             },
@@ -2090,15 +2092,18 @@ class FloatingAssistantService : Service() {
         micJob = null
         liveClient?.disconnect()
         liveClient = null
+        playbackGeneration++
+        playbackQueue.clear()
+        playbackThread = null
         releaseAudioTrack()
         routeBluetoothMic(false)
         releaseDuckFocus()
         syncMediaSessionWithPlayback()
         if (!isSleeping && !isDestroying && isRunning) {
             val restartDelayMs = if (unexpectedClose) {
-                (1800L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(6000L)
+                (700L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(2500L)
             } else {
-                500L
+                300L
             }
             mainHandler.postDelayed({ listenForWakeWord() }, restartDelayMs)
         }
@@ -2132,6 +2137,36 @@ class FloatingAssistantService : Service() {
                 MaplePersonaStore.applyVoiceToAudioTrack(this, MaplePersonaStore.getVoice(this@FloatingAssistantService))
                 play()
             }
+    }
+
+    private fun startPlaybackLoop() {
+        playbackQueue.clear()
+        val gen = ++playbackGeneration
+        playbackThread = Thread {
+            while (playbackGeneration == gen && liveSessionActive) {
+                val pcm = try {
+                    playbackQueue.poll(500L, TimeUnit.MILLISECONDS)
+                } catch (ignored: InterruptedException) {
+                    break
+                } ?: continue
+                try {
+                    val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
+                    val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
+                    hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
+                    AIAvatar.driveFromPcm16(processed)
+                    AIAvatar.setState("responding")
+                    if (currentHudMode != HudMode.RESPONDING) {
+                        setHudMode(HudMode.RESPONDING, "VOICE SYNTHESIS")
+                    }
+                    audioTrack?.write(processed, 0, processed.size)
+                } catch (ignored: Exception) {
+                }
+            }
+        }.apply {
+            name = "MapleAudioOut"
+            isDaemon = true
+            start()
+        }
     }
 
     private fun releaseAudioTrack() {

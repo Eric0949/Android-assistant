@@ -98,6 +98,8 @@ class GeminiLiveClient(
     private val replyLock = Any()
     private val writeLock = Any()
     private val turnLock = Any()
+    private val random = SecureRandom()
+    private var pingJob: Job? = null
     private val pendingAudio = ByteArrayOutputStream()
     private val pendingText = StringBuilder()
     private val pendingToolCalls = ArrayList<JSONArray>()
@@ -215,6 +217,7 @@ class GeminiLiveClient(
                 }
             }
             startScreenWatchLoop()
+            startPingLoop()
             if (initialPrompt.isNotBlank()) {
                 // The wake-word owner check already passed for this command.
                 Autopilot.startTask()
@@ -260,6 +263,8 @@ class GeminiLiveClient(
         }
         screenJob?.cancel()
         screenJob = null
+        pingJob?.cancel()
+        pingJob = null
         try {
             socket?.close()
         } catch (ignored: Exception) {
@@ -293,7 +298,8 @@ class GeminiLiveClient(
                 )
             )
         )
-        scope.launch { sendTextFrame(msg.toString()) }
+        // Send right away on the mic thread so chunks keep their order and timing.
+        sendTextFrame(msg.toString())
     }
 
     fun sendScreenJpegBase64(jpegBase64: String) {
@@ -366,13 +372,14 @@ class GeminiLiveClient(
         screenJob = scope.launch {
             while (connected) {
                 val observeOn = MaplePersonaStore.isLiveObserveEnabled(context)
-                delay(if (observeOn) 650L else 1050L)
+                delay(if (observeOn && !pauseFramesForAudio) 750L else 1200L)
                 if (frameInFlight) continue
                 val speaking = pauseFramesForAudio
                 if (speaking) {
                     if (!observeOn) continue
                     val now = System.currentTimeMillis()
-                    if (now - lastObserveWhileSpeakAt < 2200L) continue
+                    // Fewer screen frames while Maple speaks, so voice playback stays smooth.
+                    if (now - lastObserveWhileSpeakAt < 4500L) continue
                 }
                 val svc = AssistantAccessibilityService.instance ?: continue
                 frameInFlight = true
@@ -799,10 +806,13 @@ class GeminiLiveClient(
     }
 
     private fun readLoop(inp: InputStream) {
+        var fragOpcode = -1
+        var frag = ByteArrayOutputStream()
         while (connected) {
             val b0 = inp.read()
             val b1 = inp.read()
             if (b0 == -1 || b1 == -1) break
+            val fin = (b0 and 0x80) != 0
             val opcode = b0 and 0x0F
             var len = (b1 and 0x7F).toLong()
             if (len == 126L) {
@@ -818,9 +828,61 @@ class GeminiLiveClient(
                 if (r <= 0) break
                 off += r
             }
-            if (opcode == 0x8) break
-            if (opcode == 0x1 || opcode == 0x2) {
-                handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
+            when (opcode) {
+                0x8 -> break
+                0x9 -> sendControlFrame(0xA, payload)
+                0xA -> Unit
+                0x1, 0x2 -> {
+                    if (fin) {
+                        handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
+                    } else {
+                        fragOpcode = opcode
+                        frag = ByteArrayOutputStream()
+                        frag.write(payload, 0, off)
+                    }
+                }
+                0x0 -> {
+                    if (fragOpcode != -1) {
+                        frag.write(payload, 0, off)
+                        if (fin) {
+                            val full = frag.toByteArray()
+                            fragOpcode = -1
+                            handleServerMessage(String(full, 0, full.size, Charsets.UTF_8))
+                        }
+                    }
+                }
+            }
+        }
+        pingJob?.cancel()
+        pingJob = null
+    }
+
+    private fun startPingLoop() {
+        pingJob?.cancel()
+        pingJob = scope.launch {
+            while (connected) {
+                delay(20000L)
+                if (!connected) break
+                sendControlFrame(0x9, ByteArray(0))
+            }
+        }
+    }
+
+    private fun sendControlFrame(opcode: Int, payload: ByteArray) {
+        val out = output ?: return
+        val mask = ByteArray(4)
+        random.nextBytes(mask)
+        val frame = ByteArray(2 + 4 + payload.size)
+        frame[0] = (0x80 or (opcode and 0x0F)).toByte()
+        frame[1] = (0x80 or (payload.size and 0x7F)).toByte()
+        for (i in 0 until 4) frame[2 + i] = mask[i]
+        for (i in payload.indices) frame[6 + i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+        synchronized(writeLock) {
+            try {
+                out.write(frame)
+                out.flush()
+            } catch (ignored: Exception) {
+                disconnect()
             }
         }
     }
@@ -828,7 +890,7 @@ class GeminiLiveClient(
     private fun sendTextFrame(text: String) {
         val out = output ?: return
         val data = text.toByteArray(Charsets.UTF_8)
-        val mask = ByteArray(4).also { SecureRandom().nextBytes(it) }
+        val mask = ByteArray(4).also { random.nextBytes(it) }
         val frame = ByteArrayOutputStream()
         frame.write(0x81)
         when {

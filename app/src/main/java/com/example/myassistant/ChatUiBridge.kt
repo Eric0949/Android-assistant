@@ -27,7 +27,8 @@ object ChatUiBridge {
 
     @JvmName("updateResponding")
     fun setResponding(active: Boolean) {
-        mainHandler.post { isResponding = active }
+        if (isResponding == active) return
+        mainHandler.post { if (isResponding != active) isResponding = active }
     }
 
     fun updateStatus(text: String) {
