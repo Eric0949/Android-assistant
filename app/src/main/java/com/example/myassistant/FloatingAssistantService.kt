@@ -2475,6 +2475,7 @@ class FloatingAssistantService : Service() {
 
     private fun enterStandbyMode() {
         if (isStandby) return
+        try {
         isStandby = true
         isSleeping = false
         continuousConversation = false
@@ -2488,6 +2489,12 @@ class FloatingAssistantService : Service() {
         setHudMode(HudMode.HIDDEN)
         refreshNotification()
         mainHandler.post { listenForWakeWord() }
+        } catch (e: Exception) {
+            android.util.Log.e("MapleVoice", "enterStandbyMode failed: ${e.message}", e)
+            isStandby = false
+            saveStandbyState(false)
+            mainHandler.post { listenForWakeWord() }
+        }
     }
 
     private fun exitStandbyMode(startLiveNow: Boolean = false, initialPrompt: String = "", stealth: Boolean = false) {
