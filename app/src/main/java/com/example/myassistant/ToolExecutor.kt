@@ -421,19 +421,14 @@ object ToolExecutor {
                     SafetyGuard.isSensitiveAction(context, replyText) ||
                         SafetyGuard.isSensitiveAction(context, "send messenger reply")
 
-                if (hitsProtectedKeyword) {
-                    val approved = SafetyGuard.requestUserConfirmation(
-                        context,
-                        "Send Messenger reply: $replyText"
-                    )
-                    if (!approved) {
-                        return "Blocked by protected keyword guard. Reply left as draft: $replyText"
-                    }
+                if (hitsProtectedKeyword && !userConfirmedNow) {
+                    return "Drafted reply in chat box: $replyText. Voice confirmation required before sending. Ask the user to say yes (or send it), then call send_chat_reply again with user_confirmed set to true."
+                }
+                if (hitsProtectedKeyword && userConfirmedNow) {
                     toolDelay(700)
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                     toolDelay(500)
-                    return if (sent) "Confirmed and sent reply: $replyText"
-                    else "Confirmed, but could not tap Send. Drafted: $replyText"
+                    return if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
                 }
 
                 if (!autoSendOn && !userConfirmedNow) {
