@@ -410,6 +410,7 @@ object ToolExecutor {
                     if (!approved) {
                         return "Autopilot gate cancelled sending. Reply left as draft: $replyText"
                     }
+                    toolDelay(700)
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                     toolDelay(500)
                     return if (sent) "Confirmed and sent reply: $replyText"
@@ -428,6 +429,7 @@ object ToolExecutor {
                     if (!approved) {
                         return "Blocked by protected keyword guard. Reply left as draft: $replyText"
                     }
+                    toolDelay(700)
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                     toolDelay(500)
                     return if (sent) "Confirmed and sent reply: $replyText"
