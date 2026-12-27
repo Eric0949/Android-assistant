@@ -2814,9 +2814,12 @@ class FloatingAssistantService : Service() {
                     spokenTranscript = wakeHit
                 )
                 if (!isOwner) {
-                    Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                    if (!VoiceProfileManager.isRejectionOnCooldown()) {
+                        VoiceProfileManager.markRejectionAnnounced()
+                        Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                    }
                     setHudMode(HudMode.HIDDEN)
-                    listenForWakeWord()
+                    mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                     return@launch
                 }
                 val standbyModeCmd = detectVoiceModeCommand(wakeHit)
@@ -2864,9 +2867,12 @@ class FloatingAssistantService : Service() {
                     spokenTranscript = first
                 )
                 if (!isOwner) {
-                    Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                    if (!VoiceProfileManager.isRejectionOnCooldown()) {
+                        VoiceProfileManager.markRejectionAnnounced()
+                        Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                    }
                     setHudMode(HudMode.HIDDEN)
-                    listenForWakeWord()
+                    mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                     return@launch
                 }
                 val contModeCmd = detectVoiceModeCommand(first)
@@ -2897,9 +2903,12 @@ class FloatingAssistantService : Service() {
                 spokenTranscript = matched
             )
             if (!isOwner) {
-                Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                if (!VoiceProfileManager.isRejectionOnCooldown()) {
+                    VoiceProfileManager.markRejectionAnnounced()
+                    Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                }
                 setHudMode(HudMode.HIDDEN)
-                listenForWakeWord()
+                mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                 return@launch
             }
             continuousConversation = true

@@ -504,8 +504,23 @@ object VoiceProfileManager {
     fun isSpeakerMismatch(result: VerificationResult): Boolean =
         !result.verified && result.reason.startsWith("Speaker mismatch")
 
+    private const val REJECTION_COOLDOWN_MS = 10_000L
+    @Volatile
+    private var lastRejectionAt = 0L
+
+    /** True while a rejection was announced recently; used to stop repeated TV-triggered speech. */
+    fun isRejectionOnCooldown(): Boolean =
+        System.currentTimeMillis() - lastRejectionAt < REJECTION_COOLDOWN_MS
+
+    /** Mark a rejection as announced so cooldown applies to speech and toasts. */
+    fun markRejectionAnnounced() {
+        lastRejectionAt = System.currentTimeMillis()
+    }
+
     /** Maple says this out loud when the voice does not match the voice biometrics. */
     fun sayNotRecognized(context: Context) {
+        if (isRejectionOnCooldown()) return
+        markRejectionAnnounced()
         Handler(Looper.getMainLooper()).post {
             AIAvatar.speak("I don't recognize you.", context)
         }
