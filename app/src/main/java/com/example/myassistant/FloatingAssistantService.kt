@@ -2755,6 +2755,17 @@ class FloatingAssistantService : Service() {
         }
         val wake = ConversationManager.getWakeWord(this)
         val lowerFirst = first.lowercase()
+        if (continuousConversation) {
+            val endPhrases = listOf("thank you", "thanks", "that's all", "thats all", "that is all", "yun lang")
+            if (endPhrases.any { lowerFirst.contains(it) }) {
+                continuousConversation = false
+                setHudMode(HudMode.HIDDEN)
+                OfflineCommandEngine.speak(this, "Done. Say Maple to start again.")
+                mainHandler.postDelayed({ listenForWakeWord() }, 400L)
+                return
+            }
+        }
+
         if (lowerFirst.contains("local ai mode") || lowerFirst.contains("use local ai")) {
             LocalAiBridge.setEnabled(this, true)
             isStandby = false

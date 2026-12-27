@@ -284,7 +284,7 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     fun tapSendButtonSmart(): Boolean {
-        if (clickByTextOrDesc("Send message", "Send SMS", "Send MMS", "Send", "SMS")) return true
+        if (clickByTextOrDesc("Send message", "Send SMS", "Send MMS", "Send", "SMS", "Send chat", "Send button")) return true
         val roots = getAllWindowRoots()
         val input = roots.firstNotNullOfOrNull {
             it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(it)
