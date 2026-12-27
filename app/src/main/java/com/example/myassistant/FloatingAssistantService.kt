@@ -83,6 +83,10 @@ class FloatingAssistantService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.example.myassistant.STOP_FLOATING"
+        // Hard emergency stop: cancels any pending action, clears overlays and hides the HUD.
+        const val ACTION_EMERGENCY_STOP = "com.example.myassistant.EMERGENCY_STOP"
+        // Clears the click-through visual guide overlay.
+        const val ACTION_CLEAR_GUIDE = "com.example.myassistant.CLEAR_GUIDE"
         const val ACTION_START_LIVE = "com.example.myassistant.START_LIVE"
         const val ACTION_TOGGLE_SLEEP = "com.example.myassistant.TOGGLE_SLEEP"
         const val ACTION_TOGGLE_STANDBY = "com.example.myassistant.TOGGLE_STANDBY"
@@ -1144,6 +1148,17 @@ class FloatingAssistantService : Service() {
         }
         setupTopHudOverlay()
         setHudMode(HudMode.HIDDEN)
+        ActionSafetyGate.setEmergencyStopHook {
+            mainHandler.post {
+                if (isDestroying) return@post
+                GuideOverlay.clear()
+                ActionSafetyGate.cancelPending()
+                stopLiveSession()
+                setHudMode(HudMode.HIDDEN)
+                OfflineCommandEngine.speak(this@FloatingAssistantService, "Stopped.")
+                if (!liveSessionActive && !isSleeping) listenForWakeWord()
+            }
+        }
         registerBriefingReceivers()
         CameraVisionActivity.resultListener = { text ->
             mainHandler.post {
@@ -1166,6 +1181,14 @@ class FloatingAssistantService : Service() {
                 CommandCancel.requestCancel()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_EMERGENCY_STOP -> {
+                ActionSafetyGate.triggerEmergencyStop()
+                return START_STICKY
+            }
+            ACTION_CLEAR_GUIDE -> {
+                GuideOverlay.clear()
+                return START_STICKY
             }
             Intent.ACTION_MEDIA_BUTTON -> {
                 handleHeadsetKeyIntent(intent)
@@ -1402,6 +1425,8 @@ class FloatingAssistantService : Service() {
         isDestroying = true
         isRunning = false
         if (activeInstance === this) activeInstance = null
+        ActionSafetyGate.setEmergencyStopHook(null)
+        GuideOverlay.clear()
         snapAnimator?.cancel()
         snapAnimator = null
         hudLayoutRefresh?.let { mainHandler.removeCallbacks(it) }
@@ -2891,6 +2916,19 @@ class FloatingAssistantService : Service() {
                 } else {
                     setHudMode(HudMode.RESPONDING, if (safety) "SAFETY FINDING" else "PHOTO RESULT")
                 }
+                if (res.ok && res.isSafetyInspection && res.reply.isNotBlank()) {
+                    val alertLines = res.reply.lines()
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .take(4)
+                    if (alertLines.isNotEmpty()) {
+                        GuideOverlay.showSafetyAlert(
+                            this@FloatingAssistantService,
+                            "Safety Alert",
+                            alertLines
+                        )
+                    }
+                }
                 if (replyText.isNotBlank()) {
                     if (!fieldSnap && !behavior.hideMessagePreviews) showLiveCard(replyText, status = false)
                     OfflineCommandEngine.speak(this@FloatingAssistantService, replyText)
@@ -3202,6 +3240,78 @@ class FloatingAssistantService : Service() {
     }
 
     private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
+        if (MaplePower.isStopped(this)) return
+        if (isDestroying || liveSessionActive) return
+        val initialClean = VoiceGlossary.apply(this, initialPrompt).trim()
+        if (initialClean.isNotBlank() && !isInternalTaskPrompt(initialClean)) {
+            val route = FastDecisionRouter.classifyRoute(
+                context = this,
+                rawPrompt = initialClean,
+                hasPendingPhoto = PhotoAnalyzer.hasPendingPhoto(this),
+                isOnline = LlmClient.isOnline(this)
+            )
+            when (route) {
+                FastDecisionRouter.Route.EMERGENCY_STOP -> {
+                    ActionSafetyGate.triggerEmergencyStop()
+                    return
+                }
+                FastDecisionRouter.Route.CONFIRM_YES -> {
+                    if (ActionSafetyGate.confirmPending()) return
+                }
+                FastDecisionRouter.Route.CONFIRM_NO -> {
+                    if (ActionSafetyGate.cancelPending()) {
+                        OfflineCommandEngine.speak(this, "Cancelled.")
+                        return
+                    }
+                }
+                else -> {
+                    val decision = ActionSafetyGate.assessAction(this, initialClean)
+                    if (decision.requiresPrompt) {
+                        ActionSafetyGate.requestConfirmation(
+                            decision = decision,
+                            onConfirmed = { dispatchApprovedSession(initialClean, stealth) },
+                            onDenied = {
+                                mainHandler.postDelayed({
+                                    if (!liveSessionActive) listenForWakeWord()
+                                }, 250L)
+                            }
+                        )
+                        GuideOverlay.showSafetyAlert(
+                            this,
+                            if (decision.level == ActionSafetyGate.RiskLevel.HARD_CONFIRM) {
+                                "High-Risk Action"
+                            } else {
+                                "Confirm Action"
+                            },
+                            listOf(
+                                decision.summary,
+                                decision.reason,
+                                "Say yes to continue. Say no to cancel."
+                            )
+                        )
+                        OfflineCommandEngine.speak(this, ActionSafetyGate.getPendingPromptText())
+                        mainHandler.postDelayed({ listenForWakeWord() }, 300L)
+                        return
+                    }
+                }
+            }
+        }
+        dispatchApprovedSession(initialClean, stealth)
+    }
+
+    // Internal prompts from the service (incoming message flows and mode switches)
+    // are not user actions, so the safety gate does not block them.
+    private fun isInternalTaskPrompt(prompt: String): Boolean {
+        val p = prompt.trim()
+        val prefixes = listOf(
+            "New ", "Incoming ", "PROACTIVE SECOND BRAIN FLOW", "Maple mode is now",
+            "Maple is now", "Auto-reply is ON", "Reply with one short sentence",
+            "The user ", "Stealth command.", "Autopilot"
+        )
+        return prefixes.any { p.startsWith(it, ignoreCase = true) }
+    }
+
+    private fun dispatchApprovedSession(initialPrompt: String, stealth: Boolean = false) {
         if (MaplePower.isStopped(this)) return
         if (isDestroying || liveSessionActive) return
         // Apply the custom glossary before any command match.

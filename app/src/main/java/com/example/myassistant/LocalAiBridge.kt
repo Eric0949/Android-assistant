@@ -59,7 +59,7 @@ object LocalAiBridge {
         screenContext: String = "",
         onStatusUpdate: (String) -> Unit = {}
     ): AskResult {
-        val clean = VoiceGlossary.apply(context, userPrompt).trim()
+        val clean = ActionSafetyGate.redactSecrets(VoiceGlossary.apply(context, userPrompt)).trim()
         if (clean.isEmpty()) return AskResult(false, "I did not catch a command.")
 
         // 1. Instant local device actions, even while online.
