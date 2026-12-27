@@ -721,6 +721,23 @@ class AssistantAccessibilityService : AccessibilityService() {
         return pickedMode
     }
 
+    fun readScreenText(): String {
+        val roots = getAllWindowRoots()
+        if (roots.isEmpty()) return ""
+        val out = linkedSetOf<String>()
+        val rect = android.graphics.Rect()
+        val (liveW, liveH) = getLiveScreenSize()
+        fun traverse(node: android.accessibilityservice.AccessibilityService? = null, n: android.view.accessibility.AccessibilityNodeInfo?) {
+            if (n == null) return
+            val label = n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (label != null) out.add(label)
+            for (i in 0 until n.childCount) traverse(null, n.getChild(i))
+        }
+        for (r in roots) traverse(null, r)
+        return out.joinToString("\n")
+    }
+
     fun currentForegroundPackage(): String = try {
         rootInActiveWindow?.packageName?.toString().orEmpty()
     } catch (ignored: Exception) {

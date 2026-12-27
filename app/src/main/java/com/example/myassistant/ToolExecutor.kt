@@ -2,6 +2,7 @@ package com.example.myassistant
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -704,6 +705,49 @@ object ToolExecutor {
                     }
                     else -> "Unknown Maps action: $action. Use open, search, navigate."
                 }
+            }
+
+            // Clipboard & link tools
+            "copy_to_clipboard" -> {
+                val text = args.optString("text").trim().ifEmpty { ChatUiBridge.lastAssistantText }
+                if (text.isEmpty()) return "No text to copy."
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Maple", text))
+                "Copied to clipboard: ${text.take(120)}${if (text.length > 120) "..." else ""}"
+            }
+
+            "paste_from_clipboard" -> {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                val clip = cm?.primaryClip
+                val text = clip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                if (text.isEmpty()) return "Clipboard is empty."
+                val svc = AssistantAccessibilityService.instance
+                val typed = svc?.typeTextFluidly(text) == true
+                toolDelay(400)
+                if (typed) "Pasted from clipboard: ${text.take(80)}" else "Could not paste; clipboard has: ${text.take(80)}"
+            }
+
+            "open_url" -> {
+                val url = args.optString("url").trim().ifEmpty { args.optString("link").trim() }
+                if (url.isEmpty()) return "No URL provided."
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    "Opened link: $url"
+                } catch (e: Exception) {
+                    "Could not open link: ${e.message}"
+                }
+            }
+
+            "copy_screen_text" -> {
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
+                val text = svc.readScreenText()
+                if (text.isEmpty()) return "No text on screen."
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Maple", text))
+                "Copied screen text to clipboard (${text.length} chars)."
             }
 
             "close_app" -> {
