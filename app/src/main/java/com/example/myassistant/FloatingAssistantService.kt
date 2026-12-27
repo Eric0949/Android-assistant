@@ -1226,7 +1226,7 @@ class FloatingAssistantService : Service() {
                     isStandby = false
                     isSleeping = false
                     saveStandbyState(false)
-                    routeBluetoothMic(false)
+                    if (btScoRouted) routeBluetoothMic(false)
                     setHudMode(HudMode.HIDDEN)
                     MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
                     AIAvatar.setHudMode(MapleHudMode.STANDARD)
@@ -2483,10 +2483,11 @@ class FloatingAssistantService : Service() {
         if (liveSessionActive) {
             stopLiveSession(unexpectedClose = false)
         }
+        MaplePower.setStopped(this, false)
         AIAvatar.setState("idle")
         setHudMode(HudMode.HIDDEN)
         refreshNotification()
-        mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+        mainHandler.post { listenForWakeWord() }
     }
 
     private fun exitStandbyMode(startLiveNow: Boolean = false, initialPrompt: String = "", stealth: Boolean = false) {
@@ -2752,7 +2753,7 @@ class FloatingAssistantService : Service() {
             isStandby = false
             isSleeping = false
             saveStandbyState(false)
-            routeBluetoothMic(false)
+            if (btScoRouted) routeBluetoothMic(false)
             MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
             AIAvatar.setHudMode(MapleHudMode.STANDARD)
             setHudMode(HudMode.HIDDEN)
@@ -3738,7 +3739,7 @@ class FloatingAssistantService : Service() {
         playbackQueue.clear()
         playbackThread = null
         releaseAudioTrack()
-        routeBluetoothMic(false)
+        if (btScoRouted) routeBluetoothMic(false)
         releaseDuckFocus()
         syncMediaSessionWithPlayback()
         if (!isSleeping && !isDestroying && isRunning) {
