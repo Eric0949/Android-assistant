@@ -142,6 +142,26 @@ object LocalCommandEngine {
             return if (ok) "Searching $item on $app." else "Couldn't find $app."
         }
 
+        // App operating shortcuts.
+        Regex("(?i)^(?:play|search) (.+?) (?:on|in|sa) (?:youtube|yt)$").find(q)?.let { m ->
+            val item = m.groupValues[1].trim()
+            val ok = AppIntents.searchInApp(context, "YouTube", item)
+            return if (ok) "Searching $item on YouTube." else "Couldn't open YouTube."
+        }
+        Regex("(?i)^(?:play|search) (.+?) (?:on|in|sa) (?:spotify)$").find(q)?.let { m ->
+            val item = m.groupValues[1].trim()
+            val ok = AppIntents.searchInApp(context, "Spotify", item)
+            return if (ok) "Searching $item on Spotify." else "Couldn't open Spotify."
+        }
+        Regex("(?i)^(?:open (?:messenger )?chat (?:with |kay )?)(.+)$").find(q)?.let { m ->
+            val name = m.groupValues[1].trim()
+            val svc = AssistantAccessibilityService.instance
+            AppIntents.openApp(context, "Messenger")
+            kotlinx.coroutines.delay(1600)
+            if (name.isNotEmpty()) svc?.clickByTextOrDesc(name)
+            return "Opened Messenger chat with $name."
+        }
+
         val openPrefixes = listOf("open ", "launch ", "buksan ", "buksan ang ")
         for (prefix in openPrefixes) {
             if (lower.startsWith(prefix) && !lower.contains(" and ") && !lower.contains(" at ")) {

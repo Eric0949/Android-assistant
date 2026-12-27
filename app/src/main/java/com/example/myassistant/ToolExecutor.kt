@@ -579,6 +579,133 @@ object ToolExecutor {
                 if (ok) "Searched $query in $app. $screen" else "Could not find app $app."
             }
 
+            // App operating tools (tap the screen to operate each app)
+            "operate_youtube" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val query = args.optString("query").trim()
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "YouTube") }
+                        toolDelay(1600)
+                        if (ok) "Opened YouTube. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open YouTube."
+                    }
+                    "search", "play" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "YouTube") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search", "search") }
+                        toolDelay(700)
+                        if (query.isNotEmpty() && svc?.typeTextFluidly(query) == true) {
+                            withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                        }
+                        toolDelay(2200)
+                        if (action == "play") {
+                            withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(query) ?: svc?.clickByTextOrDesc("Play") }
+                            toolDelay(1800)
+                        }
+                        "YouTube ${action}: ${query.ifEmpty { "opened" }}. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    else -> "Unknown YouTube action: $action. Use open, search, or play."
+                }
+            }
+
+            "operate_spotify" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val query = args.optString("query").trim()
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "Spotify") }
+                        toolDelay(1600)
+                        if (ok) "Opened Spotify. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open Spotify."
+                    }
+                    "search", "play" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Spotify") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search", "search") }
+                        toolDelay(700)
+                        if (query.isNotEmpty() && svc?.typeTextFluidly(query) == true) {
+                            withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                        }
+                        toolDelay(2200)
+                        if (action == "play") {
+                            withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(query) }
+                            toolDelay(1800)
+                        }
+                        "Spotify ${action}: ${query.ifEmpty { "opened" }}. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    "next" -> { MediaControllerHelper.controlMedia(context, "next") }
+                    "previous" -> { MediaControllerHelper.controlMedia(context, "previous") }
+                    "pause", "play_pause", "toggle" -> { MediaControllerHelper.controlMedia(context, "toggle") }
+                    else -> "Unknown Spotify action: $action. Use open, search, play, next, previous, pause."
+                }
+            }
+
+            "operate_messenger" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val target = args.optString("target").trim().ifEmpty { args.optString("contact").trim() }
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "Messenger") }
+                        toolDelay(1600)
+                        if (ok) "Opened Messenger. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open Messenger."
+                    }
+                    "search" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Messenger") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search", "search") }
+                        toolDelay(700)
+                        if (target.isNotEmpty() && svc?.typeTextFluidly(target) == true) {
+                            toolDelay(1200)
+                        }
+                        "Messenger search: $target. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    "open_chat" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Messenger") }
+                        toolDelay(1600)
+                        if (target.isNotEmpty()) {
+                            withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(target) }
+                            toolDelay(1200)
+                        }
+                        "Messenger chat with $target. ${svc?.readChatThread(20)}"
+                    }
+                    else -> "Unknown Messenger action: $action. Use open, search, open_chat."
+                }
+            }
+
+            "operate_maps" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val query = args.optString("query").trim().ifEmpty { args.optString("destination").trim() }
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "Maps") }
+                        toolDelay(1600)
+                        if (ok) "Opened Google Maps. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open Google Maps."
+                    }
+                    "search" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Maps") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search here", "Search", "search") }
+                        toolDelay(700)
+                        if (query.isNotEmpty() && svc?.typeTextFluidly(query) == true) {
+                            withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                        }
+                        toolDelay(2000)
+                        "Maps search: $query. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    "navigate" -> {
+                        val ok = AppIntents.navigateGoogleMaps(context, query)
+                        toolDelay(1600)
+                        svc?.selectMotorcycleRouteInPlace(avoidTolls = true)
+                        toolDelay(450)
+                        if (ok) "Launched Google Maps navigation to $query. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Failed to open Google Maps."
+                    }
+                    else -> "Unknown Maps action: $action. Use open, search, navigate."
+                }
+            }
+
             "close_app" -> {
                 val appName = args.optString("app_name", "").trim()
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
