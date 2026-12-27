@@ -274,6 +274,7 @@ class GeminiLiveClient(
     fun disconnect() {
         connected = false
         setupComplete = false
+        stealthTurn = false
         interactionInProgress = false
         toolRunning = false
         if (activeInstance === this) activeInstance = null

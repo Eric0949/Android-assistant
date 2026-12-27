@@ -57,6 +57,13 @@ object OfflineCommandEngine {
         AIAvatar.speak(clean, context.applicationContext)
     }
 
+    fun warmupTts(context: Context) {
+        try {
+            AIAvatar.init(context)
+        } catch (ignored: Exception) {
+        }
+    }
+
     fun offlineHelpMessage(): String =
         "try \"open Spotify\", \"volume 40%\", \"flashlight on\", \"timer 5 minutes\", " +
             "\"set alarm 6:30 am\", \"what time is it\", \"battery\", \"remember that ...\", or \"undo that\"."

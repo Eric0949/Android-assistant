@@ -93,6 +93,7 @@ class FloatingAssistantService : Service() {
         const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
         const val ACTION_AUTOPILOT_START = "com.example.myassistant.AUTOPILOT_START"
         const val ACTION_TOGGLE_LOCAL_AI = "com.example.myassistant.TOGGLE_LOCAL_AI"
+        const val ACTION_TOGGLE_VOICE_LOCK = "com.example.myassistant.TOGGLE_VOICE_LOCK"
         const val ACTION_ANALYZE_PHOTO = "com.example.myassistant.ANALYZE_PHOTO"
         // One-tap safety report export (PDF + CSV) and share sheet.
         const val ACTION_EXPORT_SAFETY_REPORT = "com.example.myassistant.EXPORT_SAFETY_REPORT"
@@ -117,6 +118,7 @@ class FloatingAssistantService : Service() {
         private const val NOTIF_ID = 1001
         private const val PREFS_STATE = "maple_service_state"
         private const val KEY_IS_STANDBY = "persisted_standby"
+        private const val KEY_VOICE_LOCK_BYPASSED = "voice_lock_bypassed"
         private const val KEY_BUBBLE_RIGHT = "floating_bubble_dock_right"
         private const val KEY_BUBBLE_Y_DP = "floating_bubble_y_dp"
         private const val BUBBLE_SIZE_DP = 96f
@@ -1147,6 +1149,13 @@ class FloatingAssistantService : Service() {
             return
         }
         setupTopHudOverlay()
+        if (LocalAiBridge.isEnabled(this) && !isStandby &&
+            MapleHudModeStore.active(this) == MapleHudMode.STEALTH
+        ) {
+            MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+            AIAvatar.setHudMode(MapleHudMode.STANDARD)
+        }
+        OfflineCommandEngine.warmupTts(this)
         setHudMode(HudMode.HIDDEN)
         ActionSafetyGate.setEmergencyStopHook {
             mainHandler.post {
@@ -1213,12 +1222,29 @@ class FloatingAssistantService : Service() {
             ACTION_TOGGLE_LOCAL_AI -> {
                 val next = !LocalAiBridge.isEnabled(this)
                 LocalAiBridge.setEnabled(this, next)
+                if (next) {
+                    isStandby = false
+                    isSleeping = false
+                    saveStandbyState(false)
+                    setHudMode(HudMode.HIDDEN)
+                    MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+                    AIAvatar.setHudMode(MapleHudMode.STANDARD)
+                }
                 Toast.makeText(
                     this,
-                    if (next) "Local AI mode ON" else "Local AI mode OFF",
+                    if (next) "Local AI ON (STANDARD mode + live web)" else "Local AI mode OFF",
                     Toast.LENGTH_SHORT
                 ).show()
                 refreshNotification()
+            }
+            ACTION_TOGGLE_VOICE_LOCK -> {
+                val next = !isVoiceLockBypassed()
+                setVoiceLockBypassed(next)
+                Toast.makeText(
+                    this,
+                    if (next) "Voice Lock bypassed (temporarily OFF)" else "Voice Lock active (ON)",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             ACTION_ANALYZE_PHOTO -> {
                 if (isSleeping) return START_NOT_STICKY
@@ -2719,6 +2745,25 @@ class FloatingAssistantService : Service() {
             return
         }
         val wake = ConversationManager.getWakeWord(this)
+        val lowerFirst = first.lowercase()
+        if (lowerFirst.contains("local ai mode") || lowerFirst.contains("use local ai")) {
+            LocalAiBridge.setEnabled(this, true)
+            isStandby = false
+            isSleeping = false
+            saveStandbyState(false)
+            MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+            AIAvatar.setHudMode(MapleHudMode.STANDARD)
+            setHudMode(HudMode.HIDDEN)
+            OfflineCommandEngine.speak(this, "Local AI on, standard mode.")
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+            return
+        }
+        if (lowerFirst.contains("cloud mode") || lowerFirst.contains("use gemini live")) {
+            LocalAiBridge.setEnabled(this, false)
+            OfflineCommandEngine.speak(this, "Cloud Gemini Live on.")
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+            return
+        }
         // "tap the floating bubble" opens the Maple interface from any mode except sleep.
         if (!isSleeping) {
             val stealthOn = ConversationManager.isStealthModeOn(this)
@@ -2754,11 +2799,12 @@ class FloatingAssistantService : Service() {
                 return
             }
             serviceScope.launch {
-                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                     this@FloatingAssistantService,
                     spokenTranscript = wakeHit
                 )
                 if (!isOwner) {
+                    Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
                     setHudMode(HudMode.HIDDEN)
                     listenForWakeWord()
                     return@launch
@@ -2803,11 +2849,13 @@ class FloatingAssistantService : Service() {
             }
             playWakeChime()
             serviceScope.launch {
-                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                     this@FloatingAssistantService,
                     spokenTranscript = first
                 )
                 if (!isOwner) {
+                    Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                    setHudMode(HudMode.HIDDEN)
                     listenForWakeWord()
                     return@launch
                 }
@@ -2834,11 +2882,12 @@ class FloatingAssistantService : Service() {
         }
         playWakeChime()
         serviceScope.launch {
-            val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+            val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                 this@FloatingAssistantService,
                 spokenTranscript = matched
             )
             if (!isOwner) {
+                Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
                 setHudMode(HudMode.HIDDEN)
                 listenForWakeWord()
                 return@launch
@@ -2945,7 +2994,7 @@ class FloatingAssistantService : Service() {
                     if (isDestroying) return@postDelayed
                     setHudMode(HudMode.HIDDEN)
                     listenForWakeWord()
-                }, 1600L)
+                }, estimateSpeakDelayMs(res.reply))
             }
         }
     }
@@ -2974,6 +3023,20 @@ class FloatingAssistantService : Service() {
         }
         return true
     }
+
+    private fun isVoiceLockBypassed(): Boolean =
+        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_LOCK_BYPASSED, false)
+
+    private fun setVoiceLockBypassed(bypassed: Boolean) {
+        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VOICE_LOCK_BYPASSED, bypassed)
+            .apply()
+    }
+
+    private fun estimateSpeakDelayMs(reply: String): Long =
+        (reply.length * 58L).coerceIn(1800L, 12000L)
 
     // Local AI turn: zero-setup hybrid brain (local reflex + Web AI bridge + offline cache).
     private fun runLocalAiTurn(prompt: String) {
@@ -3025,7 +3088,7 @@ class FloatingAssistantService : Service() {
                     if (isDestroying) return@postDelayed
                     setHudMode(HudMode.HIDDEN)
                     if (!liveSessionActive && !isStandby && !isSleeping) listenForWakeWord()
-                }, 1200L)
+                }, estimateSpeakDelayMs(result.reply))
             }
         }
     }
@@ -3329,10 +3392,9 @@ class FloatingAssistantService : Service() {
         val initialClean = VoiceGlossary.apply(this, initialPrompt).trim()
         // A voice question about an attached photo goes straight to the photo analyzer.
         if (tryPendingPhotoTurn(initialClean)) return
-        // Optional Local AI mode, or no Gemini key: use the zero-setup hybrid brain.
-        // When Local AI is off and a Gemini key exists, the Gemini Live path below is unchanged.
-        if (LocalAiBridge.isEnabled(this) || resolveGeminiApiKey().isBlank()) {
-            runLocalAiTurn(initialClean)
+        // Optional Local AI mode: use the zero-setup hybrid brain.
+        if (LocalAiBridge.isEnabled(this)) {
+            runLocalAiTurn(initialPrompt)
             return
         }
         val stealthNow = stealth || ConversationManager.isStealthModeOn(this)

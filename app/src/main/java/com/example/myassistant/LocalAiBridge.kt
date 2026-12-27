@@ -113,7 +113,7 @@ object LocalAiBridge {
                     jpegBytes = jpegBytes,
                     screenContext = screenContext,
                     onProgress = { onStatusUpdate(it) },
-                    showPopup = true
+                    showPopup = !MaplePersonaStore.getActiveModeBehavior().hideMessagePreviews
                 )
             } catch (e: Exception) {
                 WebAiResult(false, "Web AI bridge error: ${e.message ?: "unknown error"}")

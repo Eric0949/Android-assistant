@@ -3,6 +3,7 @@ package com.example.myassistant
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Handler
@@ -10,6 +11,7 @@ import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import android.widget.Toast
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
@@ -59,11 +61,11 @@ object VoiceProfileManager {
         val countdownSec: Int = 0,
         val message: String = ""
     )
-    private const val VERIFY_CAPTURE_MS = 4000
+    private const val VERIFY_CAPTURE_MS = 3000
     private const val MAX_VERIFY_SECONDS = 4
     private const val MAX_TURN_BUFFER_BYTES = 192000
     // Legacy 48-number voiceprint thresholds.
-    private const val SIMILARITY_THRESHOLD = 0.60f
+    private const val SIMILARITY_THRESHOLD = 0.70f
     // Voice dynamics (pitch/level swings) change between tries, so they get a small weight.
     private const val STD_FEATURE_WEIGHT = 0.15f
     private const val LEGACY_STD_FEATURE_WEIGHT = 0.35f
@@ -72,7 +74,7 @@ object VoiceProfileManager {
     // Neural speaker embedding (sherpa-onnx + 3D-Speaker CAM++).
     private const val SHERPA_MODEL_ASSET = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
     private const val LEGACY_EMBEDDING_DIM = NUM_BANDS * 2
-    private const val SHERPA_SIMILARITY_THRESHOLD = 0.35f
+    private const val SHERPA_SIMILARITY_THRESHOLD = 0.50f
     // A live sample is added to the voiceprint only after a strong, verified match.
     private const val LEARN_MIN_SIMILARITY = 0.62f
     private const val MAX_PROFILE_EMBEDDINGS = 12
@@ -343,6 +345,13 @@ object VoiceProfileManager {
                 "Speech too quiet or noisy to verify."
             )
         }
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val inputDevice = audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull()
+        Log.d(
+            "MapleVoice",
+            "verify: samples=${pcm?.size ?: 0}, sampleRate=$SAMPLE_RATE, " +
+                "rms=${pcm?.let { rmsOfShorts(it) } ?: 0f}, inputDevice=${inputDevice?.productName ?: "unknown"}"
+        )
         compareWithProfiles(context, profiles, live)
     }
 
@@ -463,14 +472,19 @@ object VoiceProfileManager {
         } else {
             val sorted = validPitches.sorted()
             val medianPitch = sorted[sorted.size / 2]
-            val lowBound = maxOf(medianPitch * 0.75f, medianPitch - 32f)
-            val highBound = maxOf(medianPitch * 1.30f, medianPitch + 32f)
+            val lowBound = maxOf(medianPitch * 0.80f, medianPitch - 28f)
+            val highBound = maxOf(medianPitch * 1.22f, medianPitch + 28f)
             live.pitchHz in lowBound..highBound
         }
 
         val neural = live.embedding.size > LEGACY_EMBEDDING_DIM
         val threshold = if (neural) SHERPA_SIMILARITY_THRESHOLD else SIMILARITY_THRESHOLD
         val passed = similarity >= threshold && pitchOk
+        Log.d(
+            "MapleVoice",
+            "match: similarity=${(similarity * 100).toInt()}%, pitch=${live.pitchHz}, " +
+                "threshold=${(threshold * 100).toInt()}%, passed=$passed"
+        )
         if (passed && neural && similarity >= LEARN_MIN_SIMILARITY) {
             // Learn this verified voice sample so the voiceprint slowly follows the owner voice.
             adaptProfile(context, profile, live)
@@ -804,6 +818,13 @@ object VoiceProfileManager {
             }
         }
         return if (bestLag > 0 && bestCorr > 0.0) SAMPLE_RATE.toFloat() / bestLag.toFloat() else null
+    }
+
+    private fun rmsOfShorts(samples: ShortArray): Float {
+        if (samples.isEmpty()) return 0f
+        var sum = 0.0
+        for (s in samples) sum += s.toDouble() * s.toDouble()
+        return (kotlin.math.sqrt(sum / samples.size) / 32768.0).toFloat()
     }
 
     private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
