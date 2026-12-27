@@ -1226,6 +1226,7 @@ class FloatingAssistantService : Service() {
                     isStandby = false
                     isSleeping = false
                     saveStandbyState(false)
+                    routeBluetoothMic(false)
                     setHudMode(HudMode.HIDDEN)
                     MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
                     AIAvatar.setHudMode(MapleHudMode.STANDARD)
@@ -2751,6 +2752,7 @@ class FloatingAssistantService : Service() {
             isStandby = false
             isSleeping = false
             saveStandbyState(false)
+            routeBluetoothMic(false)
             MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
             AIAvatar.setHudMode(MapleHudMode.STANDARD)
             setHudMode(HudMode.HIDDEN)
@@ -3049,6 +3051,9 @@ class FloatingAssistantService : Service() {
         if (tryPendingPhotoTurn(clean)) return
         releaseSpeechRecognizer()
         // Local AI must answer like Standard mode: leave standby/sleep so the HUD and voice are not muted.
+        if (!liveSessionActive && btScoRouted) {
+            routeBluetoothMic(false)
+        }
         isStandby = false
         isSleeping = false
         saveStandbyState(false)
@@ -3959,8 +3964,18 @@ class FloatingAssistantService : Service() {
     }
 
     private fun routeBluetoothMic(enable: Boolean) {
-        // Keep AudioManager in normal A2DP media mode so Bluetooth music stays uninterrupted.
-        btScoRouted = false
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (enable) {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                btScoRouted = true
+            } else {
+                am.mode = AudioManager.MODE_NORMAL
+                btScoRouted = false
+            }
+        } catch (ignored: Exception) {
+            btScoRouted = false
+        }
     }
 
     // --- Headset MediaSession ---

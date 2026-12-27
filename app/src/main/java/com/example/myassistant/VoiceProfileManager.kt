@@ -350,7 +350,8 @@ object VoiceProfileManager {
         Log.d(
             "MapleVoice",
             "verify: samples=${pcm?.size ?: 0}, sampleRate=$SAMPLE_RATE, " +
-                "rms=${pcm?.let { rmsOfShorts(it) } ?: 0f}, inputDevice=${inputDevice?.productName ?: "unknown"}"
+                "rms=${pcm?.let { rmsOfShorts(it) } ?: 0f}, audioMode=${audioManager?.mode}, " +
+                "inputDevice=${inputDevice?.productName ?: "unknown"}"
         )
         compareWithProfiles(context, profiles, live)
     }
