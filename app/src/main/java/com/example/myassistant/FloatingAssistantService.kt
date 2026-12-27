@@ -2048,6 +2048,10 @@ class FloatingAssistantService : Service() {
             }
             VoiceModeCommand.STEALTH -> {
                 if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                // Leaving standby/sleep so the HUD can show the new mode.
+                isStandby = false
+                isSleeping = false
+                saveStandbyState(false)
                 ConversationManager.setStealthMode(this, true)
                 if (liveSessionActive) {
                     setHudMode(HudMode.STEALTH)
@@ -2058,6 +2062,10 @@ class FloatingAssistantService : Service() {
             }
             VoiceModeCommand.STANDARD -> {
                 if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                // Leaving standby/sleep so the HUD can show the new mode.
+                isStandby = false
+                isSleeping = false
+                saveStandbyState(false)
                 val wasAutopilot = Autopilot.isEnabled(this)
                 if (wasAutopilot) {
                     Autopilot.setEnabled(this, false)
