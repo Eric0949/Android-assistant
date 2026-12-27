@@ -45,6 +45,11 @@ class GeminiLiveClient(
             activeInstance?.handleRotation()
         }
 
+        // Android reported a new screen or app: send a fresh frame ~300 ms later.
+        fun onScreenChanged() {
+            activeInstance?.handleScreenChanged()
+        }
+
         fun isStealthActive(): Boolean = activeInstance?.isStealthTurn() == true
 
         fun isLiveConnected(): Boolean = activeInstance?.connected == true
@@ -93,6 +98,10 @@ class GeminiLiveClient(
     private var lastFrameLen = 0
     @Volatile
     private var frameInFlight = false
+    @Volatile
+    private var screenChangeCaptureInFlight = false
+    @Volatile
+    private var screenChangeScheduled = false
     @Volatile
     private var pauseFramesForAudio = false
     @Volatile
@@ -390,6 +399,43 @@ class GeminiLiveClient(
                 lastFrameSig = computeQuickSignature(b64)
                 lastFrameLen = b64.length
                 sendScreenJpegBase64(b64)
+            }
+        }
+    }
+
+    // Android reported a new screen or app: send a fresh frame ~300 ms later,
+    // even while Maple is talking. Reset the duplicate check first.
+    private fun handleScreenChanged() {
+        if (!connected) return
+        lastFrameSig = ""
+        lastFrameLen = 0
+        if (screenChangeScheduled) return
+        screenChangeScheduled = true
+        scope.launch {
+            delay(300L)
+            if (!connected) {
+                screenChangeScheduled = false
+                return@launch
+            }
+            if (screenChangeCaptureInFlight) {
+                screenChangeScheduled = false
+                return@launch
+            }
+            screenChangeCaptureInFlight = true
+            val svc = AssistantAccessibilityService.instance
+            if (svc == null) {
+                screenChangeCaptureInFlight = false
+                screenChangeScheduled = false
+                return@launch
+            }
+            svc.captureScreenJpegBase64 { b64 ->
+                if (b64 != null && connected) {
+                    lastFrameSig = computeQuickSignature(b64)
+                    lastFrameLen = b64.length
+                    sendScreenJpegBase64(b64)
+                }
+                screenChangeCaptureInFlight = false
+                screenChangeScheduled = false
             }
         }
     }

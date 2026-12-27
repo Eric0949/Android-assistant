@@ -9,6 +9,8 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.view.Display
 import android.view.WindowManager
@@ -65,6 +67,12 @@ class AssistantAccessibilityService : AccessibilityService() {
         ) {
             lastForegroundPackage = pkg
             FloatingAssistantService.onForegroundAppChanged()
+        }
+        // New screen or app reported by Android: ask Maple to send a fresh frame.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui"
+        ) {
+            GeminiLiveClient.onScreenChanged()
         }
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return
 
@@ -554,10 +562,27 @@ class AssistantAccessibilityService : AccessibilityService() {
     // Screenshot & screen inspection
 
     fun captureScreenJpegBase64(onResult: (String?) -> Unit) {
+        captureScreenJpegBase64(onResult, 0)
+    }
+
+    private fun captureScreenJpegBase64(onResult: (String?) -> Unit, attempt: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             onResult(null)
             return
         }
+        val handler = Handler(Looper.getMainLooper())
+        var completed = false
+        var timeoutRunnable: Runnable? = null
+        val deliver: (String?) -> Unit = { res ->
+            if (!completed) {
+                completed = true
+                timeoutRunnable?.let { handler.removeCallbacks(it) }
+                onResult(res)
+            }
+        }
+        timeoutRunnable = Runnable { deliver(null) }
+        // Abandon a capture that takes more than 3 seconds.
+        handler.postDelayed(timeoutRunnable!!, 3000L)
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -570,7 +595,7 @@ class AssistantAccessibilityService : AccessibilityService() {
                             try {
                                 val hw = Bitmap.wrapHardwareBuffer(hwBuffer, space)
                                 hwBuffer.close()
-                                if (hw == null) { onResult(null); return@Thread }
+                                if (hw == null) { deliver(null); return@Thread }
                                 val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
                                 hw.recycle()
                                 val scale = 720f / maxOf(soft.width, soft.height).toFloat()
@@ -581,18 +606,26 @@ class AssistantAccessibilityService : AccessibilityService() {
                                 val out = ByteArrayOutputStream()
                                 scaled.compress(Bitmap.CompressFormat.JPEG, 50, out)
                                 scaled.recycle()
-                                onResult(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                                deliver(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
                             } catch (ignored: Exception) {
                                 try { hwBuffer.close() } catch (closeIgnored: Exception) {}
-                                onResult(null)
+                                deliver(null)
                             }
                         }.start()
                     }
-                    override fun onFailure(errorCode: Int) { onResult(null) }
+                    override fun onFailure(errorCode: Int) {
+                        // If Android rejected the capture because it was requested too soon, retry once after 400 ms.
+                        if (attempt == 0 && errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                            timeoutRunnable?.let { handler.removeCallbacks(it) }
+                            handler.postDelayed({ captureScreenJpegBase64(onResult, 1) }, 400L)
+                        } else {
+                            deliver(null)
+                        }
+                    }
                 }
             )
         } catch (ignored: Exception) {
-            onResult(null)
+            deliver(null)
         }
     }
 
