@@ -638,6 +638,9 @@ object WebAiBridge {
             if (notes.isNotEmpty()) {
                 append("Saved notes: ").append(notes.joinToString(" | ").take(600)).append("\n")
             }
+            // Only the top 2-3 relevant vault memories go into the prompt.
+            val vault = MemoryVault.buildPromptBlock(context, userPrompt, 3)
+            if (vault.isNotBlank()) append(vault).append("\n")
             val unread = ContextBriefingManager.recentMessages(context, 4)
             if (unread.isNotEmpty()) {
                 append("Unread messages: ")

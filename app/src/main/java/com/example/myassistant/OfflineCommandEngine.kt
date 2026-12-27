@@ -10,8 +10,17 @@ import android.widget.Toast
 object OfflineCommandEngine {
 
     // Instant local actions: timers, flashlight, volume, apps, notes, battery/time, undo.
+    // Glossary correction runs before every command match.
     suspend fun tryExecute(context: Context, rawQuery: String): String? {
-        return DualBrainRouter.tryReflex(context, rawQuery)
+        val query = VoiceGlossary.apply(context, rawQuery).trim()
+        if (query.isEmpty()) return null
+        // Personal Memory Vault voice helpers (remember, save note, recall, forget).
+        MemoryVault.handleVoiceCommand(context, query)?.let { return it }
+        // PH Scam Shield link and text scan. Never opens any link.
+        ScamShield.handleCommand(context, query)?.let { return it }
+        // Safety log summary and report export.
+        SafetyReportManager.handleVoiceCommand(context, query)?.let { return it }
+        return DualBrainRouter.tryReflex(context, query)
     }
 
     fun getBatteryStatus(context: Context): String {

@@ -18,6 +18,8 @@ object PhotoAnalyzer {
     const val JPEG_QUALITY = 82
     const val PENDING_FILE_NAME = "maple_pending_photo.jpg"
     const val PENDING_TTL_MS = 5 * 60 * 1000L
+    const val HALF_CELL_PX = 640
+    const val COMPOSITE_HEADER_PX = 64
 
     private const val PREFS = "maple_photo_prefs"
     private const val KEY_PENDING_TS = "pending_photo_ts"
@@ -34,13 +36,18 @@ object PhotoAnalyzer {
         "harness", "vest", "goggles", "gloves", "steel toe", "scaffold",
         "ladder", "fall risk", "electrical", "exposed wire", "fire risk",
         "extinguisher", "blocked exit", "spill", "trip hazard", "housekeeping",
-        "osh", "osha", "dole", "risk assessment", "near miss", "violation"
+        "osh", "osha", "dole", "risk assessment", "near miss", "violation",
+        // Tagalog / Taglish safety cues.
+        "delikado", "mapanganib", "panganib", "aksidente", "ligtas",
+        "safe ba", "safe ba ito", "may unsafe", "check mo kung may unsafe",
+        "may delikado", "safety check"
     )
 
     private val PHOTO_PHRASES = listOf(
         "this photo", "this picture", "this image", "this pic", "in the photo",
         "analyze this", "check this photo", "inspect this", "look at this",
-        "safety finding"
+        "safety finding", "photo na ito", "picture na ito", "larawan na ito",
+        "tingnan mo ang photo", "tingnan mo ang picture"
     )
 
     // --- Detection helpers ---
@@ -80,6 +87,129 @@ object PhotoAnalyzer {
         return "Inspect the attached photo carefully and answer this question: \"$q\"\n" +
             "Use only details that are clearly visible in the photo. Be concise and easy to read aloud. " +
             "If the photo is blurry, dark, or does not show the needed detail, say so honestly. Do not guess."
+    }
+
+    // Prompt for the side-by-side BEFORE/AFTER closeout compare.
+    fun buildBeforeAfterPrompt(findingSummary: String): String {
+        val summary = findingSummary.trim().take(400).ifBlank { "the reported safety hazard" }
+        return """
+            The attached image shows two photos side by side. The LEFT half is labeled BEFORE and the RIGHT half is labeled AFTER.
+            Reported finding: "$summary"
+            Compare the BEFORE and AFTER photos and check if this specific hazard is fixed.
+            Reply in this exact short format, easy to read aloud:
+            Status: <FIXED, PARTIALLY FIXED, or STILL OPEN>
+            New Hazard: <any new hazard introduced by the fix, or NONE>
+            Closeout: <one concise closeout statement>
+            Rules:
+            - Judge only from what is clearly visible in the two photos. Do not invent issues.
+            - If the photos are blurry, dark, or do not show the hazard area, say so honestly.
+            - If a new hazard is visible, name it briefly. Otherwise write NONE.
+            - Keep each line short and use plain English.
+        """.trimIndent()
+    }
+
+    // Composites BEFORE (left) and AFTER (right) into one 1280 px wide labeled JPEG
+    // so the single-image WebAiBridge upload can handle both photos.
+    fun composeBeforeAfterJpeg(beforeBytes: ByteArray, afterBytes: ByteArray): ByteArray? {
+        if (beforeBytes.isEmpty() || afterBytes.isEmpty()) return null
+        var before: Bitmap? = null
+        var after: Bitmap? = null
+        var composite: Bitmap? = null
+        return try {
+            before = decodeScaled(beforeBytes, HALF_CELL_PX)
+            after = decodeScaled(afterBytes, HALF_CELL_PX)
+            if (before == null || after == null) return null
+
+            val cellW = HALF_CELL_PX
+            val cellH = HALF_CELL_PX
+            val headerH = COMPOSITE_HEADER_PX
+            val totalW = cellW * 2
+            val totalH = headerH + cellH
+            composite = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(composite)
+            canvas.drawColor(android.graphics.Color.rgb(20, 20, 24))
+
+            val headerPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                textAlign = android.graphics.Paint.Align.CENTER
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                textSize = 34f
+                color = android.graphics.Color.WHITE
+            }
+            val beforeBar = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = android.graphics.Color.rgb(183, 28, 28)
+            }
+            val afterBar = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = android.graphics.Color.rgb(27, 94, 32)
+            }
+            canvas.drawRect(0f, 0f, cellW.toFloat(), headerH.toFloat(), beforeBar)
+            canvas.drawRect(cellW.toFloat(), 0f, totalW.toFloat(), headerH.toFloat(), afterBar)
+            val baseline = headerH / 2f - (headerPaint.descent() + headerPaint.ascent()) / 2f
+            canvas.drawText("BEFORE", cellW / 2f, baseline, headerPaint)
+            canvas.drawText("AFTER", cellW + cellW / 2f, baseline, headerPaint)
+
+            val bitmapPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+            val pad = 8f
+            fun drawCell(bmp: Bitmap, left: Float) {
+                val availW = cellW - pad * 2
+                val availH = cellH - pad * 2
+                val scale = minOf(availW / bmp.width.toFloat(), availH / bmp.height.toFloat())
+                val drawW = (bmp.width * scale).coerceAtMost(availW)
+                val drawH = (bmp.height * scale).coerceAtMost(availH)
+                val leftX = left + (cellW - drawW) / 2f
+                val topY = headerH + (cellH - drawH) / 2f
+                canvas.drawBitmap(
+                    bmp,
+                    null,
+                    android.graphics.RectF(leftX, topY, leftX + drawW, topY + drawH),
+                    bitmapPaint
+                )
+            }
+            drawCell(before, 0f)
+            drawCell(after, cellW.toFloat())
+            val divider = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.WHITE
+                strokeWidth = 3f
+            }
+            canvas.drawLine(cellW.toFloat(), 0f, cellW.toFloat(), totalH.toFloat(), divider)
+
+            val out = ByteArrayOutputStream()
+            val ok = composite.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+            if (ok) out.toByteArray() else null
+        } catch (ignored: Exception) {
+            null
+        } finally {
+            try { before?.recycle() } catch (ignored: Exception) {}
+            try { after?.recycle() } catch (ignored: Exception) {}
+            try { composite?.recycle() } catch (ignored: Exception) {}
+        }
+    }
+
+    private fun decodeScaled(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while (w / sample > maxDim || h / sample > maxDim) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val maxEdge = maxOf(decoded.width, decoded.height)
+        if (maxEdge <= maxDim) return decoded
+        val ratio = maxDim.toFloat() / maxEdge.toFloat()
+        val scaled = Bitmap.createScaledBitmap(
+            decoded,
+            (decoded.width * ratio).toInt().coerceAtLeast(1),
+            (decoded.height * ratio).toInt().coerceAtLeast(1),
+            true
+        )
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
     }
 
     // --- 5-minute pending photo slot ---
@@ -365,5 +495,66 @@ object PhotoAnalyzer {
         val usedWeb = result.source == "web_ai_bridge"
         val ok = usedWeb && result.reply.isNotBlank()
         AnalysisResult(ok, result.reply, safety, usedWeb)
+    }
+
+    // Before vs. After closeout compare: composites both photos into one labeled JPEG,
+    // then asks the vision AI if the specific hazard is FIXED, PARTIALLY FIXED, or STILL OPEN.
+    suspend fun analyzeBeforeAfter(
+        context: Context,
+        beforeBytes: ByteArray,
+        afterBytes: ByteArray,
+        findingSummary: String,
+        onlineAvailable: Boolean,
+        onStatusUpdate: (String) -> Unit = {}
+    ): AnalysisResult = withContext(Dispatchers.IO) {
+        if (beforeBytes.isEmpty() || afterBytes.isEmpty()) {
+            return@withContext AnalysisResult(
+                false,
+                "I need both the before and after photos to compare.",
+                true,
+                false
+            )
+        }
+        val webEnabled = try {
+            WebAiBridge.loadConfig(context).enabled
+        } catch (ignored: Exception) {
+            false
+        }
+        if (!onlineAvailable) {
+            return@withContext AnalysisResult(
+                false,
+                "You are offline. Connect to the internet, then ask again.",
+                true,
+                false
+            )
+        }
+        if (!webEnabled) {
+            return@withContext AnalysisResult(
+                false,
+                "Web AI is turned off. Turn it on in Settings > Web AI URL Bridge, then ask again.",
+                true,
+                false
+            )
+        }
+        onStatusUpdate("Comparing before and after...")
+        val composite = composeBeforeAfterJpeg(beforeBytes, afterBytes)
+        if (composite == null || composite.isEmpty()) {
+            return@withContext AnalysisResult(
+                false,
+                "I could not read the before and after photos. Try again.",
+                true,
+                false
+            )
+        }
+        val result = LocalAiBridge.ask(
+            context = context,
+            userPrompt = buildBeforeAfterPrompt(findingSummary),
+            onlineAvailable = true,
+            jpegBytes = composite,
+            onStatusUpdate = onStatusUpdate
+        )
+        val usedWeb = result.source == "web_ai_bridge"
+        val ok = usedWeb && result.reply.isNotBlank()
+        AnalysisResult(ok, result.reply, true, usedWeb)
     }
 }

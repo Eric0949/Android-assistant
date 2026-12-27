@@ -15,6 +15,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -45,6 +47,7 @@ import android.os.PowerManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -65,11 +68,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -84,9 +90,22 @@ class FloatingAssistantService : Service() {
         const val ACTION_AUTOPILOT_START = "com.example.myassistant.AUTOPILOT_START"
         const val ACTION_TOGGLE_LOCAL_AI = "com.example.myassistant.TOGGLE_LOCAL_AI"
         const val ACTION_ANALYZE_PHOTO = "com.example.myassistant.ANALYZE_PHOTO"
+        // One-tap safety report export (PDF + CSV) and share sheet.
+        const val ACTION_EXPORT_SAFETY_REPORT = "com.example.myassistant.EXPORT_SAFETY_REPORT"
+        // Scam Shield text scan. Uses EXTRA_SCAN_TEXT, or the live screen text when empty.
+        const val ACTION_SCAN_TEXT = "com.example.myassistant.SCAN_TEXT"
+        // AUTOPILOT field snap hook for a hardware button, volume double-tap, or Bluetooth earbud.
+        // Send with EXTRA_PHOTO_URI or EXTRA_PHOTO_PATH (latest camera frame). Maple runs the
+        // safety analyzer in the background, saves the finding to the safety log, and speaks
+        // only Severity + Finding + Corrective Action. Calls are throttled for thermal and RAM safety.
+        const val ACTION_FIELD_SNAP_ANALYZE = "com.example.myassistant.FIELD_SNAP_ANALYZE"
         const val EXTRA_PHOTO_URI = "photo_uri"
         const val EXTRA_PHOTO_PATH = "photo_path"
         const val EXTRA_PHOTO_QUESTION = "photo_question"
+        const val EXTRA_SCAN_TEXT = "scan_text"
+        const val EXTRA_DATE_KEY = "date_key"
+        const val EXTRA_SCAM_LEVEL = "scam_level"
+        const val EXTRA_SCAM_WARNING = "scam_warning"
         const val EXTRA_SENDER = "sender"
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_APP_NAME = "app_name"
@@ -1041,6 +1060,9 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var pendingSinglePressRunnable: Runnable? = null
     @Volatile
+    private var lastFieldSnapAt = 0L
+    private val fieldSnapMinIntervalMs = 8000L
+    @Volatile
     private var wakePausedForMedia = false
     private val wakeMediaGuard = object : Runnable {
         override fun run() {
@@ -1177,7 +1199,10 @@ class FloatingAssistantService : Service() {
             }
             ACTION_ANALYZE_PHOTO -> {
                 if (isSleeping) return START_NOT_STICKY
-                val rawQuestion = intent.getStringExtra(EXTRA_PHOTO_QUESTION).orEmpty().trim()
+                val rawQuestion = VoiceGlossary.apply(
+                    this,
+                    intent.getStringExtra(EXTRA_PHOTO_QUESTION).orEmpty().trim()
+                )
                 val question = rawQuestion.ifBlank { "What is the safety finding in this photo?" }
                 val uriText = intent.getStringExtra(EXTRA_PHOTO_URI).orEmpty().trim()
                 val pathText = intent.getStringExtra(EXTRA_PHOTO_PATH).orEmpty().trim()
@@ -1227,6 +1252,22 @@ class FloatingAssistantService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_EXPORT_SAFETY_REPORT -> {
+                if (MaplePower.isStopped(this)) return START_NOT_STICKY
+                val dateKey = intent.getStringExtra(EXTRA_DATE_KEY).orEmpty().trim()
+                    .ifBlank { SafetyReportManager.todayKey() }
+                handleSafetyReportCommand(dateKey)
+                return START_STICKY
+            }
+            ACTION_SCAN_TEXT -> {
+                if (MaplePower.isStopped(this)) return START_NOT_STICKY
+                handleScamScanCommand(intent.getStringExtra(EXTRA_SCAN_TEXT).orEmpty())
+                return START_STICKY
+            }
+            ACTION_FIELD_SNAP_ANALYZE -> {
+                handleFieldSnapAnalyze(intent)
+                return START_STICKY
+            }
             ACTION_TOGGLE_SLEEP -> {
                 if (isSleeping) exitSleepMode(startLiveNow = false) else enterSleepMode()
             }
@@ -1251,6 +1292,18 @@ class FloatingAssistantService : Service() {
                 // OTP / promo spam filter runs before any mode speaks or hides a message.
                 if (ContextBriefingManager.isOtpOrPromo(sender, msg)) return START_NOT_STICKY
                 val mode = currentLookMode()
+                // Scam Shield warning from the notification listener. No link is ever opened.
+                val scamLevel = intent.getStringExtra(EXTRA_SCAM_LEVEL).orEmpty()
+                if (scamLevel == ScamShield.LEVEL_HIGH_RISK || scamLevel == ScamShield.LEVEL_CAUTION) {
+                    if (!isSleeping && (mode == MapleHudMode.STANDARD || mode == MapleHudMode.AUTOPILOT)) {
+                        val warn = if (scamLevel == ScamShield.LEVEL_HIGH_RISK) {
+                            "Warning: possible scam in $appName message. Do not tap any link."
+                        } else {
+                            "Caution: check the link in $appName message."
+                        }
+                        Toast.makeText(this, warn, Toast.LENGTH_LONG).show()
+                    }
+                }
                 val tenseChat = EmotionalResonance.analyzeIncomingChat(msg)
                 if (tenseChat && !isSleeping) {
                     Toast.makeText(
@@ -2018,12 +2071,14 @@ class FloatingAssistantService : Service() {
     // Reflex Brain runs on-device before the Deep Brain wakes. Shadow Mode runs first.
     // Returns true when the command is fully handled without a cloud live session.
     private suspend fun tryFastPathOrDebate(prompt: String, stealth: Boolean): Boolean {
-        if (prompt.isBlank()) return false
-        if (CopilotDebate.isDebateCommand(prompt)) {
-            runDebate(prompt)
+        // Apply the custom glossary before any command match.
+        val clean = VoiceGlossary.apply(this, prompt).trim()
+        if (clean.isBlank()) return false
+        if (CopilotDebate.isDebateCommand(clean)) {
+            runDebate(clean)
             return true
         }
-        MissionQueue.handleSaveMacro(this, prompt)?.let { msg ->
+        MissionQueue.handleSaveMacro(this, clean)?.let { msg ->
             mainHandler.post {
                 if (!stealth) {
                     showLiveCard(msg)
@@ -2035,25 +2090,42 @@ class FloatingAssistantService : Service() {
             }
             return true
         }
-        MissionQueue.findMacro(this, prompt)?.let { (name, steps) ->
+        MissionQueue.findMacro(this, clean)?.let { (name, steps) ->
             runMission(steps, "Macro: $name")
             return true
         }
-        if (isVisionCommand(prompt)) {
-            launchCameraVision(prompt)
+        // Safety report voice triggers (PDF export + share).
+        if (SafetyReportManager.isReportCommand(clean)) {
+            handleSafetyReportCommand(SafetyReportManager.todayKey())
             return true
         }
-        if (MissionQueue.isMission(prompt)) {
-            runMission(MissionQueue.splitSteps(prompt), null)
+        // Screen-Eye context reader and PH Scam Shield voice checks.
+        if (ScreenEyeHelper.isCommand(clean)) {
+            handleScreenEyeCommand(clean)
             return true
         }
-        if (DualBrainRouter.route(prompt) == DualBrainRouter.Brain.REFLEX) {
-            val reflex = DualBrainRouter.tryReflex(this, prompt)
+        if (ScamShield.isScamQuestion(clean)) {
+            handleScamScanCommand("")
+            return true
+        }
+        if (isVisionCommand(clean)) {
+            launchCameraVision(clean)
+            return true
+        }
+        if (MissionQueue.isMission(clean)) {
+            runMission(MissionQueue.splitSteps(clean), null)
+            return true
+        }
+        if (DualBrainRouter.route(clean) == DualBrainRouter.Brain.REFLEX) {
+            val reflex = DualBrainRouter.tryReflex(this, clean)
             if (reflex != null) {
                 if (!stealth) {
                     mainHandler.post {
-                        if (!AIAvatar.silentMode) AIAvatar.speak(reflex, this@FloatingAssistantService)
-                        if (!isStandby && !isSleeping) {
+                        val behavior = MaplePersonaStore.getActiveModeBehavior()
+                        if (!behavior.hideMessagePreviews) showLiveCard(reflex)
+                        // Honors SILENT mute and STEALTH preview hiding.
+                        OfflineCommandEngine.speak(this@FloatingAssistantService, reflex)
+                        if (!isStandby && !isSleeping && !behavior.hideMessagePreviews && !behavior.muteVoice) {
                             setHudMode(HudMode.RESPONDING, reflex)
                         }
                         mainHandler.postDelayed({
@@ -2772,7 +2844,7 @@ class FloatingAssistantService : Service() {
     // --- Live Session & Audio ---
 
     // Photo & Safety Inspection Analyzer: routes the image through Web AI (zero API key).
-    private fun runPhotoAnalysis(jpegBytes: ByteArray, question: String) {
+    private fun runPhotoAnalysis(jpegBytes: ByteArray, question: String, fieldSnap: Boolean = false) {
         if (MaplePower.isStopped(this) || isDestroying) return
         val safety = PhotoAnalyzer.isSafetyQuestion(question)
         releaseSpeechRecognizer()
@@ -2795,6 +2867,22 @@ class FloatingAssistantService : Service() {
                     }
                 }
             )
+            // Every successful safety scan goes into the live safety log automatically.
+            if (res.ok && res.isSafetyInspection && res.reply.isNotBlank()) {
+                try {
+                    SafetyReportManager.recordScan(
+                        context = this@FloatingAssistantService,
+                        reply = res.reply,
+                        photoBytes = jpegBytes
+                    )
+                } catch (ignored: Exception) {
+                }
+            }
+            val replyText = if (fieldSnap && res.ok && res.reply.isNotBlank()) {
+                SafetyReportManager.buildConciseFieldReply(res.reply)
+            } else {
+                res.reply
+            }
             mainHandler.post {
                 if (isDestroying) return@post
                 val behavior = MaplePersonaStore.getActiveModeBehavior()
@@ -2803,9 +2891,9 @@ class FloatingAssistantService : Service() {
                 } else {
                     setHudMode(HudMode.RESPONDING, if (safety) "SAFETY FINDING" else "PHOTO RESULT")
                 }
-                if (res.reply.isNotBlank()) {
-                    if (!behavior.hideMessagePreviews) showLiveCard(res.reply, status = false)
-                    OfflineCommandEngine.speak(this@FloatingAssistantService, res.reply)
+                if (replyText.isNotBlank()) {
+                    if (!fieldSnap && !behavior.hideMessagePreviews) showLiveCard(replyText, status = false)
+                    OfflineCommandEngine.speak(this@FloatingAssistantService, replyText)
                 }
                 mainHandler.postDelayed({
                     if (isDestroying) return@postDelayed
@@ -2818,15 +2906,16 @@ class FloatingAssistantService : Service() {
 
     // Voice question about a pending photo: analyze it directly instead of using cloud tokens.
     private fun tryPendingPhotoTurn(prompt: String): Boolean {
-        if (!PhotoAnalyzer.isPhotoQuestion(prompt) || !PhotoAnalyzer.hasPendingPhoto(this)) return false
-        val safety = PhotoAnalyzer.isSafetyQuestion(prompt)
+        val clean = VoiceGlossary.apply(this, prompt).trim()
+        if (!PhotoAnalyzer.isPhotoQuestion(clean) || !PhotoAnalyzer.hasPendingPhoto(this)) return false
+        val safety = PhotoAnalyzer.isSafetyQuestion(clean)
         setHudMode(HudMode.THINKING, if (safety) "SAFETY CHECK" else "PHOTO AI")
         serviceScope.launch(Dispatchers.IO) {
             val bytes = PhotoAnalyzer.loadPendingPhotoBytes(this@FloatingAssistantService)
             mainHandler.post {
                 if (isDestroying) return@post
                 if (bytes != null && bytes.isNotEmpty()) {
-                    runPhotoAnalysis(bytes, prompt)
+                    runPhotoAnalysis(bytes, clean)
                 } else {
                     setHudMode(HudMode.HIDDEN)
                     OfflineCommandEngine.speak(
@@ -2843,7 +2932,7 @@ class FloatingAssistantService : Service() {
     // Local AI turn: zero-setup hybrid brain (local reflex + Web AI bridge + offline cache).
     private fun runLocalAiTurn(prompt: String) {
         if (MaplePower.isStopped(this) || isDestroying || liveSessionActive) return
-        val clean = prompt.trim()
+        val clean = VoiceGlossary.apply(this, prompt).trim()
         if (clean.isEmpty()) {
             mainHandler.postDelayed({ listenForWakeWord() }, 250L)
             return
@@ -2892,15 +2981,237 @@ class FloatingAssistantService : Service() {
         }
     }
 
+    // --- Field-ready hooks: safety report, scam scan, screen-eye, autopilot field snap ---
+
+    // Exports the daily safety PDF + CSV. Honors SILENT mute and STEALTH preview hiding.
+    private fun handleSafetyReportCommand(dateKey: String = SafetyReportManager.todayKey()) {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        setHudMode(HudMode.THINKING, "SAFETY REPORT")
+        serviceScope.launch(Dispatchers.IO) {
+            val pdf = SafetyReportManager.exportDailyPdf(this@FloatingAssistantService, dateKey)
+            SafetyReportManager.exportCsv(this@FloatingAssistantService, dateKey)
+            val summary = SafetyReportManager.buildSummary(this@FloatingAssistantService, dateKey)
+            mainHandler.post {
+                if (isDestroying) return@post
+                val behavior = MaplePersonaStore.getActiveModeBehavior()
+                if (behavior.muteVoice) {
+                    setHudMode(HudMode.LISTENING, "REPORT READY")
+                    Toast.makeText(this@FloatingAssistantService, "Report ready", Toast.LENGTH_SHORT).show()
+                } else if (behavior.hideMessagePreviews) {
+                    setHudMode(HudMode.RESPONDING, "REPORT READY")
+                    Toast.makeText(this@FloatingAssistantService, "Report ready", Toast.LENGTH_SHORT).show()
+                } else {
+                    setHudMode(HudMode.RESPONDING, "SAFETY REPORT")
+                    val card = if (pdf != null) "$summary PDF: ${pdf.name}" else "I could not save the safety report."
+                    showLiveCard(card, status = false)
+                    OfflineCommandEngine.speak(this@FloatingAssistantService, summary)
+                    if (pdf != null) {
+                        try {
+                            startActivity(SafetyReportManager.shareIntent(this@FloatingAssistantService, pdf))
+                        } catch (ignored: Exception) {
+                        }
+                    }
+                }
+                mainHandler.postDelayed({
+                    if (isDestroying) return@postDelayed
+                    setHudMode(HudMode.HIDDEN)
+                    if (!liveSessionActive && !isStandby && !isSleeping) listenForWakeWord()
+                }, 2200L)
+            }
+        }
+    }
+
+    // Scans text (or the live screen when empty) with the offline PH Scam Shield.
+    // It never opens any link. Honors SILENT mute and STEALTH preview hiding.
+    private fun handleScamScanCommand(rawText: String) {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        val behavior = MaplePersonaStore.getActiveModeBehavior()
+        setHudMode(HudMode.THINKING, "SCAM CHECK")
+        serviceScope.launch(Dispatchers.IO) {
+            var text = rawText.trim()
+            if (text.isBlank()) text = ScreenEyeHelper.currentScreenContext(ScreenEyeHelper.Action.SCAM_CHECK).trim()
+            if (text.isBlank()) {
+                text = try {
+                    AssistantAccessibilityService.instance?.readChatThread(20).orEmpty().trim()
+                } catch (ignored: Exception) {
+                    ""
+                }
+            }
+            if (text.equals("Chat screen unavailable.", ignoreCase = true)) text = ""
+            val assessment = if (text.isBlank()) null else ScamShield.scanText(text)
+            val reply = if (assessment == null) {
+                "I cannot see a message to check. Turn on the accessibility service, or send the text with the scan."
+            } else {
+                ScamShield.format(assessment)
+            }
+            mainHandler.post {
+                if (isDestroying) return@post
+                val alert = assessment != null && assessment.level != ScamShield.LEVEL_SAFE
+                if (behavior.muteVoice) {
+                    setHudMode(HudMode.LISTENING, if (alert) "SCAM ALERT" else "SCAM CHECK")
+                    Toast.makeText(this@FloatingAssistantService, "Scan ready", Toast.LENGTH_SHORT).show()
+                } else {
+                    setHudMode(HudMode.RESPONDING, if (alert) "SCAM ALERT" else "SCAM CHECK")
+                    if (!behavior.hideMessagePreviews) showLiveCard(reply, status = false)
+                    OfflineCommandEngine.speak(this@FloatingAssistantService, reply)
+                }
+                mainHandler.postDelayed({
+                    if (isDestroying) return@postDelayed
+                    setHudMode(HudMode.HIDDEN)
+                    if (!liveSessionActive && !isStandby && !isSleeping) listenForWakeWord()
+                }, 2000L)
+            }
+        }
+    }
+
+    // Screen-Eye context reader for thread summary, reply draft, scam check, and totals.
+    // Uses screen text when available, or an accessibility screenshot bitmap when not.
+    private fun handleScreenEyeCommand(command: String) {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        val behavior = MaplePersonaStore.getActiveModeBehavior()
+        releaseSpeechRecognizer()
+        isSleeping = false
+        setHudMode(HudMode.THINKING, "READING SCREEN")
+        serviceScope.launch(Dispatchers.IO) {
+            val action = ScreenEyeHelper.detectAction(command)
+            val screenText = if (action != null) ScreenEyeHelper.currentScreenContext(action) else ""
+            var shot: Bitmap? = null
+            if (screenText.isBlank() && action != null) {
+                shot = captureScreenBitmap()
+            }
+            val result = try {
+                ScreenEyeHelper.handle(
+                    context = this@FloatingAssistantService,
+                    command = command,
+                    screenContext = screenText,
+                    screenshot = shot,
+                    onlineAvailable = LlmClient.isOnline(this@FloatingAssistantService),
+                    onStatusUpdate = { status ->
+                        mainHandler.post {
+                            if (!isDestroying) {
+                                setHudMode(HudMode.THINKING, status.uppercase(Locale.US).take(32))
+                                if (!MaplePersonaStore.getActiveModeBehavior().hideMessagePreviews) {
+                                    showLiveCard(status, status = true)
+                                }
+                            }
+                        }
+                    }
+                )
+            } finally {
+                try { shot?.recycle() } catch (ignored: Exception) {}
+            }
+            mainHandler.post {
+                if (isDestroying) return@post
+                if (result.reply.isNotBlank()) {
+                    val label = if (result.action == ScreenEyeHelper.Action.SCAM_CHECK) "SCAM CHECK" else "SCREEN EYE"
+                    if (behavior.muteVoice) {
+                        setHudMode(HudMode.LISTENING, label)
+                    } else {
+                        setHudMode(HudMode.RESPONDING, label)
+                    }
+                    if (!behavior.hideMessagePreviews && !behavior.muteVoice) {
+                        showLiveCard(result.reply, status = false)
+                    }
+                    // Mode-aware delivery: spoken summary, discreet toast, or preview-safe status.
+                    ScreenEyeHelper.deliver(this@FloatingAssistantService, result)
+                }
+                mainHandler.postDelayed({
+                    if (isDestroying) return@postDelayed
+                    setHudMode(HudMode.HIDDEN)
+                    if (!liveSessionActive && !isStandby && !isSleeping) listenForWakeWord()
+                }, 1800L)
+            }
+        }
+    }
+
+    // Grabs one accessibility screenshot as a small Bitmap for PhotoAnalyzer.analyzeBitmap.
+    private suspend fun captureScreenBitmap(): Bitmap? {
+        val svc = AssistantAccessibilityService.instance ?: return null
+        val encoded = withTimeoutOrNull(3000L) {
+            suspendCancellableCoroutine<String?> { cont ->
+                try {
+                    svc.captureScreenJpegBase64 { b64 ->
+                        try {
+                            if (cont.isActive) cont.resume(b64)
+                        } catch (ignored: Exception) {
+                        }
+                    }
+                } catch (ignored: Exception) {
+                    try {
+                        if (cont.isActive) cont.resume(null)
+                    } catch (ignored2: Exception) {
+                    }
+                }
+            }
+        }
+        if (encoded.isNullOrBlank()) return null
+        return try {
+            val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (ignored: Exception) {
+            null
+        }
+    }
+
+    // AUTOPILOT field snap trigger (hardware button, volume double-tap, Bluetooth earbud).
+    // Throttled for thermal and RAM safety on Dimensity 6080 devices.
+    private fun handleFieldSnapAnalyze(intent: Intent) {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        if (isSleeping || isStandby) return
+        if (MapleHudModeStore.active(this) != MapleHudMode.AUTOPILOT) return
+        val now = System.currentTimeMillis()
+        if (lastFieldSnapAt > 0L && now - lastFieldSnapAt < fieldSnapMinIntervalMs) return
+        lastFieldSnapAt = now
+        val uriText = intent.getStringExtra(EXTRA_PHOTO_URI).orEmpty().trim()
+        val pathText = intent.getStringExtra(EXTRA_PHOTO_PATH).orEmpty().trim()
+        val rawQuestion = intent.getStringExtra(EXTRA_PHOTO_QUESTION).orEmpty().trim()
+        val question = VoiceGlossary.apply(this, rawQuestion.ifBlank { "What is the safety finding in this photo?" })
+        releaseSpeechRecognizer()
+        setHudMode(HudMode.THINKING, "FIELD SNAP")
+        serviceScope.launch(Dispatchers.IO) {
+            val bytes: ByteArray? = when {
+                uriText.isNotBlank() -> PhotoAnalyzer.prepareJpegFromUri(
+                    this@FloatingAssistantService,
+                    Uri.parse(uriText)
+                )
+                pathText.isNotBlank() -> PhotoAnalyzer.prepareJpegFromUri(
+                    this@FloatingAssistantService,
+                    Uri.fromFile(File(pathText))
+                )
+                else -> PhotoAnalyzer.loadPendingPhotoBytes(this@FloatingAssistantService)
+            }
+            if (bytes == null || bytes.isEmpty()) {
+                lastFieldSnapAt = 0L
+                mainHandler.post {
+                    if (isDestroying) return@post
+                    setHudMode(HudMode.HIDDEN)
+                    OfflineCommandEngine.speak(
+                        this@FloatingAssistantService,
+                        "No photo yet. Take a photo first, then press again."
+                    )
+                    listenForWakeWord()
+                }
+                return@launch
+            }
+            mainHandler.post {
+                if (isDestroying) return@post
+                // Field snap uses the concise Severity + Finding + Corrective Action reply.
+                runPhotoAnalysis(bytes, question, fieldSnap = true)
+            }
+        }
+    }
+
     private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
         if (MaplePower.isStopped(this)) return
         if (isDestroying || liveSessionActive) return
+        // Apply the custom glossary before any command match.
+        val initialClean = VoiceGlossary.apply(this, initialPrompt).trim()
         // A voice question about an attached photo goes straight to the photo analyzer.
-        if (tryPendingPhotoTurn(initialPrompt)) return
+        if (tryPendingPhotoTurn(initialClean)) return
         // Optional Local AI mode, or no Gemini key: use the zero-setup hybrid brain.
         // When Local AI is off and a Gemini key exists, the Gemini Live path below is unchanged.
         if (LocalAiBridge.isEnabled(this) || resolveGeminiApiKey().isBlank()) {
-            runLocalAiTurn(initialPrompt)
+            runLocalAiTurn(initialClean)
             return
         }
         val stealthNow = stealth || ConversationManager.isStealthModeOn(this)
@@ -3083,7 +3394,7 @@ class FloatingAssistantService : Service() {
                 mainHandler.post { showLiveCard(status, status = true) }
             }
         }
-        client.connect(initialPrompt, stealthNow)
+        client.connect(initialClean, stealthNow)
     }
 
     private fun showLiveCard(text: String, status: Boolean = false) {

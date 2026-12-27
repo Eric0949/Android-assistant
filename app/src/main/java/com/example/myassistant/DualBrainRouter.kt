@@ -31,7 +31,7 @@ object DualBrainRouter {
     // Reflex Brain: instant local device actions, mode switches and quick facts.
     // Returns null when the request needs the Deep Brain.
     suspend fun tryReflex(context: Context, rawQuery: String): String? {
-        val q = rawQuery.trim()
+        val q = VoiceGlossary.apply(context, rawQuery).trim()
         if (q.isEmpty()) return null
         val lower = q.lowercase().trim('.', '!', '?', ',')
         quickFact(context, lower)?.let { return it }

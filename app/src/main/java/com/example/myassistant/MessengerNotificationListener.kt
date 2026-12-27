@@ -51,11 +51,17 @@ class MessengerNotificationListener : NotificationListenerService() {
         lastFingerprint = fingerprint
         lastTimestamp = now
 
+        // PH Scam Shield: flag suspicious links in incoming chat text. Never opens any link.
+        val scam = ScamShield.scanText(message)
         val intent = Intent(this, FloatingAssistantService::class.java).apply {
             action = FloatingAssistantService.ACTION_INCOMING_MESSAGE
             putExtra(FloatingAssistantService.EXTRA_SENDER, sender)
             putExtra(FloatingAssistantService.EXTRA_MESSAGE, message)
             putExtra(FloatingAssistantService.EXTRA_APP_NAME, appName)
+            if (scam.level != ScamShield.LEVEL_SAFE) {
+                putExtra(FloatingAssistantService.EXTRA_SCAM_LEVEL, scam.level)
+                putExtra(FloatingAssistantService.EXTRA_SCAM_WARNING, scam.warning)
+            }
         }
 
         try {

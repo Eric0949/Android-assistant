@@ -59,7 +59,7 @@ object LocalAiBridge {
         screenContext: String = "",
         onStatusUpdate: (String) -> Unit = {}
     ): AskResult {
-        val clean = userPrompt.trim()
+        val clean = VoiceGlossary.apply(context, userPrompt).trim()
         if (clean.isEmpty()) return AskResult(false, "I did not catch a command.")
 
         // 1. Instant local device actions, even while online.
@@ -134,7 +134,7 @@ object LocalAiBridge {
         if (handler != null) {
             onStatusUpdate("Thinking on-device...")
             val local = try {
-                handler(buildLocalSystemPrompt(context, screenContext), clean)
+                handler(buildCompactLocalPrompt(context, clean, screenContext), clean)
             } catch (e: Exception) {
                 null
             }
@@ -199,6 +199,14 @@ object LocalAiBridge {
             " "
         ).replace(Regex("\\s+"), " ").trim().trim('?', '.', '!', ',')
         return cleaned.takeIf { it.length in 2..60 }
+    }
+
+    // Compact local prompt: system prompt plus the top 2-3 relevant vault memories.
+    fun buildCompactLocalPrompt(context: Context, userPrompt: String, screenContext: String = ""): String {
+        val sb = StringBuilder(buildLocalSystemPrompt(context, screenContext))
+        val vault = MemoryVault.buildPromptBlock(context, userPrompt, 3)
+        if (vault.isNotBlank()) sb.append(' ').append(vault)
+        return sb.toString().trim()
     }
 
     // Compact local system prompt: active mode + voice style + up to 3 notes + screen snippet.
