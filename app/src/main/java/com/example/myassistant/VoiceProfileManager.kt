@@ -59,11 +59,11 @@ object VoiceProfileManager {
         val countdownSec: Int = 0,
         val message: String = ""
     )
-    private const val VERIFY_CAPTURE_MS = 3000
+    private const val VERIFY_CAPTURE_MS = 4000
     private const val MAX_VERIFY_SECONDS = 4
     private const val MAX_TURN_BUFFER_BYTES = 192000
     // Legacy 48-number voiceprint thresholds.
-    private const val SIMILARITY_THRESHOLD = 0.70f
+    private const val SIMILARITY_THRESHOLD = 0.60f
     // Voice dynamics (pitch/level swings) change between tries, so they get a small weight.
     private const val STD_FEATURE_WEIGHT = 0.15f
     private const val LEGACY_STD_FEATURE_WEIGHT = 0.35f
@@ -72,7 +72,7 @@ object VoiceProfileManager {
     // Neural speaker embedding (sherpa-onnx + 3D-Speaker CAM++).
     private const val SHERPA_MODEL_ASSET = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
     private const val LEGACY_EMBEDDING_DIM = NUM_BANDS * 2
-    private const val SHERPA_SIMILARITY_THRESHOLD = 0.50f
+    private const val SHERPA_SIMILARITY_THRESHOLD = 0.35f
     // A live sample is added to the voiceprint only after a strong, verified match.
     private const val LEARN_MIN_SIMILARITY = 0.62f
     private const val MAX_PROFILE_EMBEDDINGS = 12
@@ -463,8 +463,8 @@ object VoiceProfileManager {
         } else {
             val sorted = validPitches.sorted()
             val medianPitch = sorted[sorted.size / 2]
-            val lowBound = maxOf(medianPitch * 0.80f, medianPitch - 28f)
-            val highBound = maxOf(medianPitch * 1.22f, medianPitch + 28f)
+            val lowBound = maxOf(medianPitch * 0.75f, medianPitch - 32f)
+            val highBound = maxOf(medianPitch * 1.30f, medianPitch + 32f)
             live.pitchHz in lowBound..highBound
         }
 

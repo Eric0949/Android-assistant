@@ -2985,7 +2985,10 @@ class FloatingAssistantService : Service() {
         }
         if (tryPendingPhotoTurn(clean)) return
         releaseSpeechRecognizer()
+        // Local AI must answer like Standard mode: leave standby/sleep so the HUD and voice are not muted.
+        isStandby = false
         isSleeping = false
+        saveStandbyState(false)
         setHudMode(HudMode.THINKING, "LOCAL AI")
         serviceScope.launch(Dispatchers.IO) {
             val result = LocalAiBridge.ask(
