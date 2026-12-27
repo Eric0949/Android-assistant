@@ -35,6 +35,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -65,6 +66,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -81,6 +83,10 @@ class FloatingAssistantService : Service() {
         const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
         const val ACTION_AUTOPILOT_START = "com.example.myassistant.AUTOPILOT_START"
         const val ACTION_TOGGLE_LOCAL_AI = "com.example.myassistant.TOGGLE_LOCAL_AI"
+        const val ACTION_ANALYZE_PHOTO = "com.example.myassistant.ANALYZE_PHOTO"
+        const val EXTRA_PHOTO_URI = "photo_uri"
+        const val EXTRA_PHOTO_PATH = "photo_path"
+        const val EXTRA_PHOTO_QUESTION = "photo_question"
         const val EXTRA_SENDER = "sender"
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_APP_NAME = "app_name"
@@ -1168,6 +1174,58 @@ class FloatingAssistantService : Service() {
                     Toast.LENGTH_SHORT
                 ).show()
                 refreshNotification()
+            }
+            ACTION_ANALYZE_PHOTO -> {
+                if (isSleeping) return START_NOT_STICKY
+                val rawQuestion = intent.getStringExtra(EXTRA_PHOTO_QUESTION).orEmpty().trim()
+                val question = rawQuestion.ifBlank { "What is the safety finding in this photo?" }
+                val uriText = intent.getStringExtra(EXTRA_PHOTO_URI).orEmpty().trim()
+                val pathText = intent.getStringExtra(EXTRA_PHOTO_PATH).orEmpty().trim()
+                val safety = PhotoAnalyzer.isSafetyQuestion(question)
+                setHudMode(HudMode.THINKING, if (safety) "SAFETY CHECK" else "PHOTO AI")
+                serviceScope.launch(Dispatchers.IO) {
+                    val bytes: ByteArray? = when {
+                        uriText.isNotBlank() -> PhotoAnalyzer.prepareJpegFromUri(
+                            this@FloatingAssistantService,
+                            Uri.parse(uriText)
+                        )
+                        pathText.isNotBlank() -> PhotoAnalyzer.prepareJpegFromUri(
+                            this@FloatingAssistantService,
+                            Uri.fromFile(File(pathText))
+                        )
+                        else -> PhotoAnalyzer.loadPendingPhotoBytes(this@FloatingAssistantService)
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        PhotoAnalyzer.savePendingPhoto(this@FloatingAssistantService, bytes)
+                        mainHandler.post {
+                            if (isDestroying) return@post
+                            runPhotoAnalysis(bytes, question)
+                        }
+                    } else {
+                        mainHandler.post {
+                            if (isDestroying) return@post
+                            val behavior = MaplePersonaStore.getActiveModeBehavior()
+                            if (behavior.muteVoice) {
+                                setHudMode(HudMode.LISTENING, if (safety) "SAFETY CHECK" else "PHOTO AI")
+                            } else {
+                                setHudMode(
+                                    HudMode.RESPONDING,
+                                    if (safety) "SAFETY FINDING" else "PHOTO RESULT"
+                                )
+                            }
+                            OfflineCommandEngine.speak(
+                                this@FloatingAssistantService,
+                                "I could not read that photo. Take or pick the photo again."
+                            )
+                            mainHandler.postDelayed({
+                                if (isDestroying) return@postDelayed
+                                setHudMode(HudMode.HIDDEN)
+                                listenForWakeWord()
+                            }, 1600L)
+                        }
+                    }
+                }
+                return START_STICKY
             }
             ACTION_TOGGLE_SLEEP -> {
                 if (isSleeping) exitSleepMode(startLiveNow = false) else enterSleepMode()
@@ -2713,6 +2771,75 @@ class FloatingAssistantService : Service() {
 
     // --- Live Session & Audio ---
 
+    // Photo & Safety Inspection Analyzer: routes the image through Web AI (zero API key).
+    private fun runPhotoAnalysis(jpegBytes: ByteArray, question: String) {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        val safety = PhotoAnalyzer.isSafetyQuestion(question)
+        releaseSpeechRecognizer()
+        isSleeping = false
+        setHudMode(HudMode.THINKING, if (safety) "SAFETY CHECK" else "PHOTO AI")
+        serviceScope.launch(Dispatchers.IO) {
+            val res = PhotoAnalyzer.analyzeBytes(
+                context = this@FloatingAssistantService,
+                jpegBytes = jpegBytes,
+                question = question,
+                onlineAvailable = LlmClient.isOnline(this@FloatingAssistantService),
+                onStatusUpdate = { status ->
+                    mainHandler.post {
+                        if (!isDestroying) {
+                            setHudMode(HudMode.THINKING, status.uppercase(Locale.US).take(32))
+                            if (!MaplePersonaStore.getActiveModeBehavior().hideMessagePreviews) {
+                                showLiveCard(status, status = true)
+                            }
+                        }
+                    }
+                }
+            )
+            mainHandler.post {
+                if (isDestroying) return@post
+                val behavior = MaplePersonaStore.getActiveModeBehavior()
+                if (behavior.muteVoice) {
+                    setHudMode(HudMode.LISTENING, if (safety) "SAFETY CHECK" else "PHOTO AI")
+                } else {
+                    setHudMode(HudMode.RESPONDING, if (safety) "SAFETY FINDING" else "PHOTO RESULT")
+                }
+                if (res.reply.isNotBlank()) {
+                    if (!behavior.hideMessagePreviews) showLiveCard(res.reply, status = false)
+                    OfflineCommandEngine.speak(this@FloatingAssistantService, res.reply)
+                }
+                mainHandler.postDelayed({
+                    if (isDestroying) return@postDelayed
+                    setHudMode(HudMode.HIDDEN)
+                    listenForWakeWord()
+                }, 1600L)
+            }
+        }
+    }
+
+    // Voice question about a pending photo: analyze it directly instead of using cloud tokens.
+    private fun tryPendingPhotoTurn(prompt: String): Boolean {
+        if (!PhotoAnalyzer.isPhotoQuestion(prompt) || !PhotoAnalyzer.hasPendingPhoto(this)) return false
+        val safety = PhotoAnalyzer.isSafetyQuestion(prompt)
+        setHudMode(HudMode.THINKING, if (safety) "SAFETY CHECK" else "PHOTO AI")
+        serviceScope.launch(Dispatchers.IO) {
+            val bytes = PhotoAnalyzer.loadPendingPhotoBytes(this@FloatingAssistantService)
+            mainHandler.post {
+                if (isDestroying) return@post
+                if (bytes != null && bytes.isNotEmpty()) {
+                    runPhotoAnalysis(bytes, prompt)
+                } else {
+                    setHudMode(HudMode.HIDDEN)
+                    OfflineCommandEngine.speak(
+                        this@FloatingAssistantService,
+                        "I could not read the pending photo. Take or pick the photo again."
+                    )
+                    listenForWakeWord()
+                }
+            }
+        }
+        return true
+    }
+
     // Local AI turn: zero-setup hybrid brain (local reflex + Web AI bridge + offline cache).
     private fun runLocalAiTurn(prompt: String) {
         if (MaplePower.isStopped(this) || isDestroying || liveSessionActive) return
@@ -2721,6 +2848,7 @@ class FloatingAssistantService : Service() {
             mainHandler.postDelayed({ listenForWakeWord() }, 250L)
             return
         }
+        if (tryPendingPhotoTurn(clean)) return
         releaseSpeechRecognizer()
         isSleeping = false
         setHudMode(HudMode.THINKING, "LOCAL AI")
@@ -2748,7 +2876,7 @@ class FloatingAssistantService : Service() {
                 if (behavior.muteVoice) {
                     setHudMode(HudMode.LISTENING, "LOCAL AI")
                 } else {
-                    val label = if (result.source == "web" || result.source == "shop") "LOCAL + WEB" else "LOCAL AI"
+                    val label = if (result.source == "web_ai_bridge" || result.source == "web" || result.source == "shop") "LOCAL + WEB" else "LOCAL AI"
                     setHudMode(HudMode.RESPONDING, label)
                 }
                 if (result.reply.isNotBlank()) {
@@ -2767,6 +2895,8 @@ class FloatingAssistantService : Service() {
     private fun startLiveSession(initialPrompt: String, stealth: Boolean = false) {
         if (MaplePower.isStopped(this)) return
         if (isDestroying || liveSessionActive) return
+        // A voice question about an attached photo goes straight to the photo analyzer.
+        if (tryPendingPhotoTurn(initialPrompt)) return
         // Optional Local AI mode, or no Gemini key: use the zero-setup hybrid brain.
         // When Local AI is off and a Gemini key exists, the Gemini Live path below is unchanged.
         if (LocalAiBridge.isEnabled(this) || resolveGeminiApiKey().isBlank()) {

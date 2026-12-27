@@ -124,7 +124,7 @@ object LocalAiBridge {
                     reply = web.reply,
                     images = web.images,
                     videos = web.videos,
-                    source = "web"
+                    source = "web_ai_bridge"
                 )
             }
         }
