@@ -8,6 +8,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -44,6 +47,14 @@ class GeminiLiveClient(
         fun onScreenRotated() {
             activeInstance?.handleRotation()
         }
+
+        fun onWindowChanged() {
+            activeInstance?.handleWindowChanged()
+        }
+
+        private const val WINDOW_SETTLE_MS = 300L
+        private const val WINDOW_RETRY_MS = 400L
+        private const val CAPTURE_TIMEOUT_MS = 3000L
 
         fun isStealthActive(): Boolean = activeInstance?.isStealthTurn() == true
 
@@ -84,6 +95,7 @@ class GeminiLiveClient(
     private var socket: SSLSocket? = null
     private var output: OutputStream? = null
     private var screenJob: Job? = null
+    private var windowChangeJob: Job? = null
 
     @Volatile
     private var connected = false
@@ -376,6 +388,40 @@ class GeminiLiveClient(
     }
 
     // Screen watching & rotation
+
+    // A window change sends one fresh frame shortly after the screen settles.
+    // It skips the poll timer and the speaking throttle, and bypasses the duplicate check.
+    private fun handleWindowChanged() {
+        if (!connected) return
+        lastFrameSig = ""
+        lastFrameLen = 0
+        windowChangeJob?.cancel()
+        windowChangeJob = scope.launch {
+            delay(WINDOW_SETTLE_MS)
+            // Screenshots are rate-limited by Android, so retry once if the first attempt fails.
+            for (attempt in 0 until 2) {
+                if (!connected) return@launch
+                val svc = AssistantAccessibilityService.instance ?: return@launch
+                val b64 = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { captureOnce(svc) }
+                if (b64 != null) {
+                    if (connected) {
+                        lastFrameSig = computeQuickSignature(b64)
+                        lastFrameLen = b64.length
+                        sendScreenJpegBase64(b64)
+                    }
+                    return@launch
+                }
+                if (attempt == 0) delay(WINDOW_RETRY_MS)
+            }
+        }
+    }
+
+    private suspend fun captureOnce(svc: AssistantAccessibilityService): String? =
+        suspendCancellableCoroutine { cont ->
+            svc.captureScreenJpegBase64 { b64 ->
+                if (cont.isActive) cont.resume(b64)
+            }
+        }
 
     private fun handleRotation() {
         if (!connected) return

@@ -68,6 +68,11 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
         if (pkg.isBlank() || pkg == packageName || pkg == "com.android.systemui") return
 
+        // A new screen or app: let Live send a fresh frame now instead of waiting for the poll timer.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            GeminiLiveClient.onWindowChanged()
+        }
+
         val lowerPkg = pkg.lowercase()
         val isChatApp = lowerPkg.contains("orca") ||
             lowerPkg.contains("viber") ||
