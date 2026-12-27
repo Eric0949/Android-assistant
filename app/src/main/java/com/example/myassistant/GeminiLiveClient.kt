@@ -447,7 +447,6 @@ class GeminiLiveClient(
         } catch (ignored: Exception) {
             ""
         }
-        val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
         val wakeWord = ConversationManager.getWakeWord(context)
         val voice = MaplePersonaStore.getVoice(context)
         val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
@@ -531,7 +530,8 @@ class GeminiLiveClient(
             "When the user asks you to improve yourself, learn a new behavior rule, or change your own voice, avatar, or HUD, call self_upgrade. " +
             "Call screen_observe to turn live screen observing on or off. " +
             replyRule + autopilotRule + observeRule + upgradeBlock +
-            "$opinionRules $longTermMem $mem Installed apps: $apps. Current screen: $screen"
+            "$opinionRules $longTermMem $mem Installed apps: $apps. " +
+            "The screen is not described in this prompt. Use the live screenshots you receive, and call read_screen for exact labels and coordinates of the current screen."
         val thinkingModel = isThinkingModel()
         val normalizedModel = if (activeModelId.startsWith("models/")) activeModelId else "models/$activeModelId"
         // SILENT mode uses TEXT modality (no audio output) to save tokens and data.
