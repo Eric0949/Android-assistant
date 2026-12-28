@@ -2,6 +2,7 @@ package com.example.myassistant
 
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -12,10 +13,16 @@ object ToolExecutor {
 
     private class CommandCancelledException : Exception()
 
+    // Ring buffer of the last 5 tool decisions (input + output) for diagnosis.
+    private val recentDecisions = ArrayDeque<String>(6)
+    fun recentDecisionSummary(): String = recentDecisions.joinToString(" || ")
+
     suspend fun executeTool(context: Context, name: String, argsJson: String): String {
+        val start = System.currentTimeMillis()
+        Log.d("MapleTiming", "executeTool $name start args=${argsJson.take(300)}")
         if (CommandCancel.isCancelled()) return "Cancelled by the user. The command was stopped."
         CommandCancel.beginTool()
-        return try {
+        val result = try {
             val blocked = Autopilot.beforeTool(context, name)
             if (blocked != null) blocked else executeToolInner(context, name, argsJson)
         } catch (e: CommandCancelledException) {
@@ -25,6 +32,14 @@ object ToolExecutor {
         } finally {
             CommandCancel.endTool()
         }
+        val dur = System.currentTimeMillis() - start
+        Log.d("MapleTiming", "executeTool $name done in ${dur}ms result=${result.take(300)}")
+        Log.d("MapleDecision", "decision: tool=$name args=${argsJson.take(300)} -> ${result.take(300)}")
+        synchronized(recentDecisions) {
+            if (recentDecisions.size >= 5) recentDecisions.removeFirst()
+            recentDecisions.addLast("$name args=${argsJson.take(200)} -> ${result.take(200)}")
+        }
+        return result
     }
 
     private suspend fun toolDelay(ms: Long) {
@@ -769,7 +784,9 @@ object ToolExecutor {
             // Accessibility & UI gestures
             "read_screen" -> {
                 val max = args.optString("max_items").toIntOrNull() ?: 60
-                AssistantAccessibilityService.instance?.dumpScreenSnapshot(max) ?: "Accessibility inactive."
+                val snap = AssistantAccessibilityService.instance?.dumpScreenSnapshot(max) ?: "Accessibility inactive."
+                Log.d("MapleScreenRead", "read_screen tool max=$max snapshot=${snap.take(500)}")
+                snap
             }
 
             "click_by_text" -> {
@@ -794,6 +811,7 @@ object ToolExecutor {
                     }
                 }
                 val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true }
+                Log.d("MapleDecision", "click_by_text target=\"$target\" clicked=$clicked")
                 toolDelay(1100)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (clicked) "Clicked $target. $screen" else "Could not find $target. $screen"
@@ -802,10 +820,12 @@ object ToolExecutor {
             "tap_xy" -> {
                 val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
                 val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
+                Log.d("MapleCoords", "tap_xy tool raw args x=$x y=$y")
                 if (Autopilot.isEnabled(context)) {
                     val label = withContext(Dispatchers.Main) {
                         AssistantAccessibilityService.instance?.labelAtCoordinates(x, y).orEmpty()
                     }
+                    Log.d("MapleDecision", "tap_xy labelUnderTap=\"$label\"")
                     if (Autopilot.isRiskyButtonText(context, label)) {
                         val allowed = Autopilot.confirmRiskyAction(
                             context,
@@ -818,6 +838,7 @@ object ToolExecutor {
                     }
                 }
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true }
+                Log.d("MapleDecision", "tap_xy result ok=$ok at ($x,$y)")
                 toolDelay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (ok) "Tapped ($x, $y). $screen" else "Failed tap."

@@ -2,6 +2,7 @@ package com.example.myassistant
 
 import android.content.Context
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -191,6 +192,7 @@ class GeminiLiveClient(
 
     // Returns "ok" (session ended by user), "closed" (closed after setup), or "retry:<reason>".
     private fun connectOnce(initialPrompt: String, stealth: Boolean): String {
+        Log.d("MapleDecision", "GeminiLive connect model=$activeModelId stealth=$stealth")
         return try {
             val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
             ssl.soTimeout = 0
@@ -248,7 +250,10 @@ class GeminiLiveClient(
                 if (b64 != null && connected) {
                     lastFrameSig = computeQuickSignature(b64)
                     lastFrameLen = b64.length
+                    Log.d("MapleTiming", "initial screen captured b64Len=${b64.length} sent to AI")
                     sendScreenJpegBase64(b64)
+                } else {
+                    Log.d("MapleTiming", "initial screen capture returned null")
                 }
             }
             startScreenWatchLoop()
@@ -342,6 +347,7 @@ class GeminiLiveClient(
 
     fun sendScreenJpegBase64(jpegBase64: String) {
         if (!connected || jpegBase64.isBlank()) return
+        Log.d("MapleTiming", "sendScreenJpegBase64 to AI b64Len=${jpegBase64.length} at ${System.currentTimeMillis()}")
         val msg = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
@@ -405,6 +411,7 @@ class GeminiLiveClient(
             if (b64 != null && connected) {
                 lastFrameSig = computeQuickSignature(b64)
                 lastFrameLen = b64.length
+                Log.d("MapleTiming", "rotation capture sent b64Len=${b64.length}")
                 sendScreenJpegBase64(b64)
             }
         }
@@ -439,6 +446,7 @@ class GeminiLiveClient(
                 if (b64 != null && connected) {
                     lastFrameSig = computeQuickSignature(b64)
                     lastFrameLen = b64.length
+                    Log.d("MapleTiming", "screenChanged capture sent b64Len=${b64.length}")
                     sendScreenJpegBase64(b64)
                 }
                 screenChangeCaptureInFlight = false
@@ -474,13 +482,16 @@ class GeminiLiveClient(
                 }
                 val svc = AssistantAccessibilityService.instance ?: continue
                 frameInFlight = true
+                val watchCaptureStart = System.currentTimeMillis()
                 svc.captureScreenJpegBase64 { b64 ->
+                    Log.d("MapleTiming", "watch capture done in ${System.currentTimeMillis()-watchCaptureStart}ms b64Len=${b64?.length ?: 0}")
                     if (b64 != null && connected) {
                         val sig = computeQuickSignature(b64)
                         val lenDiff = Math.abs(b64.length - lastFrameLen)
                         if (sig != lastFrameSig && lenDiff > 24) {
                             lastFrameSig = sig
                             lastFrameLen = b64.length
+                            Log.d("MapleTiming", "watch screen changed -> sending to AI")
                             sendScreenJpegBase64(b64)
                             if (speaking) lastObserveWhileSpeakAt = System.currentTimeMillis()
                         }
@@ -732,6 +743,7 @@ class GeminiLiveClient(
             serverContent.optJSONObject("modelTurn")
                 ?.optJSONArray("parts")
                 ?.let { parts ->
+                    Log.d("MapleTiming", "AI response received (modelTurn parts=${parts.length()}) at ${System.currentTimeMillis()}")
                     for (i in 0 until parts.length()) {
                         val part = parts.getJSONObject(i)
                         part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
@@ -802,6 +814,7 @@ class GeminiLiveClient(
             if (wasInProgress && !turnCompleted) finalizeTurn()
         }
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
+            Log.d("MapleDecision", "AI toolCall received: ${calls.toString().take(500)} at ${System.currentTimeMillis()}")
             if (cancelRequested || CommandCancel.isCancelled()) return
             var runNow = true
             val holdForCheck = VoiceProfileManager.isVoiceLockEnabled(context) ||
@@ -947,11 +960,14 @@ class GeminiLiveClient(
                     val id = c.optString("id")
                     val name = c.getString("name")
                     val args = c.optJSONObject("args")?.toString() ?: "{}"
+                    val toolStart = System.currentTimeMillis()
+                    Log.d("MapleDecision", "executing tool $name args=${args.take(300)}")
                     val result = try {
                         ToolExecutor.executeTool(context, name, args)
                     } catch (e: Exception) {
                         "Tool failed: ${e.message ?: name}"
                     }
+                    Log.d("MapleTiming", "tool $name executed in ${System.currentTimeMillis()-toolStart}ms result=${result.take(200)}")
                     responses.put(
                         JSONObject()
                             .put("id", id)

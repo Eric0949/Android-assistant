@@ -483,6 +483,7 @@ object PhotoAnalyzer {
             )
         }
         val cleanQuestion = question.trim().ifBlank { "What is the safety finding in this photo?" }
+        android.util.Log.d("MapleScreenRead", "PhotoAnalyzer screenshot sent: jpegBytes=${jpegBytes.size} prompt=${buildAnalysisPrompt(cleanQuestion).take(200)}")
         val prompt = buildAnalysisPrompt(cleanQuestion)
         onStatusUpdate(if (safety) "Inspecting safety..." else "Inspecting photo...")
         val result = LocalAiBridge.ask(

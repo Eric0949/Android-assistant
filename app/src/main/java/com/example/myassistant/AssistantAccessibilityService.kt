@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -125,7 +126,7 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     fun getLiveScreenSize(): Pair<Int, Int> {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val b = wm.currentWindowMetrics.bounds
             b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
         } else {
@@ -134,6 +135,9 @@ class AssistantAccessibilityService : AccessibilityService() {
             wm.defaultDisplay.getRealSize(pt)
             pt.x.coerceAtLeast(1) to pt.y.coerceAtLeast(1)
         }
+        val dm = resources.displayMetrics
+        Log.d("MapleCoords", "getLiveScreenSize: ${result.first}x${result.second} density=${dm.density} densityDpi=${dm.densityDpi} scaledDensity=${dm.scaledDensity}")
+        return result
     }
 
     fun getOrientationLabel(): String {
@@ -143,6 +147,7 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     fun normalizeTapCoordinates(rawX: Float, rawY: Float): Pair<Float, Float> {
         val (w, h) = getLiveScreenSize()
+        Log.d("MapleCoords", "normalizeTapCoordinates raw=($rawX,$rawY) screen=${w}x${h}")
         val x = when {
             rawX in 0f..1f -> rawX * w
             rawX > 1f && rawX <= 1000f && w > 1000 -> (rawX / 1000f) * w
@@ -153,6 +158,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             rawY > 1f && rawY <= 1000f && h > 1000 -> (rawY / 1000f) * h
             else -> rawY.coerceIn(0f, (h - 1).toFloat())
         }
+        Log.d("MapleCoords", "normalizeTapCoordinates result=($x,$y)")
         return x to y
     }
 
@@ -192,7 +198,11 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     fun clickByTextOrDesc(vararg targets: String): Boolean {
         val roots = getAllWindowRoots()
-        if (roots.isEmpty()) return false
+        Log.d("MapleDecision", "clickByTextOrDesc targets=${targets.toList()} roots=${roots.size}")
+        if (roots.isEmpty()) {
+            Log.d("MapleDecision", "clickByTextOrDesc: no window roots")
+            return false
+        }
         val wanted = targets.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         val rect = Rect()
         var bestMatch: AccessibilityNodeInfo? = null
@@ -219,8 +229,12 @@ class AssistantAccessibilityService : AccessibilityService() {
         for (r in roots) {
             if (!exactHit) walk(r)
         }
-        val hit = bestMatch ?: return false
+        val hit = bestMatch ?: run {
+            Log.d("MapleDecision", "clickByTextOrDesc: no matching element for ${targets.toList()}")
+            return false
+        }
         hit.getBoundsInScreen(rect)
+        Log.d("MapleDecision", "clickByTextOrDesc: matched bounds=$rect center=(${rect.exactCenterX()},${rect.exactCenterY()}) clickable=${hit.isClickable}")
         TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
         return if (hit.isClickable) hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         else tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
@@ -229,8 +243,10 @@ class AssistantAccessibilityService : AccessibilityService() {
     // Returns the smallest visible label under a tap point. Used by the autopilot gate.
     fun labelAtCoordinates(rawX: Float, rawY: Float): String {
         val roots = getAllWindowRoots()
+        Log.d("MapleDecision", "labelAtCoordinates raw=($rawX,$rawY) roots=${roots.size}")
         if (roots.isEmpty()) return ""
         val (px, py) = normalizeTapCoordinates(rawX, rawY)
+        Log.d("MapleDecision", "labelAtCoordinates normalized=($px,$py)")
         val x = px.toInt()
         val y = py.toInt()
         val rect = Rect()
@@ -253,6 +269,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             for (i in 0 until node.childCount) walk(node.getChild(i))
         }
         for (r in roots) walk(r)
+        Log.d("MapleDecision", "labelAtCoordinates result=\"$best\"")
         return best
     }
 
@@ -380,11 +397,16 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun navigateBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
 
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
+        val (liveW, liveH) = getLiveScreenSize()
+        Log.d("MapleCoords", "tapAtCoordinates input=($x,$y) screen=${liveW}x${liveH} density=${resources.displayMetrics.density}")
         val (tx, ty) = jitteredPoint(x, y, 2.5f)
+        Log.d("MapleCoords", "tapAtCoordinates finalJittered=($tx,$ty)")
         TouchRippleOverlay.showTapRipple(this, tx, ty)
         val path = Path().apply { moveTo(tx, ty) }
         val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, humanTapMs())).build()
-        return dispatchGesture(gesture, null, null)
+        val ok = dispatchGesture(gesture, null, null)
+        Log.d("MapleCoords", "tapAtCoordinates dispatchGesture=$ok at ($tx,$ty)")
+        return ok
     }
 
     fun longPressAt(x: Float, y: Float, holdMs: Long = 650L): Boolean {
@@ -566,7 +588,10 @@ class AssistantAccessibilityService : AccessibilityService() {
     }
 
     private fun captureScreenJpegBase64(onResult: (String?) -> Unit, attempt: Int) {
+        val captureStart = System.currentTimeMillis()
+        Log.d("MapleScreenRead", "screenshot capture start attempt=$attempt")
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Log.d("MapleScreenRead", "screenshot capture: SDK < R, returning null")
             onResult(null)
             return
         }
@@ -606,14 +631,18 @@ class AssistantAccessibilityService : AccessibilityService() {
                                 val out = ByteArrayOutputStream()
                                 scaled.compress(Bitmap.CompressFormat.JPEG, 50, out)
                                 scaled.recycle()
-                                deliver(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                Log.d("MapleScreenRead", "screenshot captured: original=${soft.width}x${soft.height} (pre-scale) scaled=${targetW}x${targetH} jpegBytes=${out.size()} b64Len=${b64.length} durationMs=${System.currentTimeMillis()-captureStart}")
+                                deliver(b64)
                             } catch (ignored: Exception) {
+                                Log.d("MapleScreenRead", "screenshot capture exception: ${ignored.message}")
                                 try { hwBuffer.close() } catch (closeIgnored: Exception) {}
                                 deliver(null)
                             }
                         }.start()
                     }
                     override fun onFailure(errorCode: Int) {
+                        Log.d("MapleScreenRead", "screenshot capture failed errorCode=$errorCode attempt=$attempt durationMs=${System.currentTimeMillis()-captureStart}")
                         // If Android rejected the capture because it was requested too soon, retry once after 400 ms.
                         if (attempt == 0 && errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                             timeoutRunnable?.let { handler.removeCallbacks(it) }
@@ -723,6 +752,7 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     fun readScreenText(): String {
         val roots = getAllWindowRoots()
+        Log.d("MapleScreenRead", "readScreenText node-tree roots=${roots.size}")
         if (roots.isEmpty()) return ""
         val out = linkedSetOf<String>()
         val rect = android.graphics.Rect()
@@ -735,6 +765,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             for (i in 0 until n.childCount) traverse(null, n.getChild(i))
         }
         for (r in roots) traverse(null, r)
+        Log.d("MapleScreenRead", "readScreenText result lines=${out.size}")
         return out.joinToString("\n")
     }
 
@@ -752,6 +783,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         val halfY = liveH / 2
         val upperItems = mutableListOf<String>()
         val lowerItems = mutableListOf<String>()
+        val allElements = mutableListOf<String>()
         val rect = Rect()
         fun traverse(node: AccessibilityNodeInfo?) {
             if (node == null) return
@@ -766,6 +798,7 @@ class AssistantAccessibilityService : AccessibilityService() {
                     val name = label ?: "InputBox"
                     val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
                     val entry = "$name@(${rect.centerX()},${rect.centerY()})$suffix"
+                    allElements.add("$name bounds=(${rect.left},${rect.top},${rect.right},${rect.bottom}) clickable=${node.isClickable} editable=${node.isEditable}")
                     val bucket = if (rect.centerY() >= halfY) lowerItems else upperItems
                     if (!bucket.contains(entry)) {
                         bucket.add(entry)
@@ -778,6 +811,8 @@ class AssistantAccessibilityService : AccessibilityService() {
         val halfQuota = (maxItems / 2).coerceAtLeast(15)
         val topSlice = upperItems.take(halfQuota)
         val bottomSlice = lowerItems.takeLast(maxItems - topSlice.size)
+        Log.d("MapleScreenRead", "node-tree read: screen=${liveW}x${liveH} app=$pkg elements=${allElements.size}")
+        Log.d("MapleScreenRead", "node-tree full list: ${allElements.joinToString(" || ")}")
         return "Screen: ${liveW}x${liveH} (${getOrientationLabel()}) | ActiveApp: $pkg | " +
             "RecentUserActions: [${getLearnedActionsSummary()}] | " +
             "TopElements: ${topSlice.joinToString(", ")} | " +
