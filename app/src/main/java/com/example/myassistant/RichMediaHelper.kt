@@ -141,10 +141,25 @@ object RichMediaHelper {
 
     // Image generation & editing
 
+    fun buildWebImagePrompt(prompt: String): String {
+        val clean = prompt.trim()
+        val lower = clean.lowercase()
+        val asksToGenerate = Regex("\\b(generate|create|draw|make|render)\\b").containsMatchIn(lower)
+        return if (asksToGenerate) {
+            "$clean. Show the finished image directly in your reply."
+        } else {
+            "Generate an image of: $clean. Show the finished image directly in your reply."
+        }
+    }
+
     suspend fun generateImageBitmap(context: Context, prompt: String): Pair<Bitmap?, String> =
         withContext(Dispatchers.IO) {
             if (WebAiBridge.loadConfig(context).enabled) {
-                val web = WebAiBridge.askWebsiteAgent(context, prompt, showPopup = false)
+                val web = WebAiBridge.askWebsiteAgent(
+                    context,
+                    buildWebImagePrompt(prompt),
+                    showPopup = false
+                )
                 val bmp = web.images.firstOrNull()
                 if (web.ok && bmp != null) {
                     pendingPhotoBitmap = bmp

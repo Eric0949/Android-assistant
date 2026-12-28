@@ -2,6 +2,7 @@ package com.example.myassistant
 
 import android.Manifest
 import android.app.AlertDialog as AndroidAlertDialog
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,7 +18,10 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -55,6 +59,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -73,6 +78,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -94,12 +100,14 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
@@ -989,9 +997,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
             val webCfg = WebAiBridge.loadConfig(this@MainActivity)
             val searchIntent = AgentRouter.selectAgentForQuery(command) == AgentRole.WEB_SEARCH
-            // Use the Web AI bridge for web answers and image prompts only.
+            // Use the Web AI bridge for web answers only. Image prompts go through generateImageBitmap,
+            // which uses Web AI when enabled and falls back to Gemini.
             // App commands stay on the local agent and tools.
-            val wantsWebAi = searchIntent || RichMediaHelper.isImageGenerationPrompt(command)
+            val wantsWebAi = searchIntent && !RichMediaHelper.isImageGenerationPrompt(command)
             if (!stealth && webCfg.enabled && wantsWebAi && !RichMediaHelper.isVideoGenerationPrompt(command)) {
                 if (!LlmClient.isOnline(this@MainActivity)) {
                     val cached = SearchCache.find(this@MainActivity, command)
@@ -1753,6 +1762,12 @@ private fun ChatBubbleRow(
     secondaryColor: Color,
     onOpenLink: (WebLinkCard) -> Unit
 ) {
+    val ctx = LocalContext.current
+    fun copyText() {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Maple reply", item.text))
+        Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (item.isUser) Arrangement.End else Arrangement.Start
@@ -1769,11 +1784,29 @@ private fun ChatBubbleRow(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = item.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                SelectionContainer {
+                    Text(
+                        text = item.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (!item.isUser && item.text.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Text(
+                            text = "Copy",
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { copyText() }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = primaryColor
+                        )
+                    }
+                }
                 val bubbleImages = listOfNotNull(item.imageBitmap) + item.extraImages
                 bubbleImages.forEach { bmp ->
                     Image(
@@ -2105,6 +2138,22 @@ private fun ControlsDialog(
 @Composable
 fun WebAiBrowserDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val dialogView = LocalView.current
+    DisposableEffect(Unit) {
+        var parent = dialogView.parent
+        while (parent != null) {
+            if (parent is DialogWindowProvider) {
+                parent.window.setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+                )
+                parent.window.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+                break
+            }
+            parent = parent.parent
+        }
+        onDispose {}
+    }
     val initial = remember { WebAiBridge.loadConfig(ctx) }
     var enabled by remember { mutableStateOf(initial.enabled) }
     var siteUrl by remember { mutableStateOf(initial.siteUrl) }
@@ -2150,6 +2199,14 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
                         val wv = WebAiBridge.getOrCreateWebView(c)
                         WebAiBridge.prepareForDialog(c, wv)
                         WebAiBridge.restoreWebViewForDialog(wv)
+                        wv.setOnTouchListener { v, _ ->
+                            v.requestFocus()
+                            v.postDelayed({
+                                val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                            }, 120L)
+                            false
+                        }
                         wv
                     },
                     modifier = Modifier

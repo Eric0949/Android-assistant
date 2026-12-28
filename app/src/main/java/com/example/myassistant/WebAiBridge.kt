@@ -462,7 +462,9 @@ object WebAiBridge {
         wv.alpha = 1f
         wv.isClickable = true
         wv.isFocusable = true
+        wv.isFocusableInTouchMode = true
         wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        wv.requestFocus()
     }
 
     // Remove the WebView from any window before the settings dialog shows it.
@@ -1193,7 +1195,8 @@ object WebAiBridge {
         try {
             evalJs(wv, startMediaCollectJs())
             var raw = ""
-            for (i in 0 until 25) {
+            val maxTicks = if (waitForMedia) 100 else 25
+            for (i in 0 until maxTicks) {
                 delay(250L)
                 val res = evalJs(wv, "window.__mapleMediaResult || ''")
                 if (res.ok && res.value.isNotBlank() && res.value != "null") {
@@ -1206,7 +1209,7 @@ object WebAiBridge {
                     }
                     if (parsed != null && parsed.length() > 0) break
                     // A generated image can render after the text. Ask the page again.
-                    if (i == 5 || i == 12 || i == 19) {
+                    if (i == 5 || i == 12 || i == 19 || i == 30 || i == 45 || i == 60 || i == 80) {
                         evalJs(wv, startMediaCollectJs())
                     }
                 }
