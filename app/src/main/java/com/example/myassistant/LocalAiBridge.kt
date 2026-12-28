@@ -103,6 +103,12 @@ object LocalAiBridge {
             }
         }
 
+        // 2b. Fast path: exact reply cache hit avoids the Web AI bridge round trip.
+        val cachedExact = WebAiBridge.lookupCachedReplyExact(context, clean)
+        if (cachedExact.isNotBlank()) {
+            return AskResult(true, cachedExact, fromCache = true, source = "cache")
+        }
+
         // 3. Primary online zero-token brain: Web AI bridge with full context.
         if (online && WebAiBridge.loadConfig(context).enabled) {
             onStatusUpdate("Searching web...")

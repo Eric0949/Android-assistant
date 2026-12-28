@@ -246,6 +246,30 @@ object WebAiBridge {
         return best
     }
 
+    // Exact-match cache lookup: only returns a reply when a cached query is identical
+    // (case-insensitive) to the new query. This keeps answers accurate while
+    // making repeated questions instant.
+    @Synchronized
+    fun lookupCachedReplyExact(context: Context, query: String): String {
+        val clean = query.trim()
+        if (clean.length < 2) return ""
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val arr = try {
+            JSONArray(prefs.getString(KEY_REPLY_CACHE, "[]").orEmpty())
+        } catch (ignored: Exception) {
+            return ""
+        }
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val cq = obj.optString("q").trim()
+            val cr = obj.optString("r")
+            if (cq.equals(clean, ignoreCase = true) && cr.isNotBlank()) {
+                return cr
+            }
+        }
+        return ""
+    }
+
     @Synchronized
     fun clearReplyCache(context: Context) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -1017,7 +1041,7 @@ object WebAiBridge {
             if (lastLoadError.isNotBlank()) {
                 return WebAiResult(false, "Page load failed: $lastLoadError")
             }
-            delay(500L)
+            delay(250L)
             loadWaited++
         }
         if (lastLoadError.isNotBlank()) {
@@ -1084,7 +1108,7 @@ object WebAiBridge {
                 submitted = true
                 break
             }
-            delay(500L)
+            delay(250L)
         }
         if (!submitted) {
             return WebAiResult(false, "Could not find a visible chat input on ${cfg.siteUrl}. Open Settings > Web AI URL Bridge and sign in first.")
@@ -1111,7 +1135,7 @@ object WebAiBridge {
             return WebAiResult(true, finalAnswer, images, videos)
         }
         repeat(160) {
-            delay(350L)
+            delay(200L)
             ticksSinceSend++
             if (lastLoadError.isNotBlank()) {
                 return WebAiResult(false, "Page load failed: $lastLoadError")
@@ -1170,7 +1194,7 @@ object WebAiBridge {
             evalJs(wv, startMediaCollectJs())
             var raw = ""
             for (i in 0 until 25) {
-                delay(400L)
+                delay(250L)
                 val res = evalJs(wv, "window.__mapleMediaResult || ''")
                 if (res.ok && res.value.isNotBlank() && res.value != "null") {
                     raw = res.value
