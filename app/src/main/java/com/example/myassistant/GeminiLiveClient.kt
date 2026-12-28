@@ -33,14 +33,14 @@ class GeminiLiveClient(
     private val onInterrupted: () -> Unit = {}
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-4-live"
+        const val DEFAULT_LIVE_MODEL = "models/gemini-3.8-live"
         // Turn detection (server-side VAD) tuning constants.
         const val VAD_START_SENSITIVITY = "START_SENSITIVITY_HIGH"
         const val VAD_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
         const val VAD_PREFIX_PADDING_MS = 100
         const val VAD_SILENCE_DURATION_MS = 300
-        const val FALLBACK_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
-        const val PRODUCTION_LIVE_MODEL = "models/gemini-live-1"
+        const val FALLBACK_LIVE_MODEL = "models/gemini-4-live"
+        const val THINKING_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
         const val LEGACY_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         private const val THINKING_LEVEL = "LOW"
         private val API_HOST = "generativelanguage" + ".googleapis.com"
@@ -169,7 +169,7 @@ class GeminiLiveClient(
         if (connected || apiKey.isBlank()) return
         stealthTurn = stealth || ConversationManager.isStealthModeOn(context)
         scope.launch {
-            val candidates = listOf(modelId, FALLBACK_LIVE_MODEL, PRODUCTION_LIVE_MODEL, LEGACY_LIVE_MODEL)
+            val candidates = listOf(modelId, FALLBACK_LIVE_MODEL, THINKING_LIVE_MODEL, LEGACY_LIVE_MODEL)
                 .map { raw ->
                     val m = raw.trim()
                     if (m.startsWith("models/")) m else "models/$m"
