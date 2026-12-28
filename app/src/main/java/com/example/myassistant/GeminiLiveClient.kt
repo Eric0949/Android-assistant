@@ -33,7 +33,7 @@ class GeminiLiveClient(
     private val onInterrupted: () -> Unit = {}
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        const val DEFAULT_LIVE_MODEL = "models/gemini-4-live"
         // Turn detection (server-side VAD) tuning constants.
         const val VAD_START_SENSITIVITY = "START_SENSITIVITY_HIGH"
         const val VAD_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
