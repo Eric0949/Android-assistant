@@ -3032,17 +3032,20 @@ class FloatingAssistantService : Service() {
         // Normal mode: once active, no wake word is required for follow-ups.
         // Stealth mode: every command must start with the wake word.
         if (continuousConversation) {
-            if (ConversationManager.isStealthModeOn(this) &&
-                !ConversationManager.hasLeadingWakeWord(first, wake)
-            ) {
-                listenForWakeWord()
-                return
+            // In stealth mode any candidate can hold the wake word, not only the first one.
+            val spoken = if (ConversationManager.isStealthModeOn(this)) {
+                matchesWakeWordAccurate(candidates, wake) ?: run {
+                    listenForWakeWord()
+                    return
+                }
+            } else {
+                first
             }
             playWakeChime()
             serviceScope.launch {
                 val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                     this@FloatingAssistantService,
-                    spokenTranscript = first
+                    spokenTranscript = spoken
                 )
                 if (!isOwner) {
                     if (!VoiceProfileManager.isRejectionOnCooldown()) {
@@ -3053,17 +3056,17 @@ class FloatingAssistantService : Service() {
                     mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                     return@launch
                 }
-                val contModeCmd = detectVoiceModeCommand(first)
+                val contModeCmd = detectVoiceModeCommand(spoken)
                 if (contModeCmd != null) {
                     applyVoiceModeCommand(contModeCmd, fromWake = true)
                     return@launch
                 }
-                if (applyWaveVoiceCommand(first)) return@launch
-                val cleaned = ConversationManager.stripLeadingWakeWord(first, wake)
-                    ?: ConversationManager.stripWakeWord(first, wake).ifBlank { first }
-                val stealth = applyStealthCommand(first, wake)
-                val prompt = if (stealth || ConversationManager.isStealthOffCommand(first, wake)) {
-                    ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned }
+                if (applyWaveVoiceCommand(spoken)) return@launch
+                val cleaned = ConversationManager.stripLeadingWakeWord(spoken, wake)
+                    ?: ConversationManager.stripWakeWord(spoken, wake).ifBlank { spoken }
+                val stealth = applyStealthCommand(spoken, wake)
+                val prompt = if (stealth || ConversationManager.isStealthOffCommand(spoken, wake)) {
+                    ConversationManager.stripStealthKeyword(spoken, wake).ifBlank { cleaned }
                 } else cleaned
                 if (tryFastPathOrDebate(prompt, stealth)) return@launch
                 startLiveSession(prompt, stealth)

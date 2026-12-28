@@ -137,6 +137,8 @@ class GeminiLiveClient(
     private var toolRunning = false
     private val replyBuffer = StringBuilder()
     private val replyLock = Any()
+    private val inputTextBuffer = StringBuilder()
+    private var inputDecideJob: Job? = null
     private val writeLock = Any()
     private val turnLock = Any()
     private val random = SecureRandom()
@@ -267,6 +269,9 @@ class GeminiLiveClient(
                 pendingAudio.reset()
                 pendingText.setLength(0)
                 pendingToolCalls.clear()
+                inputDecideJob?.cancel()
+                inputDecideJob = null
+                inputTextBuffer.setLength(0)
                 turnDecided = false
                 turnOwnerRejected = false
                 ownerCheckInFlight = false
@@ -313,7 +318,13 @@ class GeminiLiveClient(
             Autopilot.startTask()
             synchronized(turnLock) { turnDecided = true }
             if (pendingInitialStealth) {
-                sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $prompt")
+                val wakeWord = ConversationManager.getWakeWord(context)
+                sendClientText(
+                    "Stealth command. The wake word check already passed. " +
+                        "Treat this as a spoken command from the user that starts with \"$wakeWord\". " +
+                        "Execute it now with tools. Do not ask for confirmation. Do not speak, narrate, or write any reply. " +
+                        "Command: $wakeWord $prompt"
+                )
             } else {
                 sendClientText(prompt)
             }
@@ -340,6 +351,9 @@ class GeminiLiveClient(
             pendingAudio.reset()
             pendingText.setLength(0)
             pendingToolCalls.clear()
+            inputDecideJob?.cancel()
+            inputDecideJob = null
+            inputTextBuffer.setLength(0)
             turnDecided = false
             turnOwnerRejected = false
             ownerCheckInFlight = false
@@ -630,6 +644,7 @@ class GeminiLiveClient(
             "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth mode activate\", \"go into stealth mode\", or \"$wakeWord stealth open YouTube\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "The wake-word rule applies ONLY while stealth mode is ON. In normal mode and in autopilot mode, the wake word is never needed: answer any speech and never wait for or ask for the wake word. " +
             "While stealth mode is ON, only execute a spoken command when the command starts with the wake word \"$wakeWord\" (for example \"$wakeWord open Google Maps\"). Ignore speech that does not start with \"$wakeWord\". " +
+            "When a message starts with \"Stealth command\", the wake word check already passed. Execute that command at once with tools and stay silent. " +
             "Stealth mode STAYS ON for later turns until the user says \"cancel stealth mode\", \"stealth off\", or \"$wakeWord stealth mode off\". After that, confirm with one short spoken sentence and continue normally. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
             "You are the coordinator of Maple multi-agent team: Navigation Agent (maps and routes), Shopping Agent (prices and Shopee/Lazada), Web Search Agent (web facts and news), Creative Agent (images and videos), Media Control Agent (music, Netflix, YouTube, volume), Messaging Agent, and System Agent. " +
@@ -728,6 +743,9 @@ class GeminiLiveClient(
                 pendingAudio.reset()
                 pendingText.setLength(0)
                 pendingToolCalls.clear()
+                inputDecideJob?.cancel()
+                inputDecideJob = null
+                inputTextBuffer.setLength(0)
             }
             pauseFramesForAudio = false
             try { onInterrupted() } catch (ignored: Exception) {}
@@ -744,6 +762,16 @@ class GeminiLiveClient(
                     if (handleCancelSpeech(transcript)) return
                     // Ignore extra speech while a tool is running, so a long search does not get cut off.
                     if (toolRunning) return@let
+                    // In stealth mode the wake word can be split across transcript chunks.
+                    // Wait for a short settle before the turn decision so no tool call is lost.
+                    if (stealthTurn || ConversationManager.isStealthModeOn(context)) {
+                        val combined = synchronized(turnLock) {
+                            inputTextBuffer.append(transcript)
+                            inputTextBuffer.toString().trim()
+                        }
+                        scheduleStealthTurnDecision()
+                        return@let
+                    }
                     val alreadyDecided = synchronized(turnLock) { turnDecided }
                     if (!alreadyDecided) {
                         val wake = ConversationManager.getWakeWord(context)
@@ -912,6 +940,9 @@ class GeminiLiveClient(
             pendingAudio.reset()
             pendingText.setLength(0)
             pendingToolCalls.clear()
+            inputDecideJob?.cancel()
+            inputDecideJob = null
+            inputTextBuffer.setLength(0)
             turnDecided = false
             turnOwnerRejected = false
             ownerCheckInFlight = false
@@ -959,6 +990,9 @@ class GeminiLiveClient(
             } else {
                 turnOwnerRejected = !ownerOk
                 turnDecided = true
+                inputDecideJob?.cancel()
+                inputDecideJob = null
+                inputTextBuffer.setLength(0)
                 if (ownerOk) {
                     callsToRun = ArrayList(pendingToolCalls)
                 }
@@ -995,6 +1029,60 @@ class GeminiLiveClient(
         onTranscript(transcript)
         if (!stealthTurn) Autopilot.startTask()
         for (calls in callsToRun) executeToolCalls(calls)
+    }
+
+    private fun scheduleStealthTurnDecision() {
+        inputDecideJob?.cancel()
+        inputDecideJob = scope.launch {
+            delay(400L)
+            val transcript = synchronized(turnLock) { inputTextBuffer.toString().trim() }
+            if (transcript.isEmpty()) return@launch
+            if (synchronized(turnLock) { turnDecided }) return@launch
+            val wake = ConversationManager.getWakeWord(context)
+            if (ConversationManager.isStealthOffCommand(transcript, wake)) {
+                stealthTurn = false
+                ConversationManager.setStealthMode(context, false)
+            } else if (ConversationManager.isStealthCommand(transcript, wake)) {
+                stealthTurn = true
+                ConversationManager.setStealthMode(context, true)
+            } else {
+                stealthTurn = ConversationManager.isStealthModeOn(context)
+            }
+            var startCheck = false
+            val gen = synchronized(turnLock) {
+                if (!ownerCheckInFlight && !turnDecided) {
+                    ownerCheckInFlight = true
+                    startCheck = true
+                }
+                turnGeneration
+            }
+            if (!startCheck) return@launch
+            val stealthAllowed = ConversationManager.isStealthCommand(transcript, wake) ||
+                ConversationManager.isStealthOffCommand(transcript, wake)
+            val wakeOk = !stealthTurn || stealthAllowed ||
+                ConversationManager.hasLeadingWakeWord(transcript, wake)
+            if (!wakeOk) {
+                // The wake word is not in the transcript yet. Wait for more speech.
+                synchronized(turnLock) { ownerCheckInFlight = false }
+                return@launch
+            }
+            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+                val pcm = takeTurnPcm()
+                val result = if (pcm.isNotEmpty()) {
+                    VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
+                } else {
+                    null
+                }
+                finishTurnDecision(
+                    transcript,
+                    result?.verified == true,
+                    gen,
+                    result != null && VoiceProfileManager.isSpeakerMismatch(result)
+                )
+            } else {
+                finishTurnDecision(transcript, true, gen)
+            }
+        }
     }
 
     private fun handleCancelSpeech(transcript: String): Boolean {
