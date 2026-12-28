@@ -584,9 +584,9 @@ class GeminiLiveClient(
             ""
         }
         val replyRule = if (autoReplyOn) {
-            "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, Maple will return a draft and require voice confirmation - read the draft aloud and only call send_chat_reply again with user_confirmed set to true after the user says yes. "
+            "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, Maple will return a draft and require voice confirmation - read the draft aloud and only call send_chat_reply again with user_confirmed set to true after the user says yes or allow (for example \"yes\", \"send it\", \"I allow it\"). Once the user allows it, never ask again; call send_chat_reply with user_confirmed=true right away. "
         } else {
-            "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user explicitly confirms by voice. "
+            "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user says yes or allow (for example \"yes\", \"send it\", \"I allow it\"). Once the user allows it, never ask again; call send_chat_reply with user_confirmed=true right away. "
         }
         val autopilotRule = if (Autopilot.isEnabled(context)) {
             "Autopilot mode is ON and stealth mode is OFF. The wake word \"$wakeWord\" is NOT needed and must never be asked for. " +
