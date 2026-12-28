@@ -73,6 +73,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -209,6 +210,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var avatarStyle by mutableStateOf(MapleAvatarStyle.HOLO)
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
+    private var waveConfig by mutableStateOf(HudConfig())
+    private var showWaveDialog by mutableStateOf(false)
     private var liveScreenObserve by mutableStateOf(true)
     private var hideCommandPrompt by mutableStateOf(true)
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
@@ -290,6 +293,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         avatarStyle = MaplePersonaStore.getAvatar(this)
         voiceStyle = MaplePersonaStore.getVoice(this)
         liveHudStyle = MaplePersonaStore.getLiveHud(this)
+        waveConfig = HudVisualizer.config(this)
         liveScreenObserve = MaplePersonaStore.isLiveObserveEnabled(this)
         hideCommandPrompt = MaplePersonaStore.isCommandPromptHidden(this)
         installedAppsList = AppIntents.listInstalledApps(this)
@@ -692,6 +696,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             },
                             onOpenPersona = { showControlsSheet = false; showPersonaDialog = true },
                             onOpenHudCustom = { showControlsSheet = false; showHudCustomDialog = true },
+                            onOpenWaveCustom = {
+                                waveConfig = HudVisualizer.config(this@MainActivity)
+                                showControlsSheet = false
+                                showWaveDialog = true
+                            },
                             onOpenWebAi = { showControlsSheet = false; showWebAiDialog = true },
                             onOpenUiAgent = { showControlsSheet = false; showUiAgentDialog = true },
                             onOpenApi = { showControlsSheet = false; showApiDialog = true },
@@ -795,6 +804,17 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 ModeLookStore.setNormalMark(this@MainActivity, it)
                             },
                             onDismiss = { showHudCustomDialog = false }
+                        )
+                    }
+                    if (showWaveDialog) {
+                        WaveCustomizeDialog(
+                            config = waveConfig,
+                            onChange = { updated ->
+                                waveConfig = updated
+                                HudVisualizer.updateConfig(this@MainActivity, updated)
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onDismiss = { showWaveDialog = false }
                         )
                     }
                     if (showWebAiDialog) WebAiBrowserDialog { showWebAiDialog = false }
@@ -1737,6 +1757,91 @@ private fun HudCustomizeDialog(
 }
 
 @Composable
+private fun WaveCustomizeDialog(
+    config: HudConfig,
+    onChange: (HudConfig) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Voice Waves") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Wave Style", style = MaterialTheme.typography.titleSmall)
+                WaveStyle.entries.forEach { style ->
+                    OutlinedButton(
+                        onClick = { onChange(config.copy(waveStyle = style)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (style == config.waveStyle) "${style.label} (Active)" else style.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Color Theme", style = MaterialTheme.typography.titleSmall)
+                WaveColorTheme.entries.forEach { theme ->
+                    OutlinedButton(
+                        onClick = { onChange(config.copy(theme = theme)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (theme == config.theme) "${theme.label} (Active)" else theme.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Scale: ${String.format(Locale.US, "%.2f", config.scale)}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.scale,
+                    valueRange = HudVisualizer.SCALE_MIN..HudVisualizer.SCALE_MAX,
+                    onValueChange = { onChange(config.copy(scale = it)) }
+                )
+                Text("Glow: ${String.format(Locale.US, "%.2f", config.glowIntensity)}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.glowIntensity,
+                    valueRange = HudVisualizer.GLOW_MIN..HudVisualizer.GLOW_MAX,
+                    onValueChange = { onChange(config.copy(glowIntensity = it)) }
+                )
+                Text("Sensitivity: ${String.format(Locale.US, "%.2f", config.sensitivity)}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.sensitivity,
+                    valueRange = HudVisualizer.SENSITIVITY_MIN..HudVisualizer.SENSITIVITY_MAX,
+                    onValueChange = { onChange(config.copy(sensitivity = it)) }
+                )
+                Text("Backdrop: ${config.backdropAlpha}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.backdropAlpha.toFloat(),
+                    valueRange = HudVisualizer.BACKDROP_MIN.toFloat()..HudVisualizer.BACKDROP_MAX.toFloat(),
+                    onValueChange = { onChange(config.copy(backdropAlpha = it.toInt())) }
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = { onChange(config.copy(waveOnlyMode = !config.waveOnlyMode)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.waveOnlyMode) "Wave Only Mode: ON" else "Wave Only Mode: OFF") }
+                OutlinedButton(
+                    onClick = { onChange(config.copy(overlayWaveOnAvatar = !config.overlayWaveOnAvatar)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.overlayWaveOnAvatar) "Overlay Wave on Avatar: ON" else "Overlay Wave on Avatar: OFF") }
+                OutlinedButton(
+                    onClick = { onChange(config.copy(showStatusLabel = !config.showStatusLabel)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.showStatusLabel) "Show Status Label: ON" else "Show Status Label: OFF") }
+                OutlinedButton(
+                    onClick = { onChange(config.copy(bubbleWaveEnabled = !config.bubbleWaveEnabled)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.bubbleWaveEnabled) "Bubble Wave: ON" else "Bubble Wave: OFF") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
 private fun StarterChip(text: String, accentColor: Color, onClick: (String) -> Unit) {
     Surface(
         modifier = Modifier
@@ -2045,6 +2150,7 @@ private fun ControlsDialog(
     onCycleLocale: () -> Unit,
     onOpenPersona: () -> Unit,
     onOpenHudCustom: () -> Unit,
+    onOpenWaveCustom: () -> Unit,
     onOpenWebAi: () -> Unit,
     onOpenUiAgent: () -> Unit,
     onOpenApi: () -> Unit,
@@ -2079,6 +2185,9 @@ private fun ControlsDialog(
                 }
                 OutlinedButton(onClick = onOpenHudCustom, modifier = Modifier.fillMaxWidth()) {
                     Text("HUD Theme & Style ($hudPalette / $hudDisplay)")
+                }
+                OutlinedButton(onClick = onOpenWaveCustom, modifier = Modifier.fillMaxWidth()) {
+                    Text("Voice Waves (Mode-Synced)")
                 }
                 OutlinedButton(onClick = onEnrollVoice, modifier = Modifier.fillMaxWidth()) {
                     Text(

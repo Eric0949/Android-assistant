@@ -104,6 +104,12 @@ class FloatingAssistantService : Service() {
         // safety analyzer in the background, saves the finding to the safety log, and speaks
         // only Severity + Finding + Corrective Action. Calls are throttled for thermal and RAM safety.
         const val ACTION_FIELD_SNAP_ANALYZE = "com.example.myassistant.FIELD_SNAP_ANALYZE"
+        // Mode-synced voice waves: toggle wave HUD, set wave style, set wave theme.
+        const val ACTION_TOGGLE_WAVE_HUD = "com.example.myassistant.TOGGLE_WAVE_HUD"
+        const val ACTION_SET_WAVE_STYLE = "com.example.myassistant.SET_WAVE_STYLE"
+        const val ACTION_SET_HUD_THEME = "com.example.myassistant.SET_HUD_THEME"
+        const val EXTRA_WAVE_STYLE = "wave_style"
+        const val EXTRA_HUD_THEME = "hud_theme"
         const val EXTRA_PHOTO_URI = "photo_uri"
         const val EXTRA_PHOTO_PATH = "photo_path"
         const val EXTRA_PHOTO_QUESTION = "photo_question"
@@ -169,6 +175,11 @@ class FloatingAssistantService : Service() {
             MapleHudModeStore.setActive(app, MapleHudMode.STANDARD)
             activeInstance?.mainHandler?.post { activeInstance?.handleAutopilotDisabled() }
         }
+
+        // Repaint the overlay after wave settings change in the app UI.
+        fun refreshWaveHudView() {
+            activeInstance?.mainHandler?.post { activeInstance?.hudOverlayView?.refreshVisualConfig() }
+        }
     }
 
     private enum class HudMode { HIDDEN, LISTENING, THINKING, RESPONDING, STEALTH, SILENT }
@@ -212,6 +223,7 @@ class FloatingAssistantService : Service() {
         private var silentLook = false
         private var autopilotLook = false
         private var ghostLabel = ""
+        private var hudConfig = HudVisualizer.config(context)
         private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
             typeface = Typeface.DEFAULT_BOLD
@@ -263,6 +275,7 @@ class FloatingAssistantService : Service() {
             compactMode = compact
             liveHudStyle = MaplePersonaStore.getLiveHud(context)
             hudAvatarStyle = MaplePersonaStore.getAvatar(context)
+            hudConfig = HudVisualizer.config(context)
             ModeLookStore.load(context)
             visibility = if (newMode == HudMode.HIDDEN) View.GONE else View.VISIBLE
             invalidate()
@@ -270,6 +283,12 @@ class FloatingAssistantService : Service() {
 
         fun setAudioLevel(level: Float) {
             liveAudioLevel = level.coerceIn(0f, 1f)
+        }
+
+        // Reload wave settings after a voice command or side-channel intent.
+        fun refreshVisualConfig() {
+            hudConfig = HudVisualizer.config(context)
+            invalidate()
         }
 
         // Ghost Bubble badge: a tiny one-word halo label (TRANSLATE / SAVE / SET / COMPARE).
@@ -508,10 +527,28 @@ class FloatingAssistantService : Service() {
             val responding = mode == HudMode.RESPONDING
             val thinking = mode == HudMode.THINKING
             val cx = width / 2f
+            val lookMode = AIAvatar.hudMode
+            val cfg = hudConfig
             if (compactMode) {
                 val cy = height / 2f
                 val bubbleRadius = minOf(width, height) * (0.38f + if (responding) smoothedAudioLevel * 0.08f else 0f)
-                drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
+                val showWave = cfg.bubbleWaveEnabled || cfg.waveOnlyMode
+                val drawAvatar = !cfg.waveOnlyMode && (!showWave || cfg.overlayWaveOnAvatar)
+                if (showWave && drawAvatar) {
+                    // Wave behind the 3D Data Mesh / avatar.
+                    HudVisualizer.drawWave(
+                        canvas, cx, cy, bubbleRadius * 0.96f, lookMode, cfg,
+                        smoothedAudioLevel, pulsePhase, responding, thinking
+                    )
+                    drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
+                } else if (showWave) {
+                    HudVisualizer.drawWave(
+                        canvas, cx, cy, bubbleRadius, lookMode, cfg,
+                        smoothedAudioLevel, pulsePhase, responding, thinking
+                    )
+                } else {
+                    drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
+                }
                 // Amber pulse when an incoming chat sounds tense or frustrated.
                 if (EmotionalResonance.isAmberPulsing()) {
                     val amberPulse = 0.5f + 0.5f * Math.sin(pulsePhase.toDouble() * 2.2).toFloat()
@@ -521,7 +558,7 @@ class FloatingAssistantService : Service() {
                     ovalRect.set(cx - rr, cy - rr, cx + rr, cy + rr)
                     canvas.drawArc(ovalRect, ringAngle * 2f, 240f, false, arcPaint)
                 }
-                if (ghostLabel.isNotEmpty()) drawGhostBadge(canvas, cx, cy, bubbleRadius)
+                if (ghostLabel.isNotEmpty() && !stealthLook) drawGhostBadge(canvas, cx, cy, bubbleRadius)
                 ringAngle = (ringAngle + if (responding) 7f else if (thinking) 5.2f else 3.5f) % 360f
                 pulsePhase += when {
                     responding -> 0.14f + smoothedAudioLevel * 0.08f
@@ -531,10 +568,35 @@ class FloatingAssistantService : Service() {
                 postInvalidateOnAnimation()
                 return
             }
-            val cy = height * 0.30f
+            // Full-screen Live HUD: backdrop, mode wave, optional avatar, and status label.
+            HudVisualizer.drawBackdrop(canvas, width.toFloat(), height.toFloat(), cfg)
+            val cy = height * 0.36f
             val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * 0.05f
-            val baseRadius = minOf(width, height) * 0.17f * (breathe + smoothedAudioLevel * 0.10f)
-            drawLiveHud(canvas, cx, cy, baseRadius * 1.8f, responding, thinking)
+            val baseRadius = minOf(width, height) * 0.20f * (breathe + smoothedAudioLevel * 0.10f) * cfg.scale
+            if (cfg.waveOnlyMode) {
+                HudVisualizer.drawWave(
+                    canvas, cx, cy, baseRadius, lookMode, cfg,
+                    smoothedAudioLevel, pulsePhase, responding, thinking
+                )
+            } else if (cfg.overlayWaveOnAvatar) {
+                HudVisualizer.drawWave(
+                    canvas, cx, cy, baseRadius * 1.2f, lookMode, cfg,
+                    smoothedAudioLevel, pulsePhase, responding, thinking
+                )
+                drawLiveHud(canvas, cx, cy, baseRadius, responding, thinking)
+            } else {
+                drawLiveHud(canvas, cx, cy, baseRadius, responding, thinking)
+                HudVisualizer.drawWave(
+                    canvas, cx, cy + baseRadius * 1.35f, baseRadius * 0.85f, lookMode, cfg,
+                    smoothedAudioLevel, pulsePhase, responding, thinking
+                )
+            }
+            val stateText = when {
+                responding -> "RESPONDING"
+                thinking -> "THINKING"
+                else -> "LISTENING"
+            }
+            HudVisualizer.drawStatusLabel(canvas, cx, height.toFloat(), lookMode, cfg, stateText)
             ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
             pulsePhase += when {
                 responding -> 0.15f
@@ -1340,6 +1402,33 @@ class FloatingAssistantService : Service() {
                     exitSleepMode(startLiveNow = true)
                 }
             }
+            ACTION_TOGGLE_WAVE_HUD -> {
+                val nextWaveOnly = !HudVisualizer.config(this).waveOnlyMode
+                HudVisualizer.setWaveOnlyMode(this, nextWaveOnly)
+                HudVisualizer.setBubbleWaveEnabled(this, true)
+                refreshWaveHud()
+                Toast.makeText(
+                    this,
+                    if (nextWaveOnly) "Wave HUD ON" else "Avatar HUD ON",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return START_STICKY
+            }
+            ACTION_SET_WAVE_STYLE -> {
+                val style = WaveStyle.from(intent.getStringExtra(EXTRA_WAVE_STYLE))
+                HudVisualizer.setWaveStyle(this, style)
+                HudVisualizer.setBubbleWaveEnabled(this, true)
+                refreshWaveHud()
+                Toast.makeText(this, "Wave style: ${style.label}", Toast.LENGTH_SHORT).show()
+                return START_STICKY
+            }
+            ACTION_SET_HUD_THEME -> {
+                val theme = WaveColorTheme.from(intent.getStringExtra(EXTRA_HUD_THEME))
+                HudVisualizer.setTheme(this, theme)
+                refreshWaveHud()
+                Toast.makeText(this, "Wave theme: ${theme.label}", Toast.LENGTH_SHORT).show()
+                return START_STICKY
+            }
             ACTION_INCOMING_MESSAGE -> {
                 if (MaplePower.isStopped(this)) return START_NOT_STICKY
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty().trim()
@@ -2133,6 +2222,63 @@ class FloatingAssistantService : Service() {
         applyVoiceModeCommand(cmd, fromWake = false)
     }
 
+    // Mode-synced voice wave commands (wake-word gated at each call site).
+    private fun applyWaveVoiceCommand(raw: String, speak: Boolean = true): Boolean {
+        val phrase = normalizeVoicePhrase(raw)
+        if (phrase.isEmpty()) return false
+        if (phrase in setOf("voice wave mode", "wave mode", "wave hud", "voice wave", "waveform")) {
+            HudVisualizer.setBubbleWaveEnabled(this, true)
+            HudVisualizer.setWaveOnlyMode(this, true)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("Voice wave mode.", this)
+            return true
+        }
+        if (phrase in setOf("avatar mode", "avatar hud", "show avatar", "back to avatar")) {
+            HudVisualizer.setWaveOnlyMode(this, false)
+            HudVisualizer.setBubbleWaveEnabled(this, false)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("Avatar mode.", this)
+            return true
+        }
+        val style = when (phrase) {
+            "sine wave", "ribbon sine", "ribbon sine wave", "sine" -> WaveStyle.RIBBON_SINE
+            "bars wave", "bar wave", "spectrum bars", "bars", "spectrum" -> WaveStyle.SPECTRUM_BARS
+            "breath wave", "breath horizon", "breath line", "breath" -> WaveStyle.BREATH_LINE
+            "radar wave", "pilot radar", "pilot radar eq", "radar" -> WaveStyle.RADAR_EQ
+            "pulse wave", "heartbeat wave", "heartbeat ecg", "heartbeat", "pulse", "ecg" -> WaveStyle.HEARTBEAT_ECG
+            "auto wave", "auto mode wave", "auto wave mode", "auto wave style" -> WaveStyle.AUTO_MODE
+            else -> null
+        }
+        if (style != null) {
+            HudVisualizer.setWaveStyle(this, style)
+            HudVisualizer.setBubbleWaveEnabled(this, true)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("${style.label} on.", this)
+            return true
+        }
+        val theme = when (phrase) {
+            "cyan theme", "cyan wave", "electric cyan" -> WaveColorTheme.ELECTRIC_CYAN
+            "emerald theme", "green theme", "emerald wave" -> WaveColorTheme.NEON_EMERALD
+            "gold theme", "amber theme", "gold wave" -> WaveColorTheme.SOLAR_GOLD
+            "violet theme", "purple theme", "violet wave" -> WaveColorTheme.CYBER_VIOLET
+            "red theme", "crimson theme", "crimson pulse" -> WaveColorTheme.CRIMSON_PULSE
+            "white theme", "ice theme", "ice white" -> WaveColorTheme.ICE_WHITE
+            "auto theme", "auto color", "auto wave theme" -> WaveColorTheme.AUTO_MODE
+            else -> null
+        }
+        if (theme != null) {
+            HudVisualizer.setTheme(this, theme)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("${theme.label} theme on.", this)
+            return true
+        }
+        return false
+    }
+
+    private fun refreshWaveHud() {
+        mainHandler.post { hudOverlayView?.refreshVisualConfig() }
+    }
+
     // --- Next-Gen Maple: Dual-Brain, Shadow Mode, Emotional Resonance, Ghost Bubble, Auto-Mode ---
 
     // Reflex Brain runs on-device before the Deep Brain wakes. Shadow Mode runs first.
@@ -2271,6 +2417,9 @@ class FloatingAssistantService : Service() {
         if (modeCmd != null) {
             mainHandler.post { applyVoiceModeCommand(modeCmd, fromWake = false) }
             return "Mode set: $step."
+        }
+        if (applyWaveVoiceCommand(step, speak = false)) {
+            return "Wave updated: $step."
         }
         val local = DualBrainRouter.tryReflex(this, step)
         if (local != null) return local
@@ -2850,6 +2999,7 @@ class FloatingAssistantService : Service() {
                     applyVoiceModeCommand(standbyModeCmd, fromWake = true)
                     return@launch
                 }
+                if (applyWaveVoiceCommand(wakeHit)) return@launch
                 val remainder = ConversationManager.stripLeadingWakeWord(wakeHit, wake)
                     ?: ConversationManager.stripWakeWord(wakeHit, wake)
                 val stealth = applyStealthCommand(wakeHit, wake)
@@ -2898,6 +3048,7 @@ class FloatingAssistantService : Service() {
                     applyVoiceModeCommand(contModeCmd, fromWake = true)
                     return@launch
                 }
+                if (applyWaveVoiceCommand(first)) return@launch
                 val cleaned = ConversationManager.stripLeadingWakeWord(first, wake)
                     ?: ConversationManager.stripWakeWord(first, wake).ifBlank { first }
                 val stealth = applyStealthCommand(first, wake)
@@ -2935,6 +3086,7 @@ class FloatingAssistantService : Service() {
                 applyVoiceModeCommand(wakeModeCmd, fromWake = true)
                 return@launch
             }
+            if (applyWaveVoiceCommand(matched)) return@launch
             val remainder = ConversationManager.stripLeadingWakeWord(matched, wake)
                 ?: ConversationManager.stripWakeWord(matched, wake)
             val stealth = applyStealthCommand(matched, wake)
@@ -3611,6 +3763,8 @@ class FloatingAssistantService : Service() {
                     }
                     if (detectVoiceModeCommand(text) != null) {
                         handleLiveModeCommand(text)
+                    } else {
+                        applyWaveVoiceCommand(text, speak = false)
                     }
                     maybeNudgeEmotion()
                 }
