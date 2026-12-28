@@ -28,10 +28,16 @@ class GeminiLiveClient(
     private val onStatus: (String) -> Unit,
     private val takeTurnPcm: () -> ByteArray = { ByteArray(0) },
     private val onUserCancel: () -> Unit = {},
-    private val onUserTranscript: (String) -> Unit = {}
+    private val onUserTranscript: (String) -> Unit = {},
+    private val onInterrupted: () -> Unit = {}
 ) {
     companion object {
         const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+        // Turn detection (server-side VAD) tuning constants.
+        const val VAD_START_SENSITIVITY = "START_SENSITIVITY_HIGH"
+        const val VAD_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
+        const val VAD_PREFIX_PADDING_MS = 100
+        const val VAD_SILENCE_DURATION_MS = 300
         const val FALLBACK_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
         private const val THINKING_LEVEL = "LOW"
         private val API_HOST = "generativelanguage" + ".googleapis.com"
@@ -548,8 +554,8 @@ class GeminiLiveClient(
         }
         val echoMemory = EchoMemoryGraph.buildPromptBlock(context)
         val emotionRule = EmotionalResonance.promptDirective() + SpeculativeWarmer.promptPrefix()
-        val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
-            "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+        val sys = "You are Maple, a friendly Android voice assistant. " +
+            "Understand English, Tagalog, and Taglish. Use short, casual spoken replies, one idea at a time. " +
             modeRule + emotionRule + echoMemory +
             "Voice style: ${voice.speakingStyleInstruction} " +
             "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth mode activate\", \"go into stealth mode\", or \"$wakeWord stealth open YouTube\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
@@ -614,6 +620,18 @@ class GeminiLiveClient(
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
             .put("tools", liveTools)
         if (!silentModality) setupJson.put("outputAudioTranscription", JSONObject())
+        // Server-side automatic activity detection (turn detection).
+        setupJson.put(
+            "realtimeInputConfig",
+            JSONObject().put(
+                "automaticActivityDetection",
+                JSONObject()
+                    .put("startOfSpeechSensitivity", VAD_START_SENSITIVITY)
+                    .put("endOfSpeechSensitivity", VAD_END_SENSITIVITY)
+                    .put("prefixPaddingMs", VAD_PREFIX_PADDING_MS)
+                    .put("silenceDurationMs", VAD_SILENCE_DURATION_MS)
+            )
+        )
         return JSONObject().put("setup", setupJson)
     }
 
@@ -630,6 +648,16 @@ class GeminiLiveClient(
             return
         }
         val serverContent = json.optJSONObject("serverContent")
+        if (serverContent?.optBoolean("interrupted", false) == true) {
+            synchronized(replyLock) { replyBuffer.setLength(0) }
+            synchronized(turnLock) {
+                pendingAudio.reset()
+                pendingText.setLength(0)
+                pendingToolCalls.clear()
+            }
+            pauseFramesForAudio = false
+            try { onInterrupted() } catch (ignored: Exception) {}
+        }
         val interactionStatus = json.optString("interactionStatus")
             .ifBlank { serverContent?.optString("interactionStatus").orEmpty() }
             .uppercase()

@@ -125,6 +125,9 @@ class FloatingAssistantService : Service() {
         private const val BUBBLE_EDGE_MARGIN_DP = 8f
         private const val MIC_RATE = 16000
         private const val SPK_RATE = 24000
+        // Stream mic input in small chunks: 20 ms at 16 kHz, 16-bit mono.
+        private const val MIC_CHUNK_MS = 20
+        private const val MIC_CHUNK_BYTES = MIC_RATE * 2 * MIC_CHUNK_MS / 1000
         private const val DOUBLE_PRESS_WINDOW_MS = 420L
         private val MEDIA_FOREGROUND_PACKAGES = setOf(
             "com.facebook.katana", "com.facebook.lite", "com.facebook.orca",
@@ -1020,6 +1023,10 @@ class FloatingAssistantService : Service() {
     private var lastChimeAt = 0L
     @Volatile
     private var bargeSpeechStart = 0L
+    @Volatile
+    private var wasSpeakingForLatency = false
+    @Volatile
+    private var lastSpeechEndedAt = 0L
     @Volatile
     private var lastBargeAt = 0L
     @Volatile
@@ -3475,7 +3482,14 @@ class FloatingAssistantService : Service() {
                 } else {
                     modelSpeaking = true
                     liveClient?.setAudioPriority(true)
-                    lastAudioChunkAt = System.currentTimeMillis()
+                    val now = System.currentTimeMillis()
+                    lastAudioChunkAt = now
+                    // Debug: time from end of user speech to first audio chunk played.
+                    val ended = lastSpeechEndedAt
+                    if (ended > 0L) {
+                        lastSpeechEndedAt = 0L
+                        android.util.Log.d("MapleLatency", "speech-to-first-audio-ms=${now - ended}")
+                    }
                     // Hand audio to the playback thread so the socket read loop never stalls.
                     if (!playbackQueue.offer(pcm)) {
                         playbackQueue.clear()
@@ -3572,6 +3586,9 @@ class FloatingAssistantService : Service() {
             },
             onUserCancel = {
                 mainHandler.post { stopEverything() }
+            },
+            onInterrupted = {
+                mainHandler.post { interruptPlayback() }
             },
             onUserTranscript = { text ->
                 mainHandler.post {
@@ -3786,7 +3803,7 @@ class FloatingAssistantService : Service() {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
-        audioTrack = AudioTrack.Builder()
+        val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -3800,9 +3817,13 @@ class FloatingAssistantService : Service() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minBuf * 2)
+            .setBufferSizeInBytes(minBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        try {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        } catch (ignored: Exception) {
+        }
+        audioTrack = builder.build()
             .apply {
                 MaplePersonaStore.applyVoiceToAudioTrack(this, MaplePersonaStore.getVoice(this@FloatingAssistantService))
                 play()
@@ -3816,7 +3837,7 @@ class FloatingAssistantService : Service() {
         playbackThread = Thread {
             while (playbackGeneration == gen && liveSessionActive) {
                 val pcm = try {
-                    playbackQueue.poll(500L, TimeUnit.MILLISECONDS)
+                    playbackQueue.poll(100L, TimeUnit.MILLISECONDS)
                 } catch (ignored: InterruptedException) {
                     break
                 } ?: continue
@@ -3827,15 +3848,7 @@ class FloatingAssistantService : Service() {
                         audioTrack?.setVolume(0f)
                         continue
                     }
-                    // Jitter pre-buffer: wait up to ~45 ms for the next frame at utterance start.
-                    if (System.currentTimeMillis() - lastAudioWriteAt > 300L) {
-                        val extra = try {
-                            playbackQueue.poll(45L, TimeUnit.MILLISECONDS)
-                        } catch (ignored: InterruptedException) {
-                            null
-                        }
-                        if (extra != null) playbackQueue.offer(extra)
-                    }
+                    // Low latency: play each chunk as soon as it arrives.
                     val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
                     val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
                     hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
@@ -3856,6 +3869,20 @@ class FloatingAssistantService : Service() {
             isDaemon = true
             start()
         }
+    }
+
+    private fun interruptPlayback() {
+        playbackQueue.clear()
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.play()
+        } catch (ignored: Exception) {
+        }
+        modelSpeaking = false
+        hudOverlayView?.setAudioLevel(0f)
+        AIAvatar.setAudioLevel(0f)
+        liveClient?.setAudioPriority(false)
     }
 
     private fun releaseAudioTrack() {
@@ -3899,8 +3926,8 @@ class FloatingAssistantService : Service() {
                 }
             } catch (ignored: Exception) {
             }
-            // Fixed reusable capture buffer: no per-chunk allocation on the mic thread.
-            val buf = ByteArray(3200)
+            // Fixed reusable capture buffer: one small chunk (20-40 ms) per read.
+            val buf = ByteArray(MIC_CHUNK_BYTES)
             try {
                 recorder.startRecording()
                 while (isActive && liveSessionActive && !isDestroying) {
@@ -3915,6 +3942,7 @@ class FloatingAssistantService : Service() {
                     val speech = rms > 0.045f
                     if (speech) {
                         lastUserSpeechAt = now
+                        wasSpeakingForLatency = true
                         // Full-duplex barge-in: about 200 ms of speech while Maple speaks.
                         if (modelSpeaking) {
                             if (bargeSpeechStart == 0L) bargeSpeechStart = now
@@ -3927,6 +3955,10 @@ class FloatingAssistantService : Service() {
                         }
                     } else {
                         bargeSpeechStart = 0L
+                        if (wasSpeakingForLatency) {
+                            wasSpeakingForLatency = false
+                            lastSpeechEndedAt = now
+                        }
                     }
                     // Emotional Resonance: local acoustic cues (loudness + pitch proxy).
                     EmotionalResonance.analyzeAudio(buf)
