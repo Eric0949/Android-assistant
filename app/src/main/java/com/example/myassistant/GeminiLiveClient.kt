@@ -40,6 +40,8 @@ class GeminiLiveClient(
         const val VAD_PREFIX_PADDING_MS = 100
         const val VAD_SILENCE_DURATION_MS = 300
         const val FALLBACK_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
+        const val PRODUCTION_LIVE_MODEL = "models/gemini-live-1"
+        const val LEGACY_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         private const val THINKING_LEVEL = "LOW"
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =
@@ -118,6 +120,8 @@ class GeminiLiveClient(
     @Volatile
     private var activeModelId: String = modelId
     @Volatile
+    private var lastCloseInfo: String = ""
+    @Volatile
     private var setupComplete = false
     @Volatile
     private var interactionInProgress = false
@@ -165,7 +169,7 @@ class GeminiLiveClient(
         if (connected || apiKey.isBlank()) return
         stealthTurn = stealth || ConversationManager.isStealthModeOn(context)
         scope.launch {
-            val candidates = listOf(modelId, FALLBACK_LIVE_MODEL)
+            val candidates = listOf(modelId, FALLBACK_LIVE_MODEL, PRODUCTION_LIVE_MODEL, LEGACY_LIVE_MODEL)
                 .map { raw ->
                     val m = raw.trim()
                     if (m.startsWith("models/")) m else "models/$m"
@@ -175,6 +179,7 @@ class GeminiLiveClient(
             for ((index, candidate) in candidates.withIndex()) {
                 activeModelId = candidate
                 val result = connectOnce(initialPrompt, stealth)
+                Log.d("MapleDecision", "GeminiLive attempt model=$candidate result=$result")
                 if (result == "ok") return@launch
                 if (result == "closed") {
                     onStatus("closed")
@@ -193,6 +198,7 @@ class GeminiLiveClient(
     // Returns "ok" (session ended by user), "closed" (closed after setup), or "retry:<reason>".
     private fun connectOnce(initialPrompt: String, stealth: Boolean): String {
         Log.d("MapleDecision", "GeminiLive connect model=$activeModelId stealth=$stealth")
+        lastCloseInfo = ""
         return try {
             val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
             ssl.soTimeout = 0
@@ -216,13 +222,15 @@ class GeminiLiveClient(
 
             val header = readHttpHeaders(inp)
             if (!header.contains("101")) {
+                val statusLine = header.lineSequence().firstOrNull()?.trim().orEmpty()
+                Log.d("MapleDecision", "GeminiLive handshake rejected model=$activeModelId: $statusLine")
                 try {
                     ssl.close()
                 } catch (ignored: Exception) {
                 }
                 socket = null
                 output = null
-                return "retry:Live handshake failed"
+                return "retry:Live handshake failed (${statusLine.ifBlank { "no 101 response" }})"
             }
 
             connected = true
@@ -274,7 +282,10 @@ class GeminiLiveClient(
             val gotSetup = setupComplete
             if (wasConnected) disconnect()
             if (!wasConnected) return "ok"
-            if (!gotSetup) return "retry:Live handshake failed"
+            if (!gotSetup) {
+                val why = lastCloseInfo.ifBlank { "no setupComplete from server" }
+                return "retry:Live handshake failed ($why)"
+            }
             return "closed"
         } catch (e: Exception) {
             disconnect()
@@ -1051,7 +1062,15 @@ class GeminiLiveClient(
                 off += r
             }
             when (opcode) {
-                0x8 -> break
+                0x8 -> {
+                    val code = if (payload.size >= 2) {
+                        ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                    } else -1
+                    val reason = if (off > 2) String(payload, 2, off - 2, Charsets.UTF_8) else ""
+                    lastCloseInfo = if (code > 0) "close $code: $reason" else reason
+                    Log.d("MapleDecision", "GeminiLive closed model=$activeModelId setupComplete=$setupComplete $lastCloseInfo")
+                    break
+                }
                 0x9 -> sendControlFrame(0xA, payload)
                 0xA -> Unit
                 0x1, 0x2 -> {
