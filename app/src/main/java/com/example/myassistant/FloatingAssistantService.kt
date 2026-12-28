@@ -576,10 +576,12 @@ class FloatingAssistantService : Service() {
                 else -> "LISTENING"
             }
             val arcHud = hudAvatarStyle == MapleAvatarStyle.ARC_REACTOR
-            if (arcHud) {
+            val ultronHud = hudAvatarStyle == MapleAvatarStyle.ULTRON_CORE
+            val framedHud = arcHud || ultronHud
+            if (framedHud) {
                 HudCoreDesigns.drawHudFrame(
                     canvas, lookMode, width.toFloat(), height.toFloat(),
-                    pulsePhase, responding, thinking, stateText
+                    pulsePhase, responding, thinking, stateText, ultron = ultronHud
                 )
             }
             val cy = height * 0.36f
@@ -598,12 +600,20 @@ class FloatingAssistantService : Service() {
                 drawLiveHud(canvas, cx, cy, baseRadius, responding, thinking)
             } else {
                 drawLiveHud(canvas, cx, cy, baseRadius, responding, thinking)
-                HudVisualizer.drawWave(
-                    canvas, cx, cy + baseRadius * 1.35f, baseRadius * 0.85f, lookMode, cfg,
-                    smoothedAudioLevel, pulsePhase, responding, thinking
-                )
+                if (ultronHud) {
+                    HudCoreDesigns.drawUltronSpikes(
+                        canvas, cx, height * 0.80f,
+                        minOf(width * 0.38f, height * 0.17f), height * 0.105f,
+                        lookMode, pulsePhase, smoothedAudioLevel, responding
+                    )
+                } else {
+                    HudVisualizer.drawWave(
+                        canvas, cx, cy + baseRadius * 1.35f, baseRadius * 0.85f, lookMode, cfg,
+                        smoothedAudioLevel, pulsePhase, responding, thinking
+                    )
+                }
             }
-            if (!arcHud) {
+            if (!framedHud) {
                 HudVisualizer.drawStatusLabel(canvas, cx, height.toFloat(), lookMode, cfg, stateText)
             }
             ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f

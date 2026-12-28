@@ -28,6 +28,7 @@ enum class MapleAvatarStyle(val id: String, val label: String) {
     QUANTUM_RINGS("QUANTUM_RINGS", "Quantum Rings"),
     NEURAL_NETWORK("NEURAL_NETWORK", "Neural Network"),
     WARP_APERTURE("WARP_APERTURE", "Warp Aperture"),
+    ULTRON_CORE("ULTRON_CORE", "Ultron Neural Core"),
     MAN("MAN", "Man Avatar"),
     ROBOT("ROBOT", "Robot Avatar"),
     SIREN("SIREN", "Glam Avatar")
@@ -613,7 +614,8 @@ object MaplePersonaStore {
             MapleAvatarStyle.ARC_REACTOR,
             MapleAvatarStyle.QUANTUM_RINGS,
             MapleAvatarStyle.NEURAL_NETWORK,
-            MapleAvatarStyle.WARP_APERTURE -> Unit
+            MapleAvatarStyle.WARP_APERTURE,
+            MapleAvatarStyle.ULTRON_CORE -> Unit
         }
     }
 

@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
 
 /**
@@ -41,7 +42,8 @@ object HudCoreDesigns {
         MapleAvatarStyle.ARC_REACTOR,
         MapleAvatarStyle.QUANTUM_RINGS,
         MapleAvatarStyle.NEURAL_NETWORK,
-        MapleAvatarStyle.WARP_APERTURE -> true
+        MapleAvatarStyle.WARP_APERTURE,
+        MapleAvatarStyle.ULTRON_CORE -> true
         else -> false
     }
 
@@ -97,6 +99,8 @@ object HudCoreDesigns {
                 drawNeuralNetwork(canvas, mode, cx, cy, r, responding, thinking, phase, colors[0], colors[1], colors[2], lowGlare)
             MapleAvatarStyle.WARP_APERTURE ->
                 drawWarpAperture(canvas, mode, cx, cy, r, responding, phase, colors[0], colors[1], colors[2], lowGlare)
+            MapleAvatarStyle.ULTRON_CORE ->
+                drawUltronCore(canvas, mode, cx, cy, r, responding, phase)
             else -> Unit
         }
     }
@@ -483,7 +487,7 @@ object HudCoreDesigns {
         }
     }
 
-    /** Full-screen HUD frame for the Arc Reactor look: titles, brackets, and arc gauge. */
+    /** Full-screen HUD frame for the Arc Reactor or Ultron look: titles, brackets, and arc gauge. */
     fun drawHudFrame(
         canvas: Canvas,
         mode: MapleHudMode,
@@ -492,9 +496,10 @@ object HudCoreDesigns {
         phase: Float,
         responding: Boolean,
         thinking: Boolean,
-        stateText: String
+        stateText: String,
+        ultron: Boolean = false
     ) {
-        val primary = arcPreset(mode).primary
+        val primary = if (ultron) ultronPreset(mode).primary else arcPreset(mode).primary
         val insetX = width * 0.09f
         val top = height * 0.085f
         val bottom = height * 0.94f
@@ -522,13 +527,27 @@ object HudCoreDesigns {
         canvas.drawLine(insetX + height * 0.075f, midY, insetX + height * 0.10f, midY, stroke)
         canvas.drawLine(width - insetX - height * 0.075f, midY, width - insetX - height * 0.10f, midY, stroke)
         // Title block.
-        val title = when (mode) {
+        val title = if (ultron) {
+            when (mode) {
+                MapleHudMode.STEALTH -> "STEALTH // CORE"
+                MapleHudMode.SILENT -> "SILENT // CORE"
+                MapleHudMode.AUTOPILOT -> "AUTOPILOT // CORE"
+                else -> "STANDARD // CORE"
+            }
+        } else when (mode) {
             MapleHudMode.STEALTH -> "STEALTH // LOW-EMISSION"
             MapleHudMode.SILENT -> "SILENT // MONITOR"
             MapleHudMode.AUTOPILOT -> "AUTOPILOT // MAXIMUM"
             else -> "STANDARD // AI CORE"
         }
-        val sub = when (mode) {
+        val sub = if (ultron) {
+            when (mode) {
+                MapleHudMode.STEALTH -> "SYS: CLOAKED"
+                MapleHudMode.SILENT -> "SYS: DORMANT"
+                MapleHudMode.AUTOPILOT -> "SYS: OVERDRIVE"
+                else -> "SYS: ACTIVE"
+            }
+        } else when (mode) {
             MapleHudMode.STEALTH -> "SYS: CLOAKED"
             MapleHudMode.SILENT -> "SYS: MUTE // AMBIENT"
             MapleHudMode.AUTOPILOT -> "SYS: OVERDRIVE"
@@ -886,6 +905,306 @@ object HudCoreDesigns {
                 canvas.drawCircle(cx, cy, r * 0.085f, fill)
             }
         }
+    }
+
+    // --- Ultron neural-mesh core ---
+
+    private data class UltronPreset(
+        val primary: Int,
+        val accent: Int,
+        val jitter: Float,
+        val spin: Float,
+        val energy: Float
+    )
+
+    private fun ultronPreset(mode: MapleHudMode): UltronPreset = when (mode) {
+        MapleHudMode.STEALTH -> UltronPreset(
+            Color.parseColor("#1F9D6E"), Color.parseColor("#0B2E22"), 0.10f, 0.40f, 0.45f
+        )
+        MapleHudMode.SILENT -> UltronPreset(
+            Color.parseColor("#64748B"), Color.parseColor("#94A3B8"), 0.02f, 0.15f, 0.20f
+        )
+        MapleHudMode.AUTOPILOT -> UltronPreset(
+            Color.parseColor("#FF5E1A"), Color.parseColor("#FFD166"), 0.75f, 1.85f, 1.35f
+        )
+        MapleHudMode.STANDARD -> UltronPreset(
+            Color.parseColor("#FF2A3C"), Color.parseColor("#FF9B54"), 0.35f, 1.0f, 1.0f
+        )
+    }
+
+    private const val ULT_N = 90
+    private const val ULT_CLUSTER = 14
+    private val ultVx = FloatArray(ULT_N)
+    private val ultVy = FloatArray(ULT_N)
+    private val ultVz = FloatArray(ULT_N)
+    private val ultPhase = FloatArray(ULT_N)
+    private val ultSx = FloatArray(ULT_N)
+    private val ultSy = FloatArray(ULT_N)
+    private val ultDepth = FloatArray(ULT_N)
+    private val ultEdges = ArrayList<Int>()
+    private val clusterX = FloatArray(ULT_CLUSTER)
+    private val clusterY = FloatArray(ULT_CLUSTER)
+    private val clusterZ = FloatArray(ULT_CLUSTER)
+
+    init {
+        val golden = Math.PI * (3.0 - Math.sqrt(5.0))
+        for (i in 0 until ULT_N) {
+            val y = 1.0 - (i.toFloat() / (ULT_N - 1).toFloat()) * 2.0
+            val ring = Math.sqrt((1.0 - y * y).coerceAtLeast(0.0))
+            val theta = golden * i
+            ultVx[i] = (Math.cos(theta) * ring).toFloat()
+            ultVy[i] = y.toFloat()
+            ultVz[i] = (Math.sin(theta) * ring).toFloat()
+            ultPhase[i] = (i * 2.399f) % 6.2831853f
+        }
+        for (i in 0 until ULT_N) {
+            for (j in i + 1 until ULT_N) {
+                val dot = ultVx[i] * ultVx[j] + ultVy[i] * ultVy[j] + ultVz[i] * ultVz[j]
+                if (dot > 0.83f) {
+                    ultEdges.add(i)
+                    ultEdges.add(j)
+                }
+            }
+        }
+        for (i in 0 until ULT_CLUSTER) {
+            val a = i * 2.39996
+            val y = 1.0 - (i.toFloat() / (ULT_CLUSTER - 1).toFloat()) * 2.0
+            val ring = Math.sqrt((1.0 - y * y).coerceAtLeast(0.0))
+            clusterX[i] = (Math.cos(a) * ring).toFloat()
+            clusterY[i] = y.toFloat()
+            clusterZ[i] = (Math.sin(a) * ring).toFloat()
+        }
+    }
+
+    private fun drawUltronCore(
+        canvas: Canvas,
+        mode: MapleHudMode,
+        cx: Float,
+        cy: Float,
+        r: Float,
+        responding: Boolean,
+        phase: Float
+    ) {
+        val preset = ultronPreset(mode)
+        val primary = preset.primary
+        val accent = preset.accent
+        val audio = maxOf(AIAvatar.audioLevel, if (responding) 0.45f else 0f).coerceIn(0f, 1f)
+        val t = phase * preset.spin
+        val energy = preset.energy
+        val yaw = t * 0.55f
+        val pitch = 0.35f + sin(t * 0.33f) * 0.18f
+        val roll = 0.22f + sin(t * 0.21f) * 0.12f
+        val cyaw = cos(yaw.toDouble()).toFloat()
+        val syaw = sin(yaw.toDouble()).toFloat()
+        val cp = cos(pitch.toDouble()).toFloat()
+        val sp = sin(pitch.toDouble()).toFloat()
+        val cr = cos(roll.toDouble()).toFloat()
+        val sr = sin(roll.toDouble()).toFloat()
+        val camDist = 3.2f
+        val sphereR = r * 0.80f
+        val fracture = 1f + audio * 0.16f * energy
+        val jitterAmt = preset.jitter * (0.35f + audio * 0.85f) * r * 0.045f
+
+        // Project all mesh vertices with a light breath and audio fracture.
+        for (i in 0 until ULT_N) {
+            val breathe = 1f + 0.025f * sin((t * 1.1f + ultPhase[i]).toDouble()).toFloat()
+            val burst = fracture + 0.07f * abs(sin((ultPhase[i] * 1.7f + t * 1.9f).toDouble()).toFloat()) * audio
+            val rad = breathe * burst
+            val x = ultVx[i] * rad
+            val y = ultVy[i] * rad
+            val z = ultVz[i] * rad
+            val x1 = x * cyaw + z * syaw
+            val z1 = -x * syaw + z * cyaw
+            val y2 = y * cp - z1 * sp
+            val z2 = y * sp + z1 * cp
+            val x3 = x1 * cr - y2 * sr
+            val y3 = x1 * sr + y2 * cr
+            val persp = camDist / (camDist - z2 * 0.9f)
+            ultSx[i] = cx + x3 * sphereR * persp + sin((t * 3.1f + ultPhase[i]).toDouble()).toFloat() * jitterAmt
+            ultSy[i] = cy + y3 * sphereR * persp + cos((t * 2.7f + ultPhase[i] * 1.3f).toDouble()).toFloat() * jitterAmt
+            ultDepth[i] = ((z2 + 1f) * 0.5f).coerceIn(0f, 1f)
+        }
+
+        // Dynamic proximity edges, brighter in front.
+        stroke.pathEffect = null
+        stroke.strokeCap = Paint.Cap.ROUND
+        var e = 0
+        while (e < ultEdges.size) {
+            val a = ultEdges[e]
+            val b = ultEdges[e + 1]
+            val d = (ultDepth[a] + ultDepth[b]) * 0.5f
+            stroke.strokeWidth = r * (0.010f + 0.010f * d)
+            stroke.color = a(primary, (40 + 150 * d * (0.55f + 0.45f * energy)).toInt().coerceIn(25, 220))
+            canvas.drawLine(ultSx[a], ultSy[a], ultSx[b], ultSy[b], stroke)
+            e += 2
+        }
+
+        // Sharp inner energy cluster with peak jitter.
+        val clusterR = r * (0.20f + audio * 0.07f * energy)
+        fill.color = a(accent, (24 + 44 * audio * energy).toInt().coerceIn(14, 95))
+        canvas.drawCircle(cx, cy, clusterR * 1.8f, fill)
+        fill.color = a(primary, (105 + 100 * energy).toInt().coerceIn(80, 220))
+        canvas.drawCircle(cx, cy, clusterR * 0.62f, fill)
+        val cy2 = cos((t * 1.6f).toDouble()).toFloat()
+        val sy2 = sin((t * 1.6f).toDouble()).toFloat()
+        val cp2 = cos((0.9f + t * 0.4f).toDouble()).toFloat()
+        val sp2 = sin((0.9f + t * 0.4f).toDouble()).toFloat()
+        for (i in 0 until ULT_CLUSTER) {
+            val x = clusterX[i]
+            val y = clusterY[i]
+            val z = clusterZ[i]
+            val x1 = x * cy2 + z * sy2
+            val z1 = -x * sy2 + z * cy2
+            val y2 = y * cp2 - z1 * sp2
+            val z2 = y * sp2 + z1 * cp2
+            val persp = camDist / (camDist - z2 * 0.7f)
+            val j = preset.jitter * audio * r * 0.08f
+            val px = cx + x1 * clusterR * persp + sin((t * 4f + i * 1.3f).toDouble()).toFloat() * j
+            val py = cy + y2 * clusterR * persp + cos((t * 3.7f + i * 1.7f).toDouble()).toFloat() * j
+            fill.color = a(if (i % 2 == 0) accent else primary, if (energy > 1f) 245 else 210)
+            canvas.drawCircle(px, py, r * (0.022f + 0.018f * abs(sin((t * 2f + i).toDouble()).toFloat())), fill)
+        }
+
+        // Mesh nodes on top of the edges.
+        for (i in 0 until ULT_N) {
+            val d = ultDepth[i]
+            fill.color = a(
+                if (mode == MapleHudMode.AUTOPILOT && i % 5 == 0) accent else primary,
+                (90 + 140 * audio * energy * d).toInt().coerceIn(60, 240)
+            )
+            canvas.drawCircle(ultSx[i], ultSy[i], r * (0.016f + 0.016f * d + audio * 0.012f), fill)
+        }
+
+        // Three tilted, non-coplanar gyroscope rings with gap notches.
+        drawGyroRing(
+            canvas, cx, cy, r * 0.96f, t * 0.90f + 0.30f, 0.55f, 0.30f,
+            primary, 200, r * 0.020f, camDist, 16f
+        )
+        drawGyroRing(
+            canvas, cx, cy, r * 1.10f, 1.05f, t * 0.70f + 0.90f, 0.85f + sin(t * 0.3f) * 0.10f,
+            primary, 160, r * 0.018f, camDist, 20f
+        )
+        drawGyroRing(
+            canvas, cx, cy, r * 1.22f, 0.65f + t * 0.10f, 1.15f, t * 0.55f,
+            if (mode == MapleHudMode.AUTOPILOT) accent else primary,
+            if (mode == MapleHudMode.AUTOPILOT) 230 else 170,
+            r * 0.022f, camDist, 14f
+        )
+    }
+
+    private fun drawGyroRing(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        ringR: Float,
+        rotX: Float,
+        rotY: Float,
+        rotZ: Float,
+        color: Int,
+        alpha: Int,
+        strokeW: Float,
+        camDist: Float,
+        gapDeg: Float
+    ) {
+        val cxr = cos(rotX.toDouble()).toFloat()
+        val sxr = sin(rotX.toDouble()).toFloat()
+        val cyr = cos(rotY.toDouble()).toFloat()
+        val syr = sin(rotY.toDouble()).toFloat()
+        val czr = cos(rotZ.toDouble()).toFloat()
+        val szr = sin(rotZ.toDouble()).toFloat()
+        stroke.pathEffect = null
+        stroke.strokeCap = Paint.Cap.ROUND
+        stroke.strokeWidth = strokeW
+        stroke.color = a(color, alpha)
+        val segs = 3
+        val span = 360f / segs
+        val stepDeg = span / 18f
+        for (seg in 0 until segs) {
+            val start = seg * span + gapDeg * 0.5f
+            val end = (seg + 1) * span - gapDeg * 0.5f
+            path.reset()
+            var first = true
+            var deg = start
+            while (deg <= end) {
+                val ang = Math.toRadians(deg.toDouble())
+                val x = cos(ang).toFloat() * ringR
+                val y = sin(ang).toFloat() * ringR
+                val y1 = y * cxr
+                val z1 = y * sxr
+                val x2 = x * cyr + z1 * syr
+                val z2 = -x * syr + z1 * cyr
+                val x3 = x2 * czr - y1 * szr
+                val y3 = x2 * szr + y1 * czr
+                val persp = camDist / (camDist - z2 * 0.7f)
+                val px = cx + x3 * persp
+                val py = cy + y3 * persp
+                if (first) {
+                    path.moveTo(px, py)
+                    first = false
+                } else {
+                    path.lineTo(px, py)
+                }
+                deg += stepDeg
+            }
+            canvas.drawPath(path, stroke)
+        }
+    }
+
+    /** Sharp center-mirrored spike spectrum with a curved horizon arc. */
+    fun drawUltronSpikes(
+        canvas: Canvas,
+        cx: Float,
+        baselineY: Float,
+        halfWidth: Float,
+        maxHeight: Float,
+        mode: MapleHudMode,
+        phase: Float,
+        audio: Float,
+        responding: Boolean
+    ) {
+        val preset = ultronPreset(mode)
+        val primary = preset.primary
+        val accent = preset.accent
+        val level = maxOf(audio, if (responding) 0.45f else 0f).coerceIn(0f, 1f)
+        val bars = 48
+        val half = bars / 2
+        val gap = (halfWidth * 2f) / bars
+        val barW = (gap * 0.42f).coerceAtLeast(1.2f)
+        val energy = preset.energy
+        val flat = mode == MapleHudMode.SILENT
+        stroke.pathEffect = null
+        stroke.strokeCap = Paint.Cap.BUTT
+        for (i in 0 until half) {
+            val idx = (i + 1).toFloat()
+            val env =
+                exp(-((idx - 9f) * (idx - 9f)) / 60f) +
+                    exp(-((idx - 16f) * (idx - 16f)) / 26f) * 0.72f +
+                    exp(-((idx - 3f) * (idx - 3f)) / 14f) * 0.35f
+            val wave = 0.35f + 0.65f * abs(
+                sin((idx * 0.55f + phase * 1.9f).toDouble()).toFloat() *
+                    sin((idx * 0.23f + phase * 0.8f + 1.3f).toDouble()).toFloat()
+            )
+            val h = if (flat) {
+                maxHeight * 0.025f
+            } else {
+                (maxHeight * (0.04f + level * env * wave * energy)).coerceIn(1.5f, maxHeight)
+            }
+            val alpha = if (flat) 150 else (180 + 70 * level).toInt().coerceIn(150, 250)
+            stroke.strokeWidth = barW
+            stroke.color = a(if (i % 4 == 0) accent else primary, alpha)
+            val xL = cx - gap * (idx - 0.5f)
+            val xR = cx + gap * (idx - 0.5f)
+            canvas.drawLine(xL, baselineY, xL, baselineY - h, stroke)
+            canvas.drawLine(xR, baselineY, xR, baselineY - h, stroke)
+        }
+        // Minimal curved horizon arc under the bars.
+        val arcR = halfWidth * 0.95f
+        val gy = baselineY + arcR
+        rect.set(cx - arcR, gy - arcR, cx + arcR, gy + arcR)
+        stroke.strokeCap = Paint.Cap.ROUND
+        stroke.strokeWidth = (maxHeight * 0.022f).coerceAtLeast(2f)
+        stroke.color = a(primary, 130)
+        canvas.drawArc(rect, 231f, 78f, false, stroke)
     }
 
     // --- Helpers ---
