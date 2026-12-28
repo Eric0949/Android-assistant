@@ -3915,6 +3915,18 @@ class FloatingAssistantService : Service() {
             } catch (ignored: Exception) {
                 return@launch
             }
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                android.util.Log.w("MapleVoice", "live mic: AudioRecord not initialized")
+                recorder.release()
+                return@launch
+            }
+            android.util.Log.d(
+                "MapleVoice",
+                "live mic: source=VOICE_COMMUNICATION, sampleRate=${recorder.sampleRate}, channels=${recorder.channelCount}, " +
+                    "format=${recorder.audioFormat}, audioMode=${(getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.mode}, " +
+                    "inputDevice=${(getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull()?.productName ?: "unknown"}, " +
+                    "scoOn=${(getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isBluetoothScoOn}"
+            )
             var echoCanceler: AcousticEchoCanceler? = null
             var noiseSuppressor: NoiseSuppressor? = null
             try {
