@@ -27,6 +27,10 @@ class AssistantAccessibilityService : AccessibilityService() {
         @Volatile
         var lastForegroundPackage: String = ""
         @Volatile
+        var lastScreenshotWidth: Int = 0
+        @Volatile
+        var lastScreenshotHeight: Int = 0
+        @Volatile
         var cancelCurrentAction = false
         private val recentUserActions = mutableListOf<String>()
         @Volatile
@@ -148,16 +152,9 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun normalizeTapCoordinates(rawX: Float, rawY: Float): Pair<Float, Float> {
         val (w, h) = getLiveScreenSize()
         Log.d("MapleCoords", "normalizeTapCoordinates raw=($rawX,$rawY) screen=${w}x${h}")
-        val x = when {
-            rawX in 0f..1f -> rawX * w
-            rawX > 1f && rawX <= 1000f && w > 1000 -> (rawX / 1000f) * w
-            else -> rawX.coerceIn(0f, (w - 1).toFloat())
-        }
-        val y = when {
-            rawY in 0f..1f -> rawY * h
-            rawY > 1f && rawY <= 1000f && h > 1000 -> (rawY / 1000f) * h
-            else -> rawY.coerceIn(0f, (h - 1).toFloat())
-        }
+        // No guessing/heuristic: treat input as real screen pixels and clamp only.
+        val x = rawX.coerceIn(0f, (w - 1).toFloat())
+        val y = rawY.coerceIn(0f, (h - 1).toFloat())
         Log.d("MapleCoords", "normalizeTapCoordinates result=($x,$y)")
         return x to y
     }
@@ -237,7 +234,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         Log.d("MapleDecision", "clickByTextOrDesc: matched bounds=$rect center=(${rect.exactCenterX()},${rect.exactCenterY()}) clickable=${hit.isClickable}")
         TouchRippleOverlay.showTapRipple(this, rect.exactCenterX(), rect.exactCenterY())
         return if (hit.isClickable) hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        else tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
+        else tapAtRealCoordinates(rect.exactCenterX(), rect.exactCenterY())
     }
 
     // Returns the smallest visible label under a tap point. Used by the autopilot gate.
@@ -245,7 +242,16 @@ class AssistantAccessibilityService : AccessibilityService() {
         val roots = getAllWindowRoots()
         Log.d("MapleDecision", "labelAtCoordinates raw=($rawX,$rawY) roots=${roots.size}")
         if (roots.isEmpty()) return ""
-        val (px, py) = normalizeTapCoordinates(rawX, rawY)
+        val (liveW, liveH) = getLiveScreenSize()
+        val sw = lastScreenshotWidth
+        val sh = lastScreenshotHeight
+        var lx = rawX
+        var ly = rawY
+        if (sw > 0 && sh > 0) {
+            lx = rawX * (liveW.toFloat() / sw.toFloat())
+            ly = rawY * (liveH.toFloat() / sh.toFloat())
+        }
+        val (px, py) = normalizeTapCoordinates(lx, ly)
         Log.d("MapleDecision", "labelAtCoordinates normalized=($px,$py)")
         val x = px.toInt()
         val y = py.toInt()
@@ -310,7 +316,7 @@ class AssistantAccessibilityService : AccessibilityService() {
             val rect = Rect()
             input.getBoundsInScreen(rect)
             val (liveW, _) = getLiveScreenSize()
-            tapAtCoordinates((liveW.toFloat() - 68f).coerceAtLeast(rect.right + 24f), rect.exactCenterY())
+            tapAtRealCoordinates((liveW.toFloat() - 68f).coerceAtLeast(rect.right + 24f), rect.exactCenterY())
             return true
         }
         return submitSearchAction()
@@ -398,14 +404,42 @@ class AssistantAccessibilityService : AccessibilityService() {
 
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
         val (liveW, liveH) = getLiveScreenSize()
-        Log.d("MapleCoords", "tapAtCoordinates input=($x,$y) screen=${liveW}x${liveH} density=${resources.displayMetrics.density}")
-        val (tx, ty) = jitteredPoint(x, y, 2.5f)
-        Log.d("MapleCoords", "tapAtCoordinates finalJittered=($tx,$ty)")
+        Log.d("MapleCoords", "tapAtCoordinates input=($x,$y) screen=${liveW}x${liveH} screenshot=${lastScreenshotWidth}x${lastScreenshotHeight} density=${resources.displayMetrics.density}")
+        // Scale from screenshot space to real screen space.
+        var rx = x
+        var ry = y
+        val sw = lastScreenshotWidth
+        val sh = lastScreenshotHeight
+        if (sw > 0 && sh > 0) {
+            rx = x * (liveW.toFloat() / sw.toFloat())
+            ry = y * (liveH.toFloat() / sh.toFloat())
+            Log.d("MapleCoords", "tapAtCoordinates scaledFromScreenshot=($rx,$ry) ratio=${liveW.toFloat()/sw}x${liveH.toFloat()/sh}")
+        } else {
+            Log.d("MapleCoords", "tapAtCoordinates noScreenshotDims, using input as-is")
+        }
+        val tx = rx.coerceIn(0f, (liveW - 1).toFloat())
+        val ty = ry.coerceIn(0f, (liveH - 1).toFloat())
+        // No jitter: use exact scaled coordinate.
+        Log.d("MapleCoords", "tapAtCoordinates final=($tx,$ty)")
         TouchRippleOverlay.showTapRipple(this, tx, ty)
         val path = Path().apply { moveTo(tx, ty) }
         val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, humanTapMs())).build()
         val ok = dispatchGesture(gesture, null, null)
         Log.d("MapleCoords", "tapAtCoordinates dispatchGesture=$ok at ($tx,$ty)")
+        return ok
+    }
+
+    // Real-screen coordinate path for internal callers (no screenshot scaling).
+    fun tapAtRealCoordinates(x: Float, y: Float): Boolean {
+        val (liveW, liveH) = getLiveScreenSize()
+        Log.d("MapleCoords", "tapAtRealCoordinates input=($x,$y) screen=${liveW}x${liveH}")
+        val (tx, ty) = jitteredPoint(x, y, 2.5f)
+        Log.d("MapleCoords", "tapAtRealCoordinates finalJittered=($tx,$ty)")
+        TouchRippleOverlay.showTapRipple(this, tx, ty)
+        val path = Path().apply { moveTo(tx, ty) }
+        val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, humanTapMs())).build()
+        val ok = dispatchGesture(gesture, null, null)
+        Log.d("MapleCoords", "tapAtRealCoordinates dispatchGesture=$ok at ($tx,$ty)")
         return ok
     }
 
@@ -626,6 +660,8 @@ class AssistantAccessibilityService : AccessibilityService() {
                                 val scale = 720f / maxOf(soft.width, soft.height).toFloat()
                                 val targetW = (soft.width * scale).toInt().coerceAtLeast(1)
                                 val targetH = (soft.height * scale).toInt().coerceAtLeast(1)
+                                lastScreenshotWidth = targetW
+                                lastScreenshotHeight = targetH
                                 val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
                                 soft.recycle()
                                 val out = ByteArrayOutputStream()
@@ -761,7 +797,13 @@ class AssistantAccessibilityService : AccessibilityService() {
             if (n == null) return
             val label = n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            if (label != null) out.add(label)
+            if (label != null) {
+                out.add(label)
+            } else if (n.isClickable) {
+                n.getBoundsInScreen(rect)
+                val cls = n.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotEmpty() } ?: "Clickable"
+                out.add("$cls at bounds ($rect)")
+            }
             for (i in 0 until n.childCount) traverse(null, n.getChild(i))
         }
         for (r in roots) traverse(null, r)
@@ -789,13 +831,16 @@ class AssistantAccessibilityService : AccessibilityService() {
             if (node == null) return
             val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-            if (label != null || node.isEditable) {
+            val className = node.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotEmpty() }
+            val iconOnly = label == null && node.isClickable
+            val effectiveLabel = label ?: if (iconOnly) (className ?: "Clickable") else if (node.isEditable) "InputBox" else null
+            if (effectiveLabel != null || node.isEditable) {
                 node.getBoundsInScreen(rect)
                 if (rect.width() > 0 && rect.height() > 0 && rect.bottom > 0 && rect.top <= liveH) {
                     val tags = mutableListOf<String>()
                     if (node.isClickable) tags.add("clickable")
                     if (node.isEditable) tags.add("editable")
-                    val name = label ?: "InputBox"
+                    val name = effectiveLabel ?: "InputBox"
                     val suffix = if (tags.isNotEmpty()) " [${tags.joinToString(",")}]" else ""
                     val entry = "$name@(${rect.centerX()},${rect.centerY()})$suffix"
                     allElements.add("$name bounds=(${rect.left},${rect.top},${rect.right},${rect.bottom}) clickable=${node.isClickable} editable=${node.isEditable}")

@@ -347,8 +347,10 @@ class GeminiLiveClient(
 
     fun sendScreenJpegBase64(jpegBase64: String) {
         if (!connected || jpegBase64.isBlank()) return
-        Log.d("MapleTiming", "sendScreenJpegBase64 to AI b64Len=${jpegBase64.length} at ${System.currentTimeMillis()}")
-        val msg = JSONObject().put(
+        val sw = AssistantAccessibilityService.lastScreenshotWidth
+        val sh = AssistantAccessibilityService.lastScreenshotHeight
+        Log.d("MapleTiming", "sendScreenJpegBase64 to AI b64Len=${jpegBase64.length} dims=${sw}x${sh} at ${System.currentTimeMillis()}")
+        val imgMsg = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
                 "mediaChunks",
@@ -359,7 +361,25 @@ class GeminiLiveClient(
                 )
             )
         )
-        scope.launch { sendTextFrame(msg.toString()) }
+        scope.launch {
+            if (sw > 0 && sh > 0) {
+                val dimMsg = JSONObject().put(
+                    "clientContent",
+                    JSONObject()
+                        .put(
+                            "turns",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("role", "user")
+                                    .put("parts", JSONArray().put(JSONObject().put("text", "Screenshot dimensions: ${sw}x${sh} pixels. Return tap_xy coordinates in this screenshot space.")))
+                            )
+                        )
+                        .put("turnComplete", false)
+                )
+                sendTextFrame(dimMsg.toString())
+            }
+            sendTextFrame(imgMsg.toString())
+        }
     }
 
     // Full-duplex barge-in: drop the current model turn and listen to the newest point.
