@@ -667,9 +667,10 @@ class FloatingAssistantService : Service() {
                 MapleHudMode.AUTOPILOT -> Color.parseColor("#FFD67A")
                 else -> if (isDataMesh) Color.WHITE else Color.parseColor("#FFF4D2")
             }
+            val coreStyle = if (HudCoreDesigns.isDesign(hudAvatarStyle)) hudAvatarStyle else MapleAvatarStyle.DATA_MESH
             MaplePersonaStore.drawFloatingBubble(
                 canvas = canvas,
-                style = MapleAvatarStyle.DATA_MESH,
+                style = coreStyle,
                 cx = cx,
                 cy = cy,
                 bubbleRadius = radius,

@@ -23,6 +23,11 @@ import kotlin.math.sqrt
 enum class MapleAvatarStyle(val id: String, val label: String) {
     HOLO("HOLO", "Holo Core"),
     DATA_MESH("DATA_MESH", "Data Mesh"),
+    GLOWING_ORB("GLOWING_ORB", "Glowing Orb"),
+    ARC_REACTOR("ARC_REACTOR", "Arc Reactor"),
+    QUANTUM_RINGS("QUANTUM_RINGS", "Quantum Rings"),
+    NEURAL_NETWORK("NEURAL_NETWORK", "Neural Network"),
+    WARP_APERTURE("WARP_APERTURE", "Warp Aperture"),
     MAN("MAN", "Man Avatar"),
     ROBOT("ROBOT", "Robot Avatar"),
     SIREN("SIREN", "Glam Avatar")
@@ -468,6 +473,20 @@ object MaplePersonaStore {
             )
             return
         }
+        if (HudCoreDesigns.isDesign(style)) {
+            HudCoreDesigns.draw(
+                canvas = canvas,
+                style = style,
+                mode = AIAvatar.hudMode,
+                cx = cx,
+                cy = cy,
+                radius = radius,
+                responding = responding,
+                phase = phase,
+                thinking = AIAvatar.state == AvatarState.THINKING
+            )
+            return
+        }
 
         val emo = AIAvatar.emotion
         val vis = AIAvatar.resolvedVisemes(phase, responding)
@@ -589,7 +608,12 @@ object MaplePersonaStore {
                 canvas.drawOval(lips, glow)
             }
             MapleAvatarStyle.HOLO,
-            MapleAvatarStyle.DATA_MESH -> Unit
+            MapleAvatarStyle.DATA_MESH,
+            MapleAvatarStyle.GLOWING_ORB,
+            MapleAvatarStyle.ARC_REACTOR,
+            MapleAvatarStyle.QUANTUM_RINGS,
+            MapleAvatarStyle.NEURAL_NETWORK,
+            MapleAvatarStyle.WARP_APERTURE -> Unit
         }
     }
 

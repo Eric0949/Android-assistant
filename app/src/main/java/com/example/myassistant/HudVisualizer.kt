@@ -421,10 +421,10 @@ object HudVisualizer {
         glow: Float,
         lowGlare: Boolean
     ) {
-        val bars = 15
+        val bars = if (lowGlare) 13 else 15
         val totalW = r * 2.0f
         val gap = totalW / bars
-        val barW = gap * 0.44f
+        val barW = gap * (if (lowGlare) 0.24f else 0.44f)
         val maxH = r * (0.24f + 0.62f * amp)
         val mid = (bars - 1) / 2f
         for (i in 0 until bars) {
