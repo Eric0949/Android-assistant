@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -29,6 +30,9 @@ object HudCoreDesigns {
     private val rect = RectF()
     private val path = Path()
     private val pathB = Path()
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.DEFAULT_BOLD
+    }
 
     fun isDesign(style: MapleAvatarStyle): Boolean = when (style) {
         MapleAvatarStyle.GLOWING_ORB,
@@ -234,68 +238,238 @@ object HudCoreDesigns {
         stroke.pathEffect = null
         when (mode) {
             MapleHudMode.STANDARD -> {
-                // Outer ring plus 10 coils, inner ring, triangle core.
-                stroke.strokeWidth = r * 0.035f
-                stroke.color = a(primary, 200)
-                canvas.drawCircle(cx, cy, r * 0.86f, stroke)
-                val coil = RectF(cx - r * 0.70f, cy - r * 0.70f, cx + r * 0.70f, cy + r * 0.70f)
-                stroke.strokeWidth = r * 0.12f
-                stroke.color = a(primary, 225)
-                for (i in 0 until 10) {
-                    canvas.drawArc(coil, i * 36f + 90f - 7f, 14f, false, stroke)
-                }
-                stroke.strokeWidth = r * 0.028f
-                stroke.color = a(highlight, 210)
-                canvas.drawCircle(cx, cy, r * 0.50f, stroke)
-                drawPolygon(canvas, cx, cy, r * 0.30f, 3, -90f, stroke, a(highlight, 240), r * 0.04f)
-                fill.color = a(highlight, 240)
-                canvas.drawCircle(cx, cy, r * 0.075f, fill)
-            }
-            MapleHudMode.STEALTH -> {
-                // Stealth octagon shroud with a slit.
-                drawPolygon(canvas, cx, cy, r * 0.80f, 8, 22.5f, stroke, a(primary, 190), r * 0.045f)
-                stroke.strokeWidth = r * 0.04f
+                // Fine tick gauge ring.
+                stroke.strokeWidth = r * 0.022f
                 stroke.color = a(primary, 160)
-                canvas.drawLine(cx - r * 0.62f, cy, cx + r * 0.62f, cy, stroke)
-                fill.color = Color.rgb(5, 15, 12)
-                canvas.drawCircle(cx, cy, r * 0.15f, fill)
-                stroke.strokeWidth = r * 0.035f
-                stroke.color = a(primary, 220)
-                canvas.drawCircle(cx, cy, r * 0.15f, stroke)
-            }
-            MapleHudMode.SILENT -> {
-                // Hollow calm breathing ring.
-                val breath = 1f + 0.035f * sin(phase.toDouble()).toFloat()
-                stroke.strokeWidth = r * 0.04f
-                stroke.color = a(primary, 200)
-                canvas.drawCircle(cx, cy, r * 0.76f * breath, stroke)
-                stroke.strokeWidth = r * 0.025f
-                stroke.color = a(secondary, 190)
-                canvas.drawCircle(cx, cy, r * 0.56f * breath, stroke)
-                stroke.strokeWidth = r * 0.018f
-                stroke.color = a(secondary, 130)
-                canvas.drawCircle(cx, cy, r * 0.34f * breath, stroke)
-                fill.color = a(primary, 240)
+                canvas.drawCircle(cx, cy, r * 1.04f, stroke)
+                stroke.strokeWidth = r * 0.03f
+                for (i in 0 until 48) {
+                    val ang = i * (2f * PI.toFloat() / 48f) + phase * 0.08f
+                    val cs = cos(ang.toDouble()).toFloat()
+                    val sn = sin(ang.toDouble()).toFloat()
+                    val inner = if (i % 4 == 0) r * 0.94f else r * 0.98f
+                    stroke.color = a(primary, if (i % 4 == 0) 200 else 130)
+                    canvas.drawLine(cx + cs * inner, cy + sn * inner, cx + cs * r * 1.02f, cy + sn * r * 1.02f, stroke)
+                }
+                // Thick segmented ring with 8 cyan blocks.
+                rect.set(cx - r * 0.82f, cy - r * 0.82f, cx + r * 0.82f, cy + r * 0.82f)
+                stroke.strokeWidth = r * 0.15f
+                stroke.color = a(primary, 235)
+                for (i in 0 until 8) {
+                    canvas.drawArc(rect, i * 45f + 90f - 15f + phase * 4f, 30f, false, stroke)
+                }
+                stroke.strokeWidth = r * 0.05f
+                stroke.color = a(secondary, 150)
+                for (i in 0 until 8) {
+                    canvas.drawArc(rect, i * 45f + 90f + phase * 4f, 14f, false, stroke)
+                }
+                // Inner rings.
+                stroke.strokeWidth = r * 0.03f
+                stroke.color = a(primary, 205)
+                canvas.drawCircle(cx, cy, r * 0.60f, stroke)
+                stroke.strokeWidth = r * 0.02f
+                stroke.color = a(primary, 115)
+                canvas.drawCircle(cx, cy, r * 0.50f, stroke)
+                // Triangle core.
+                drawPolygon(canvas, cx, cy, r * 0.32f, 3, -90f, stroke, a(highlight, 245), r * 0.045f)
+                drawPolygon(canvas, cx, cy, r * 0.15f, 3, -90f, stroke, a(primary, 225), r * 0.03f)
+                fill.color = a(highlight, 245)
                 canvas.drawCircle(cx, cy, r * 0.07f, fill)
             }
-            MapleHudMode.AUTOPILOT -> {
-                // 12-coil turbine plus gold outer ring.
-                val coil = RectF(cx - r * 0.66f, cy - r * 0.66f, cx + r * 0.66f, cy + r * 0.66f)
-                stroke.strokeWidth = r * 0.075f
-                for (i in 0 until 12) {
-                    stroke.color = a(if (i % 2 == 0) primary else secondary, 235)
-                    canvas.drawArc(coil, i * 30f + 90f - 5f, 10f, false, stroke)
-                }
-                stroke.pathEffect = DashPathEffect(floatArrayOf(r * 0.16f, r * 0.09f), phase * 8f)
+            MapleHudMode.STEALTH -> {
+                // Low-glare octagon shroud with a slit and center dot.
+                drawPolygon(canvas, cx, cy, r * 0.86f, 8, 22.5f, stroke, a(primary, 195), r * 0.045f)
+                drawPolygon(canvas, cx, cy, r * 0.74f, 8, 22.5f, stroke, a(primary, 90), r * 0.02f)
                 stroke.strokeWidth = r * 0.035f
+                stroke.color = a(primary, 165)
+                canvas.drawLine(cx - r * 0.58f, cy, cx + r * 0.58f, cy, stroke)
+                fill.color = Color.rgb(5, 15, 12)
+                canvas.drawCircle(cx, cy, r * 0.16f, fill)
+                stroke.strokeWidth = r * 0.03f
+                stroke.color = a(primary, 215)
+                canvas.drawCircle(cx, cy, r * 0.16f, stroke)
+                fill.color = a(primary, 230)
+                canvas.drawCircle(cx, cy, r * 0.045f, fill)
+            }
+            MapleHudMode.SILENT -> {
+                // Concentric calm rings with a center dot.
+                val breath = 1f + 0.03f * sin(phase.toDouble()).toFloat()
+                stroke.strokeWidth = r * 0.045f
+                stroke.color = a(primary, 185)
+                canvas.drawCircle(cx, cy, r * 0.88f * breath, stroke)
+                stroke.strokeWidth = r * 0.032f
+                stroke.color = a(primary, 165)
+                canvas.drawCircle(cx, cy, r * 0.64f * breath, stroke)
+                stroke.strokeWidth = r * 0.022f
+                stroke.color = a(secondary, 150)
+                canvas.drawCircle(cx, cy, r * 0.40f * breath, stroke)
+                fill.color = a(primary, 245)
+                canvas.drawCircle(cx, cy, r * 0.09f, fill)
+            }
+            MapleHudMode.AUTOPILOT -> {
+                // Gold dashed outer ring and compass ticks.
+                stroke.pathEffect = DashPathEffect(floatArrayOf(r * 0.13f, r * 0.08f), phase * 10f)
+                stroke.strokeWidth = r * 0.04f
                 stroke.color = a(secondary, 235)
-                canvas.drawCircle(cx, cy, r * 0.94f, stroke)
+                canvas.drawCircle(cx, cy, r * 1.18f, stroke)
                 stroke.pathEffect = null
-                drawPolygon(canvas, cx, cy, r * 0.26f, 3, -90f, stroke, a(highlight, 240), r * 0.045f)
-                fill.color = a(secondary, 245)
-                canvas.drawCircle(cx, cy, r * 0.085f, fill)
+                stroke.strokeWidth = r * 0.03f
+                for (i in 0 until 36) {
+                    val ang = i * (2f * PI.toFloat() / 36f)
+                    val cs = cos(ang.toDouble()).toFloat()
+                    val sn = sin(ang.toDouble()).toFloat()
+                    val major = i % 9 == 0
+                    val r1 = if (major) r * 1.24f else r * 1.30f
+                    val r2 = if (major) r * 1.42f else r * 1.36f
+                    stroke.color = a(secondary, if (major) 235 else 140)
+                    stroke.strokeWidth = if (major) r * 0.045f else r * 0.025f
+                    canvas.drawLine(cx + cs * r1, cy + sn * r1, cx + cs * r2, cy + sn * r2, stroke)
+                }
+                // 12-block cyan and gold turbine ring.
+                rect.set(cx - r * 0.84f, cy - r * 0.84f, cx + r * 0.84f, cy + r * 0.84f)
+                stroke.strokeWidth = r * 0.14f
+                val spin = phase * 3f
+                for (i in 0 until 12) {
+                    stroke.color = a(if (i % 2 == 0) primary else secondary, 238)
+                    canvas.drawArc(rect, i * 30f + spin - 11f, 22f, false, stroke)
+                }
+                // Inner rings.
+                stroke.strokeWidth = r * 0.035f
+                stroke.color = a(primary, 215)
+                canvas.drawCircle(cx, cy, r * 0.62f, stroke)
+                stroke.strokeWidth = r * 0.022f
+                stroke.color = a(secondary, 200)
+                canvas.drawCircle(cx, cy, r * 0.52f, stroke)
+                // Gold triangle core.
+                drawPolygon(canvas, cx, cy, r * 0.34f, 3, -90f, stroke, a(secondary, 250), r * 0.05f)
+                drawPolygon(canvas, cx, cy, r * 0.17f, 3, -90f, stroke, a(primary, 235), r * 0.035f)
+                fill.color = a(highlight, 245)
+                canvas.drawCircle(cx, cy, r * 0.075f, fill)
             }
         }
+    }
+
+    /** Full-screen HUD frame for the Arc Reactor look: titles, brackets, and arc gauge. */
+    fun drawHudFrame(
+        canvas: Canvas,
+        mode: MapleHudMode,
+        width: Float,
+        height: Float,
+        phase: Float,
+        responding: Boolean,
+        thinking: Boolean,
+        stateText: String
+    ) {
+        val c = pal(mode)
+        val primary = if (mode == MapleHudMode.AUTOPILOT) c[1] else c[0]
+        val insetX = width * 0.09f
+        val top = height * 0.085f
+        val bottom = height * 0.94f
+        val corner = height * 0.045f
+        stroke.pathEffect = null
+        stroke.strokeWidth = (height * 0.0022f).coerceAtLeast(2f)
+        stroke.color = a(primary, 150)
+        // Four corner brackets.
+        canvas.drawLine(insetX, top, insetX + corner, top, stroke)
+        canvas.drawLine(insetX, top, insetX, top + corner, stroke)
+        canvas.drawLine(width - insetX, top, width - insetX - corner, top, stroke)
+        canvas.drawLine(width - insetX, top, width - insetX, top + corner, stroke)
+        canvas.drawLine(insetX, bottom, insetX + corner, bottom, stroke)
+        canvas.drawLine(insetX, bottom, insetX, bottom - corner, stroke)
+        canvas.drawLine(width - insetX, bottom, width - insetX - corner, bottom, stroke)
+        canvas.drawLine(width - insetX, bottom, width - insetX, bottom - corner, stroke)
+        // Center crosshair markers.
+        val faint = a(primary, 80)
+        val mark = height * 0.011f
+        stroke.strokeWidth = (height * 0.0018f).coerceAtLeast(2f)
+        stroke.color = faint
+        canvas.drawLine(width / 2f - mark, height * 0.175f, width / 2f + mark, height * 0.175f, stroke)
+        canvas.drawLine(width / 2f, height * 0.175f - mark, width / 2f, height * 0.175f + mark, stroke)
+        val midY = height * 0.36f
+        canvas.drawLine(insetX + height * 0.075f, midY, insetX + height * 0.10f, midY, stroke)
+        canvas.drawLine(width - insetX - height * 0.075f, midY, width - insetX - height * 0.10f, midY, stroke)
+        // Title block.
+        val title = when (mode) {
+            MapleHudMode.STEALTH -> "STEALTH"
+            MapleHudMode.SILENT -> "SILENT"
+            MapleHudMode.AUTOPILOT -> "AUTOPILOT"
+            else -> "STANDARD"
+        }
+        val sub = when (mode) {
+            MapleHudMode.STEALTH -> "SYS: STEALTH"
+            MapleHudMode.SILENT -> "SYS: SILENT"
+            MapleHudMode.AUTOPILOT -> "SYS: AUTOPILOT"
+            else -> "SYS: ACTIVE"
+        }
+        val code = when (mode) {
+            MapleHudMode.STEALTH -> "02 // STH"
+            MapleHudMode.SILENT -> "03 // SLN"
+            MapleHudMode.AUTOPILOT -> "04 // AP"
+            else -> "01 // STD"
+        }
+        val titleSize = (height * 0.034f).coerceIn(38f, 84f)
+        val smallSize = (height * 0.013f).coerceIn(18f, 34f)
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = titleSize
+        textPaint.color = a(primary, 240)
+        canvas.drawText(title, insetX + height * 0.024f, top + height * 0.014f, textPaint)
+        stroke.strokeWidth = (height * 0.004f).coerceAtLeast(3f)
+        stroke.color = a(primary, 215)
+        canvas.drawLine(insetX + height * 0.010f, top - height * 0.008f, insetX + height * 0.010f, top + height * 0.022f, stroke)
+        textPaint.textSize = smallSize
+        textPaint.color = a(primary, 195)
+        canvas.drawText(sub, insetX + height * 0.024f, top + height * 0.036f, textPaint)
+        val live = when {
+            responding -> "VOICE // ON"
+            thinking -> "SYS // THINKING"
+            else -> "SYS // ${stateText.ifBlank { "READY" }}"
+        }
+        textPaint.textSize = smallSize * 0.92f
+        canvas.drawText(live, insetX + height * 0.024f, top + height * 0.052f, textPaint)
+        // Top-right code.
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = smallSize * 1.25f
+        textPaint.color = a(primary, 225)
+        canvas.drawText(code, width - insetX - height * 0.016f, top + height * 0.030f, textPaint)
+        // Bottom arc gauge.
+        val gy = height * 0.955f
+        val gr = width * 0.42f
+        rect.set(width / 2f - gr, gy - gr, width / 2f + gr, gy + gr)
+        stroke.strokeWidth = (height * 0.0025f).coerceAtLeast(2.5f)
+        stroke.color = a(primary, 140)
+        canvas.drawArc(rect, 205f, 130f, false, stroke)
+        for (i in 0..26) {
+            val ang = Math.toRadians(205.0 + i * 5.0)
+            val cs = cos(ang).toFloat()
+            val sn = sin(ang).toFloat()
+            val major = i % 5 == 0
+            val len = if (major) height * 0.022f else height * 0.010f
+            stroke.strokeWidth = if (major) (height * 0.0035f).coerceAtLeast(3f) else (height * 0.0018f).coerceAtLeast(2f)
+            stroke.color = a(primary, if (major) 210 else 120)
+            canvas.drawLine(
+                width / 2f + cs * gr, gy + sn * gr,
+                width / 2f + cs * (gr + len), gy + sn * (gr + len),
+                stroke
+            )
+        }
+        // Pointer at the top of the arc.
+        path.reset()
+        path.moveTo(width / 2f, gy - gr * 0.94f)
+        path.lineTo(width / 2f - height * 0.008f, gy - gr * 0.88f)
+        path.lineTo(width / 2f + height * 0.008f, gy - gr * 0.88f)
+        path.close()
+        fill.color = a(primary, 230)
+        canvas.drawPath(path, fill)
+        // Moving sweep dot.
+        val sweepDeg = 235.0 + (sin(phase.toDouble()) * 0.5 + 0.5) * 70.0
+        val sa = Math.toRadians(sweepDeg)
+        fill.color = a(primary, 240)
+        canvas.drawCircle(
+            width / 2f + cos(sa).toFloat() * gr,
+            gy + sin(sa).toFloat() * gr,
+            (height * 0.006f).coerceAtLeast(5f),
+            fill
+        )
     }
 
     // --- Quantum Rings ---

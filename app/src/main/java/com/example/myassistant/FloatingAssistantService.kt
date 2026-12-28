@@ -570,6 +570,18 @@ class FloatingAssistantService : Service() {
             }
             // Full-screen Live HUD: backdrop, mode wave, optional avatar, and status label.
             HudVisualizer.drawBackdrop(canvas, width.toFloat(), height.toFloat(), cfg)
+            val stateText = when {
+                responding -> "RESPONDING"
+                thinking -> "THINKING"
+                else -> "LISTENING"
+            }
+            val arcHud = hudAvatarStyle == MapleAvatarStyle.ARC_REACTOR
+            if (arcHud) {
+                HudCoreDesigns.drawHudFrame(
+                    canvas, lookMode, width.toFloat(), height.toFloat(),
+                    pulsePhase, responding, thinking, stateText
+                )
+            }
             val cy = height * 0.36f
             val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * 0.05f
             val baseRadius = minOf(width, height) * 0.20f * (breathe + smoothedAudioLevel * 0.10f) * cfg.scale
@@ -591,12 +603,9 @@ class FloatingAssistantService : Service() {
                     smoothedAudioLevel, pulsePhase, responding, thinking
                 )
             }
-            val stateText = when {
-                responding -> "RESPONDING"
-                thinking -> "THINKING"
-                else -> "LISTENING"
+            if (!arcHud) {
+                HudVisualizer.drawStatusLabel(canvas, cx, height.toFloat(), lookMode, cfg, stateText)
             }
-            HudVisualizer.drawStatusLabel(canvas, cx, height.toFloat(), lookMode, cfg, stateText)
             ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
             pulsePhase += when {
                 responding -> 0.15f
