@@ -185,6 +185,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showVoiceEnrollDialog by mutableStateOf(false)
     private var voiceEnrollRunning by mutableStateOf(false)
     private var voiceEnrollResult by mutableStateOf<String?>(null)
+    private var voiceEnrollNotice by mutableStateOf<String?>(null)
     private var voiceEnrollState by mutableStateOf(VoiceProfileManager.EnrollmentUiState())
 
     private var currentWakeWord by mutableStateOf("maple")
@@ -652,6 +653,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 speechRecognizer?.cancel()
                                 showControlsSheet = false
                                 voiceEnrollResult = null
+                                voiceEnrollNotice = null
                                 voiceEnrollRunning = false
                                 voiceEnrollState = VoiceProfileManager.EnrollmentUiState()
                                 showVoiceEnrollDialog = true
@@ -810,10 +812,23 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             result = voiceEnrollResult,
                             running = voiceEnrollRunning,
                             voiceNames = voiceProfileNames,
+                            notice = voiceEnrollNotice,
+                            onDeleteVoice = { name ->
+                                if (!voiceEnrollRunning) {
+                                    lifecycleScope.launch {
+                                        val res = VoiceProfileManager.deleteVoiceProfile(this@MainActivity, name)
+                                        voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
+                                        enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
+                                        voiceProfileNames = VoiceProfileManager.listVoiceProfiles(this@MainActivity).map { it.name }
+                                        voiceEnrollNotice = res
+                                    }
+                                }
+                            },
                             onStart = { name ->
                                 if (!voiceEnrollRunning) {
                                     voiceEnrollRunning = true
                                     voiceEnrollResult = null
+                                    voiceEnrollNotice = null
                                     lifecycleScope.launch {
                                         val res = VoiceProfileManager.enrollVoice(
                                             context = this@MainActivity,
@@ -1811,6 +1826,8 @@ private fun VoiceEnrollDialog(
     result: String?,
     running: Boolean,
     voiceNames: List<String>,
+    notice: String? = null,
+    onDeleteVoice: (String) -> Unit = {},
     onStart: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1831,9 +1848,25 @@ private fun VoiceEnrollDialog(
             ) {
                 if (voiceNames.isNotEmpty() && !finished && phase == VoiceProfileManager.EnrollmentPhase.PREPARE) {
                     Text(
-                        "Registered voices: ${voiceNames.joinToString(", ")}",
+                        "Registered voices:",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    voiceNames.forEach { name ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            TextButton(
+                                onClick = { onDeleteVoice(name) },
+                                enabled = !running
+                            ) { Text("Delete") }
+                        }
+                    }
+                }
+                if (notice != null && !finished) {
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
                 if (!running && phase == VoiceProfileManager.EnrollmentPhase.PREPARE) {
                     OutlinedTextField(

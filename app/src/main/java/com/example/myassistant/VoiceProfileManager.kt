@@ -157,6 +157,34 @@ object VoiceProfileManager {
     fun listVoiceProfiles(context: Context): List<VoiceProfileInfo> =
         loadProfiles(context).map { p -> VoiceProfileInfo(p.id, p.name, p.pitchHz) }
 
+    fun deleteVoiceProfile(context: Context, voiceName: String): String {
+        val cleanName = voiceName.trim()
+        val existing = loadProfiles(context)
+        if (existing.isEmpty()) return "No enrolled voice to delete."
+        val remaining = existing.filter { !it.name.equals(cleanName, ignoreCase = true) }
+        if (remaining.size == existing.size) return "Voice '$cleanName' not found."
+        val saved = if (remaining.isEmpty()) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_ENCRYPTED_PROFILE)
+                .remove(KEY_PROFILE_IV)
+                .putFloat(KEY_PITCH_HZ, 0f)
+                .apply()
+            true
+        } else {
+            saveEncryptedProfiles(context, remaining)
+        }
+        cachedProfiles = null
+        return if (saved) {
+            if (remaining.isEmpty()) {
+                setVoiceLockEnabled(context, false)
+            }
+            "Deleted voice '$cleanName'. Registered voices: ${remaining.size}."
+        } else {
+            "Failed to update voiceprint."
+        }
+    }
+
     // Enrollment & verification
 
     suspend fun enrollOwnerVoice(
