@@ -11,6 +11,15 @@ import org.json.JSONObject
 
 object ToolExecutor {
 
+    // Tracks a chat reply that was drafted but not yet sent, so a later
+    // "yes" / "send it" confirmation can tap Send without relying on the model.
+    @Volatile
+    var pendingChatDraft: String? = null
+
+    fun clearPendingChatDraft() {
+        pendingChatDraft = null
+    }
+
     private class CommandCancelledException : Exception()
 
     // Ring buffer of the last 5 tool decisions (input + output) for diagnosis.
@@ -410,11 +419,24 @@ object ToolExecutor {
                 val autoSendOn = StyleMemoryStore.isAutoReplyEnabled(context)
                 val userConfirmedNow = args.optString("user_confirmed", "false").equals("true", ignoreCase = true)
 
+                // A new reply attempt supersedes any previous pending draft.
+                pendingChatDraft = null
+
                 withContext(Dispatchers.Main) { svc.focusChatInputBox() }
                 toolDelay(350)
                 val typed = svc.typeTextFluidly(replyText)
                 if (!typed) return "Could not type reply into chat box."
                 toolDelay(450)
+
+                // Stealth mode: never ask for confirmation; send the drafted reply at once.
+                val stealthOn = ConversationManager.isStealthModeOn(context)
+                if (stealthOn) {
+                    toolDelay(700)
+                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                    toolDelay(500)
+                    if (sent) pendingChatDraft = null
+                    return if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
+                }
 
                 if (Autopilot.isEnabled(context)) {
                     val approved = Autopilot.confirmRiskyAction(
@@ -423,11 +445,13 @@ object ToolExecutor {
                         "Ready to send: \"$replyText\". Say yes to send."
                     )
                     if (!approved) {
+                        pendingChatDraft = replyText
                         return "Autopilot gate cancelled sending. Reply left as draft: $replyText"
                     }
                     toolDelay(700)
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                     toolDelay(500)
+                    if (sent) pendingChatDraft = null
                     return if (sent) "Confirmed and sent reply: $replyText"
                     else "Confirmed, but could not tap Send. Drafted: $replyText"
                 }
@@ -437,24 +461,29 @@ object ToolExecutor {
                 val hitsProtectedKeyword = SafetyGuard.isSensitiveAction(context, replyText)
 
                 if (hitsProtectedKeyword && !userConfirmedNow) {
+                    pendingChatDraft = replyText
                     return "Drafted reply in chat box: $replyText. The user must first allow sending. " +
-                        "If the user already said yes or allow, call send_chat_reply again with the same reply_text and user_confirmed=true. " +
-                        "Otherwise ask the user to say yes or allow. Do not keep asking after the user allows it."
+                        "Read the draft aloud and ask the user to say yes or allow. " +
+                        "Maple will send it automatically when the user confirms; do not call send_chat_reply again."
                 }
                 if (hitsProtectedKeyword && userConfirmedNow) {
                     toolDelay(700)
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                     toolDelay(500)
+                    if (sent) pendingChatDraft = null
                     return if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
                 }
 
                 if (!autoSendOn && !userConfirmedNow) {
+                    pendingChatDraft = replyText
                     return "Auto-reply is OFF. Drafted in chat box without sending: $replyText. " +
-                        "Ask the user to allow sending. After the user says yes or allow, call send_chat_reply again with the same reply_text and user_confirmed=true."
+                        "Read the draft aloud and ask the user to allow sending. " +
+                        "Maple will send it automatically when the user confirms; do not call send_chat_reply again."
                 }
 
                 val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                 toolDelay(500)
+                if (sent) pendingChatDraft = null
                 if (sent) "Sent reply: $replyText" else "Drafted reply (tap Send manually): $replyText"
             }
 

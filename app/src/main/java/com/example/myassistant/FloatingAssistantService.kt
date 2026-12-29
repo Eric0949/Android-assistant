@@ -3787,6 +3787,30 @@ class FloatingAssistantService : Service() {
                         }
                         return@post
                     }
+                    // Pending chat draft: send it when the user confirms, drop it on cancel.
+                    val pendingDraft = ToolExecutor.pendingChatDraft
+                    if (pendingDraft != null) {
+                        when (FastDecisionRouter.parseConfirmation(text)) {
+                            FastDecisionRouter.YesNo.YES -> {
+                                ToolExecutor.clearPendingChatDraft()
+                                val svc = AssistantAccessibilityService.instance
+                                if (svc != null) {
+                                    mainHandler.post { svc.tapSendButtonSmart() }
+                                }
+                                if (!ConversationManager.isStealthModeOn(this@FloatingAssistantService)) {
+                                    showLiveCard("Sent reply.")
+                                }
+                                maybeNudgeEmotion()
+                                return@post
+                            }
+                            FastDecisionRouter.YesNo.NO -> {
+                                ToolExecutor.clearPendingChatDraft()
+                                maybeNudgeEmotion()
+                                return@post
+                            }
+                            else -> { }
+                        }
+                    }
                     if (detectVoiceModeCommand(text) != null) {
                         handleLiveModeCommand(text)
                     } else {
