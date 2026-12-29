@@ -224,10 +224,3 @@ object NearbyPlacesManager {
         return r * 2 * atan2(sqrt(a), sqrt(1 - a))
     }
 }
-
-// Backward-compatible alias used by older call sites.
-object NearbyFoodManager {
-    fun hasFoodQuery(text: String): Boolean = NearbyPlacesManager.hasPlacesQuery(text)
-    suspend fun findNearbyFood(context: Context, text: String): String =
-        NearbyPlacesManager.findNearby(context, text)
-}

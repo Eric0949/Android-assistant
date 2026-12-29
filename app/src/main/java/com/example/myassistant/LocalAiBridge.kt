@@ -79,12 +79,12 @@ object LocalAiBridge {
         }
 
         // 1b. Nearby food / burger places.
-        if (NearbyFoodManager.hasFoodQuery(clean)) {
-            onStatusUpdate("Finding nearby food...")
+        if (NearbyPlacesManager.hasPlacesQuery(clean)) {
+            onStatusUpdate("Finding nearby places...")
             val res = try {
-                NearbyFoodManager.findNearbyFood(context, clean)
+                NearbyPlacesManager.findNearby(context, clean)
             } catch (e: Exception) {
-                "Could not find nearby food: ${e.message ?: "unknown error"}"
+                "Could not find nearby places: ${e.message ?: "unknown error"}"
             }
             if (res.isNotBlank()) {
                 return AskResult(true, res, source = "food")
