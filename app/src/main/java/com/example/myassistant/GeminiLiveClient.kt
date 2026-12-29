@@ -2,15 +2,13 @@ package com.example.myassistant
 
 import android.content.Context
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -31,11 +29,20 @@ class GeminiLiveClient(
     private val onStatus: (String) -> Unit,
     private val takeTurnPcm: () -> ByteArray = { ByteArray(0) },
     private val onUserCancel: () -> Unit = {},
-    private val onUserTranscript: (String) -> Unit = {}
+    private val onUserTranscript: (String) -> Unit = {},
+    private val onInterrupted: () -> Unit = {}
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
-        const val FALLBACK_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
+        const val DEFAULT_LIVE_MODEL = "models/gemini-3.8-live"
+        // Turn detection (server-side VAD) tuning constants.
+        const val VAD_START_SENSITIVITY = "START_SENSITIVITY_HIGH"
+        const val VAD_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
+        const val VAD_PREFIX_PADDING_MS = 100
+        const val VAD_SILENCE_DURATION_MS = 300
+        const val FALLBACK_LIVE_MODEL = "models/gemini-4-live"
+        const val PRODUCTION_LIVE_MODEL = "models/gemini-live-1"
+        const val THINKING_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
+        const val LEGACY_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         private const val THINKING_LEVEL = "LOW"
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =
@@ -48,22 +55,19 @@ class GeminiLiveClient(
             activeInstance?.handleRotation()
         }
 
-        fun onWindowChanged() {
-            activeInstance?.handleWindowChanged()
+        // Android reported a new screen or app: send a fresh frame ~300 ms later.
+        fun onScreenChanged() {
+            activeInstance?.handleScreenChanged()
         }
-
-        private const val WINDOW_SETTLE_MS = 300L
-        private const val WINDOW_RETRY_MS = 400L
-        private const val CAPTURE_TIMEOUT_MS = 3000L
 
         fun isStealthActive(): Boolean = activeInstance?.isStealthTurn() == true
 
-        fun isLiveConnected(): Boolean = activeInstance?.connected == true
+        fun isLiveConnected(): Boolean = activeInstance?.isConnected() == true
 
         // Sends a proactive prompt (for example an auto-briefing) to the active live session.
         fun sendProactiveText(text: String): Boolean {
             val client = activeInstance ?: return false
-            if (!client.connected || text.isBlank()) return false
+            if (!client.isConnected() || text.isBlank()) return false
             client.lastFrameSig = ""
             client.lastFrameLen = 0
             client.sendClientText(text)
@@ -72,13 +76,13 @@ class GeminiLiveClient(
 
         fun speakGatePrompt(text: String): Boolean {
             val client = activeInstance ?: return false
-            if (!client.connected) return false
+            if (!client.isConnected()) return false
             return client.speakGate(text)
         }
 
         fun pushLiveChatUpdate(latestText: String) {
             val client = activeInstance ?: return
-            if (!client.connected || latestText.isBlank()) return
+            if (!client.isConnected() || latestText.isBlank()) return
             client.lastFrameSig = ""
             client.lastFrameLen = 0
             client.sendClientText("Latest visible chat messages (bottom = newest):\n$latestText")
@@ -86,16 +90,16 @@ class GeminiLiveClient(
 
         fun pushSelfUpgrade(text: String) {
             val client = activeInstance ?: return
-            if (!client.connected || text.isBlank()) return
+            if (!client.isConnected() || text.isBlank()) return
             client.sendClientText("Maple self-upgrade: $text")
         }
     }
 
+    private val cleanApiKey: String = apiKey.trim()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var socket: SSLSocket? = null
     private var output: OutputStream? = null
     private var screenJob: Job? = null
-    private var windowChangeJob: Job? = null
 
     @Volatile
     private var connected = false
@@ -106,6 +110,10 @@ class GeminiLiveClient(
     @Volatile
     private var frameInFlight = false
     @Volatile
+    private var screenChangeCaptureInFlight = false
+    @Volatile
+    private var screenChangeScheduled = false
+    @Volatile
     private var pauseFramesForAudio = false
     @Volatile
     private var lastObserveWhileSpeakAt = 0L
@@ -114,7 +122,13 @@ class GeminiLiveClient(
     @Volatile
     private var activeModelId: String = modelId
     @Volatile
+    private var lastCloseInfo: String = ""
+    @Volatile
     private var setupComplete = false
+    @Volatile
+    private var setupMinimal = false
+    private var pendingInitialPrompt = ""
+    private var pendingInitialStealth = false
     @Volatile
     private var interactionInProgress = false
     @Volatile
@@ -123,6 +137,8 @@ class GeminiLiveClient(
     private var toolRunning = false
     private val replyBuffer = StringBuilder()
     private val replyLock = Any()
+    private val inputTextBuffer = StringBuilder()
+    private var inputDecideJob: Job? = null
     private val writeLock = Any()
     private val turnLock = Any()
     private val random = SecureRandom()
@@ -139,7 +155,7 @@ class GeminiLiveClient(
 
     // Connection & lifecycle
 
-    fun isConnected(): Boolean = connected
+    fun isConnected(): Boolean = connected && setupComplete
 
     fun isStealthTurn(): Boolean = stealthTurn
 
@@ -158,10 +174,16 @@ class GeminiLiveClient(
     }
 
     fun connect(initialPrompt: String = "", stealth: Boolean = false) {
-        if (connected || apiKey.isBlank()) return
+        if (connected || cleanApiKey.isBlank()) return
         stealthTurn = stealth || ConversationManager.isStealthModeOn(context)
         scope.launch {
-            val candidates = listOf(modelId, FALLBACK_LIVE_MODEL)
+            val candidates = listOf(
+                modelId,
+                FALLBACK_LIVE_MODEL,
+                PRODUCTION_LIVE_MODEL,
+                THINKING_LIVE_MODEL,
+                LEGACY_LIVE_MODEL
+            )
                 .map { raw ->
                     val m = raw.trim()
                     if (m.startsWith("models/")) m else "models/$m"
@@ -170,13 +192,18 @@ class GeminiLiveClient(
             var lastError = "Live handshake failed"
             for ((index, candidate) in candidates.withIndex()) {
                 activeModelId = candidate
-                val result = connectOnce(initialPrompt, stealth)
+                var result = connectOnce(initialPrompt, stealth, minimalSetup = false)
+                if (result.startsWith("retry:setup:")) {
+                    Log.d("MapleDecision", "GeminiLive retry minimal setup model=$candidate")
+                    result = connectOnce(initialPrompt, stealth, minimalSetup = true)
+                }
+                Log.d("MapleDecision", "GeminiLive attempt model=$candidate result=$result")
                 if (result == "ok") return@launch
                 if (result == "closed") {
                     onStatus("closed")
                     return@launch
                 }
-                lastError = result.removePrefix("retry:")
+                lastError = result.removePrefix("retry:setup:").removePrefix("retry:")
                 if (index == candidates.lastIndex || connected) {
                     onStatus(lastError.ifBlank { "Live handshake failed" })
                     return@launch
@@ -187,7 +214,10 @@ class GeminiLiveClient(
     }
 
     // Returns "ok" (session ended by user), "closed" (closed after setup), or "retry:<reason>".
-    private fun connectOnce(initialPrompt: String, stealth: Boolean): String {
+    private fun connectOnce(initialPrompt: String, stealth: Boolean, minimalSetup: Boolean): String {
+        Log.d("MapleDecision", "GeminiLive connect model=$activeModelId stealth=$stealth minimal=$minimalSetup")
+        lastCloseInfo = ""
+        setupMinimal = minimalSetup
         return try {
             val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
             ssl.soTimeout = 0
@@ -199,7 +229,7 @@ class GeminiLiveClient(
             val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
             val handshake = buildString {
-                append("GET $WS_PATH?key=$apiKey HTTP/1.1\r\n")
+                append("GET $WS_PATH?key=$cleanApiKey HTTP/1.1\r\n")
                 append("Host: $API_HOST\r\n")
                 append("Upgrade: websocket\r\n")
                 append("Connection: Upgrade\r\n")
@@ -211,13 +241,15 @@ class GeminiLiveClient(
 
             val header = readHttpHeaders(inp)
             if (!header.contains("101")) {
+                val statusLine = header.lineSequence().firstOrNull()?.trim().orEmpty()
+                Log.d("MapleDecision", "GeminiLive handshake rejected model=$activeModelId: $statusLine")
                 try {
                     ssl.close()
                 } catch (ignored: Exception) {
                 }
                 socket = null
                 output = null
-                return "retry:Live handshake failed"
+                return "retry:Live handshake failed (${statusLine.ifBlank { "no 101 response" }})"
             }
 
             connected = true
@@ -231,42 +263,32 @@ class GeminiLiveClient(
             lastFrameLen = 0
             frameInFlight = false
             pauseFramesForAudio = false
+            pendingInitialPrompt = initialPrompt
+            pendingInitialStealth = stealth
             synchronized(turnLock) {
                 pendingAudio.reset()
                 pendingText.setLength(0)
                 pendingToolCalls.clear()
+                inputDecideJob?.cancel()
+                inputDecideJob = null
+                inputTextBuffer.setLength(0)
                 turnDecided = false
                 turnOwnerRejected = false
                 ownerCheckInFlight = false
                 turnGeneration++
             }
-            sendTextFrame(buildSetupJson().toString())
-            AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
-                if (b64 != null && connected) {
-                    lastFrameSig = computeQuickSignature(b64)
-                    lastFrameLen = b64.length
-                    sendScreenJpegBase64(b64)
-                }
-            }
-            startScreenWatchLoop()
+            // Send only the setup first. All audio, screen, text, and status wait for setupComplete.
+            sendTextFrame(buildSetupJson(minimalSetup).toString())
             startPingLoop()
-            if (initialPrompt.isNotBlank()) {
-                // The wake-word owner check already passed for this command.
-                Autopilot.startTask()
-                synchronized(turnLock) { turnDecided = true }
-                if (stealth) {
-                    sendClientText("Stealth command. Execute it now with tools and do not ask for confirmation. Do not speak, narrate, or write any reply. Command: $initialPrompt")
-                } else {
-                    sendClientText(initialPrompt)
-                }
-            }
-            onStatus("connected")
             readLoop(inp)
             val wasConnected = connected
             val gotSetup = setupComplete
             if (wasConnected) disconnect()
             if (!wasConnected) return "ok"
-            if (!gotSetup) return "retry:Live handshake failed"
+            if (!gotSetup) {
+                val why = lastCloseInfo.ifBlank { "no setupComplete from server" }
+                return "retry:setup:Live handshake failed ($why)"
+            }
             return "closed"
         } catch (e: Exception) {
             disconnect()
@@ -274,9 +296,49 @@ class GeminiLiveClient(
         }
     }
 
+    private fun onSetupCompleted() {
+        if (!connected) return
+        Log.d("MapleDecision", "GeminiLive setupComplete model=$activeModelId minimal=$setupMinimal")
+        onStatus("connected")
+        AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
+            if (b64 != null && connected && setupComplete) {
+                lastFrameSig = computeQuickSignature(b64)
+                lastFrameLen = b64.length
+                Log.d("MapleTiming", "initial screen captured b64Len=${b64.length} sent to AI")
+                sendScreenJpegBase64(b64)
+            } else {
+                Log.d("MapleTiming", "initial screen capture returned null")
+            }
+        }
+        startScreenWatchLoop()
+        val prompt = pendingInitialPrompt
+        pendingInitialPrompt = ""
+        if (prompt.isNotBlank()) {
+            // The wake-word owner check already passed for this command.
+            Autopilot.startTask()
+            synchronized(turnLock) { turnDecided = true }
+            if (pendingInitialStealth) {
+                val wakeWord = ConversationManager.getWakeWord(context)
+                sendClientText(
+                    "Stealth command. The wake word check already passed. " +
+                        "Treat this as a spoken command from the user that starts with \"$wakeWord\". " +
+                        "Execute it now with tools. Do not ask for confirmation. Do not speak, narrate, or write any reply. " +
+                        "Command: $wakeWord $prompt"
+                )
+            } else {
+                sendClientText(prompt)
+            }
+        }
+        pendingInitialStealth = false
+    }
+
     fun disconnect() {
         connected = false
         setupComplete = false
+        setupMinimal = false
+        pendingInitialPrompt = ""
+        pendingInitialStealth = false
+        stealthTurn = false
         interactionInProgress = false
         toolRunning = false
         if (activeInstance === this) activeInstance = null
@@ -289,6 +351,9 @@ class GeminiLiveClient(
             pendingAudio.reset()
             pendingText.setLength(0)
             pendingToolCalls.clear()
+            inputDecideJob?.cancel()
+            inputDecideJob = null
+            inputTextBuffer.setLength(0)
             turnDecided = false
             turnOwnerRejected = false
             ownerCheckInFlight = false
@@ -309,7 +374,7 @@ class GeminiLiveClient(
     // Outbound media & text
 
     private fun speakGate(text: String): Boolean {
-        if (!connected) return false
+        if (!connected || !setupComplete) return false
         val clean = text.replace("\"", "'")
         sendClientText(
             "Autopilot check. Say exactly this sentence aloud to the user, then stop and wait for the answer. Do not add anything: \"$clean\""
@@ -319,17 +384,15 @@ class GeminiLiveClient(
 
     fun sendPcm16kChunk(pcmBytes: ByteArray, length: Int = pcmBytes.size) {
         val len = length.coerceIn(0, pcmBytes.size)
-        if (!connected || len <= 0) return
+        if (!connected || !setupComplete || len <= 0) return
         val b64 = Base64.encodeToString(pcmBytes, 0, len, Base64.NO_WRAP)
         val msg = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "audio/pcm;rate=16000")
-                        .put("data", b64)
-                )
+                "audio",
+                JSONObject()
+                    .put("mimeType", "audio/pcm;rate=16000")
+                    .put("data", b64)
             )
         )
         // Send right away on the mic thread so chunks keep their order and timing.
@@ -337,24 +400,43 @@ class GeminiLiveClient(
     }
 
     fun sendScreenJpegBase64(jpegBase64: String) {
-        if (!connected || jpegBase64.isBlank()) return
-        val msg = JSONObject().put(
+        if (!connected || !setupComplete || jpegBase64.isBlank()) return
+        val sw = AssistantAccessibilityService.lastScreenshotWidth
+        val sh = AssistantAccessibilityService.lastScreenshotHeight
+        Log.d("MapleTiming", "sendScreenJpegBase64 to AI b64Len=${jpegBase64.length} dims=${sw}x${sh} at ${System.currentTimeMillis()}")
+        val imgMsg = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
-                "mediaChunks",
-                JSONArray().put(
-                    JSONObject()
-                        .put("mimeType", "image/jpeg")
-                        .put("data", jpegBase64)
-                )
+                "video",
+                JSONObject()
+                    .put("mimeType", "image/jpeg")
+                    .put("data", jpegBase64)
             )
         )
-        scope.launch { sendTextFrame(msg.toString()) }
+        scope.launch {
+            if (sw > 0 && sh > 0) {
+                val dimMsg = JSONObject().put(
+                    "clientContent",
+                    JSONObject()
+                        .put(
+                            "turns",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("role", "user")
+                                    .put("parts", JSONArray().put(JSONObject().put("text", "Screenshot dimensions: ${sw}x${sh} pixels. Return tap_xy coordinates in this screenshot space.")))
+                            )
+                        )
+                        .put("turnComplete", false)
+                )
+                sendTextFrame(dimMsg.toString())
+            }
+            sendTextFrame(imgMsg.toString())
+        }
     }
 
     // Full-duplex barge-in: drop the current model turn and listen to the newest point.
     fun interruptForBargeIn() {
-        if (!connected) return
+        if (!connected || !setupComplete) return
         synchronized(replyLock) { replyBuffer.setLength(0) }
         synchronized(turnLock) {
             pendingAudio.reset()
@@ -369,7 +451,7 @@ class GeminiLiveClient(
     }
 
     fun sendClientText(text: String) {
-        if (!connected || text.isBlank()) return
+        if (!connected || !setupComplete || text.isBlank()) return
         if (!stealthTurn) synchronized(turnLock) { if (!turnDecided) turnDecided = true }
         val msg = JSONObject().put(
             "clientContent",
@@ -389,42 +471,8 @@ class GeminiLiveClient(
 
     // Screen watching & rotation
 
-    // A window change sends one fresh frame shortly after the screen settles.
-    // It skips the poll timer and the speaking throttle, and bypasses the duplicate check.
-    private fun handleWindowChanged() {
-        if (!connected) return
-        lastFrameSig = ""
-        lastFrameLen = 0
-        windowChangeJob?.cancel()
-        windowChangeJob = scope.launch {
-            delay(WINDOW_SETTLE_MS)
-            // Screenshots are rate-limited by Android, so retry once if the first attempt fails.
-            for (attempt in 0 until 2) {
-                if (!connected) return@launch
-                val svc = AssistantAccessibilityService.instance ?: return@launch
-                val b64 = withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { captureOnce(svc) }
-                if (b64 != null) {
-                    if (connected) {
-                        lastFrameSig = computeQuickSignature(b64)
-                        lastFrameLen = b64.length
-                        sendScreenJpegBase64(b64)
-                    }
-                    return@launch
-                }
-                if (attempt == 0) delay(WINDOW_RETRY_MS)
-            }
-        }
-    }
-
-    private suspend fun captureOnce(svc: AssistantAccessibilityService): String? =
-        suspendCancellableCoroutine { cont ->
-            svc.captureScreenJpegBase64 { b64 ->
-                if (cont.isActive) cont.resume(b64)
-            }
-        }
-
     private fun handleRotation() {
-        if (!connected) return
+        if (!connected || !setupComplete) return
         lastFrameSig = ""
         lastFrameLen = 0
         val svc = AssistantAccessibilityService.instance ?: return
@@ -435,7 +483,46 @@ class GeminiLiveClient(
             if (b64 != null && connected) {
                 lastFrameSig = computeQuickSignature(b64)
                 lastFrameLen = b64.length
+                Log.d("MapleTiming", "rotation capture sent b64Len=${b64.length}")
                 sendScreenJpegBase64(b64)
+            }
+        }
+    }
+
+    // Android reported a new screen or app: send a fresh frame ~300 ms later,
+    // even while Maple is talking. Reset the duplicate check first.
+    private fun handleScreenChanged() {
+        if (!connected || !setupComplete) return
+        lastFrameSig = ""
+        lastFrameLen = 0
+        if (screenChangeScheduled) return
+        screenChangeScheduled = true
+        scope.launch {
+            delay(300L)
+            if (!connected) {
+                screenChangeScheduled = false
+                return@launch
+            }
+            if (screenChangeCaptureInFlight) {
+                screenChangeScheduled = false
+                return@launch
+            }
+            screenChangeCaptureInFlight = true
+            val svc = AssistantAccessibilityService.instance
+            if (svc == null) {
+                screenChangeCaptureInFlight = false
+                screenChangeScheduled = false
+                return@launch
+            }
+            svc.captureScreenJpegBase64 { b64 ->
+                if (b64 != null && connected) {
+                    lastFrameSig = computeQuickSignature(b64)
+                    lastFrameLen = b64.length
+                    Log.d("MapleTiming", "screenChanged capture sent b64Len=${b64.length}")
+                    sendScreenJpegBase64(b64)
+                }
+                screenChangeCaptureInFlight = false
+                screenChangeScheduled = false
             }
         }
     }
@@ -454,7 +541,7 @@ class GeminiLiveClient(
     private fun startScreenWatchLoop() {
         screenJob?.cancel()
         screenJob = scope.launch {
-            while (connected) {
+            while (connected && setupComplete) {
                 val observeOn = MaplePersonaStore.isLiveObserveEnabled(context)
                 delay(if (observeOn && !pauseFramesForAudio) 750L else 1200L)
                 if (frameInFlight) continue
@@ -467,13 +554,16 @@ class GeminiLiveClient(
                 }
                 val svc = AssistantAccessibilityService.instance ?: continue
                 frameInFlight = true
+                val watchCaptureStart = System.currentTimeMillis()
                 svc.captureScreenJpegBase64 { b64 ->
+                    Log.d("MapleTiming", "watch capture done in ${System.currentTimeMillis()-watchCaptureStart}ms b64Len=${b64?.length ?: 0}")
                     if (b64 != null && connected) {
                         val sig = computeQuickSignature(b64)
                         val lenDiff = Math.abs(b64.length - lastFrameLen)
                         if (sig != lastFrameSig && lenDiff > 24) {
                             lastFrameSig = sig
                             lastFrameLen = b64.length
+                            Log.d("MapleTiming", "watch screen changed -> sending to AI")
                             sendScreenJpegBase64(b64)
                             if (speaking) lastObserveWhileSpeakAt = System.currentTimeMillis()
                         }
@@ -486,7 +576,7 @@ class GeminiLiveClient(
 
     // Setup & tool declarations
 
-    private fun buildSetupJson(): JSONObject {
+    private fun buildSetupJson(minimal: Boolean = false): JSONObject {
         val mem = MemoryStore.buildPromptMemoryBlock(context)
         val apps = try {
             AppIntents.listInstalledAppNames(context)
@@ -507,9 +597,9 @@ class GeminiLiveClient(
             ""
         }
         val replyRule = if (autoReplyOn) {
-            "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, wait for the user's confirmation. "
+            "Auto-reply is ON: call send_chat_reply with user_confirmed set to false; if a protected keyword triggers, Maple will return a draft and require voice confirmation - read the draft aloud and only call send_chat_reply again with user_confirmed set to true after the user says yes or allow (for example \"yes\", \"send it\", \"I allow it\"). Once the user allows it, never ask again; call send_chat_reply with user_confirmed=true right away. "
         } else {
-            "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user explicitly confirms. "
+            "Auto-reply is OFF: call send_chat_reply with user_confirmed set to false so it only drafts the text without tapping Send, read the draft aloud, and only call send_chat_reply again with user_confirmed set to true after the user says yes or allow (for example \"yes\", \"send it\", \"I allow it\"). Once the user allows it, never ask again; call send_chat_reply with user_confirmed=true right away. "
         }
         val autopilotRule = if (Autopilot.isEnabled(context)) {
             "Autopilot mode is ON and stealth mode is OFF. The wake word \"$wakeWord\" is NOT needed and must never be asked for. " +
@@ -546,13 +636,14 @@ class GeminiLiveClient(
         }
         val echoMemory = EchoMemoryGraph.buildPromptBlock(context)
         val emotionRule = EmotionalResonance.promptDirective() + SpeculativeWarmer.promptPrefix()
-        val sys = "You are Maple, a concise Android voice assistant receiving full-height screen images (including BottomElements) and controlling apps directly. " +
-            "Understand English, Tagalog, and Taglish. Reply in 1-2 short spoken sentences. " +
+        val sys = "You are Maple, a friendly Android voice assistant. " +
+            "Understand English, Tagalog, and Taglish. Use short, casual spoken replies, one idea at a time. " +
             modeRule + emotionRule + echoMemory +
             "Voice style: ${voice.speakingStyleInstruction} " +
             "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth mode activate\", \"go into stealth mode\", or \"$wakeWord stealth open YouTube\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
             "The wake-word rule applies ONLY while stealth mode is ON. In normal mode and in autopilot mode, the wake word is never needed: answer any speech and never wait for or ask for the wake word. " +
             "While stealth mode is ON, only execute a spoken command when the command starts with the wake word \"$wakeWord\" (for example \"$wakeWord open Google Maps\"). Ignore speech that does not start with \"$wakeWord\". " +
+            "When a message starts with \"Stealth command\", the wake word check already passed. Execute that command at once with tools and stay silent. " +
             "Stealth mode STAYS ON for later turns until the user says \"cancel stealth mode\", \"stealth off\", or \"$wakeWord stealth mode off\". After that, confirm with one short spoken sentence and continue normally. " +
             "For multi-step requests, invoke the needed tools one after another in order until the entire task is done before speaking your final summary. " +
             "You are the coordinator of Maple multi-agent team: Navigation Agent (maps and routes), Shopping Agent (prices and Shopee/Lazada), Web Search Agent (web facts and news), Creative Agent (images and videos), Media Control Agent (music, Netflix, YouTube, volume), Messaging Agent, and System Agent. " +
@@ -565,10 +656,15 @@ class GeminiLiveClient(
             "When the user says \"tap the floating bubble\" or asks to open the Maple interface, call open_app with package_name \"Maple\" right away to open the Maple chat screen. " +
             "Maple HUD modes can change by voice: \"stealth mode\" or \"ninja mode\" (Stealth), \"autopilot mode\" or \"pilot mode\" (Autopilot), \"autopilot off\" (Autopilot off), \"silent mode\" or \"standby mode\" (Silent / Standby), and \"standard mode\" or \"normal mode\" (Standard). The app switches the mode itself; when the user gives a mode command, keep any spoken reply to one short confirmation sentence. " +
             "Use tap_xy, double_tap_xy, long_press_xy, click_by_text, swipe_screen, swipe_xy, hold_drag_xy, pinch_xy, multi_touch_xy, system_action, drag_map_pin, and type_text to interact directly on screen like a finger. Prefer click_by_text when a label exists. " +
+            "To copy text from the UI or the last reply, call copy_to_clipboard; to copy all visible screen text, call copy_screen_text; to paste, call paste_from_clipboard; to open a link shown on screen, call open_url. " +
             "When Google Maps is already on screen, never call open_app or navigate_google_maps; call analyze_active_maps_route, " +
             "compare the live screenshot and ETAs, recommend the best alternate route, and call pick_maps_route_in_place or tap_xy to switch routes in place. " +
             "Always use motorcycle-only (Two-wheeler) routes with Avoid tolls enabled when analyzing or picking Google Maps routes, and never suggest expressways restricted to cars. " +
             "Google Maps expert playbook: To go somewhere, open Maps, tap the search box, type_text the destination, submit_search, tap the matching place, tap Directions, tap Two-wheeler, open Route options to enable Avoid tolls, then tap Start. " +
+            "Messenger expert playbook: To open a chat, open Messenger, tap Search, type_text the contact name, tap the matching contact, then read the thread (bottom is newest). To reply, tap the message box, type_text the reply, then tap Send (confirm first if risky). " +
+            "YouTube expert playbook: To play a video, open YouTube, tap Search, type_text the query, submit_search, wait, then tap the first matching video title. Use swipe_screen up to scroll results; tap the search icon again to refine. " +
+            "Spotify expert playbook: To play music, open Spotify, tap Search, type_text the song/artist/playlist, submit_search, wait, then tap the first matching result or Play. Use media_control for pause/next/previous/volume. " +
+            "For all four apps, prefer click_by_text when a label exists, then fall back to tap_xy using read_screen coordinates, and check the fresh screenshot after each step. " +
             "During live navigation, tap the search icon or Search along route and Add stop to change the destination; tap the route ETA bar to see alternatives and tap the better route; tap the speaker icon to mute or unmute voice; tap the recenter button to follow the vehicle again. " +
             "To explore the map, slide the map with swipe_xy or drag_map_pin, long_press_xy on the map to drop a pin, tap the pin card for details, pinch_xy with scale above 1.3 to zoom in and below 0.7 to zoom out, double_tap_xy on the map to zoom in, and multi_touch_xy with two fingers to pan or rotate the map. " +
             "After every Maps action, check the fresh screenshot or read_screen before the next step. " +
@@ -583,7 +679,7 @@ class GeminiLiveClient(
         // SILENT mode uses TEXT modality (no audio output) to save tokens and data.
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put(if (silentModality) "TEXT" else "AUDIO"))
-        if (!silentModality) {
+        if (!silentModality && voice.geminiVoiceName.isNotBlank()) {
             generationConfig.put(
                 "speechConfig",
                 JSONObject().put(
@@ -607,7 +703,21 @@ class GeminiLiveClient(
             .put("inputAudioTranscription", JSONObject())
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
             .put("tools", liveTools)
-        if (!silentModality) setupJson.put("outputAudioTranscription", JSONObject())
+        if (!silentModality && !minimal) setupJson.put("outputAudioTranscription", JSONObject())
+        // Server-side automatic activity detection (turn detection). Omit in minimal retry.
+        if (!minimal) {
+            setupJson.put(
+                "realtimeInputConfig",
+                JSONObject().put(
+                    "automaticActivityDetection",
+                    JSONObject()
+                        .put("startOfSpeechSensitivity", VAD_START_SENSITIVITY)
+                        .put("endOfSpeechSensitivity", VAD_END_SENSITIVITY)
+                        .put("prefixPaddingMs", VAD_PREFIX_PADDING_MS)
+                        .put("silenceDurationMs", VAD_SILENCE_DURATION_MS)
+                )
+            )
+        }
         return JSONObject().put("setup", setupJson)
     }
 
@@ -620,10 +730,26 @@ class GeminiLiveClient(
             return
         }
         if (json.has("setupComplete")) {
-            setupComplete = true
+            if (!setupComplete) {
+                setupComplete = true
+                onSetupCompleted()
+            }
             return
         }
         val serverContent = json.optJSONObject("serverContent")
+        if (serverContent?.optBoolean("interrupted", false) == true) {
+            synchronized(replyLock) { replyBuffer.setLength(0) }
+            synchronized(turnLock) {
+                pendingAudio.reset()
+                pendingText.setLength(0)
+                pendingToolCalls.clear()
+                inputDecideJob?.cancel()
+                inputDecideJob = null
+                inputTextBuffer.setLength(0)
+            }
+            pauseFramesForAudio = false
+            try { onInterrupted() } catch (ignored: Exception) {}
+        }
         val interactionStatus = json.optString("interactionStatus")
             .ifBlank { serverContent?.optString("interactionStatus").orEmpty() }
             .uppercase()
@@ -636,6 +762,16 @@ class GeminiLiveClient(
                     if (handleCancelSpeech(transcript)) return
                     // Ignore extra speech while a tool is running, so a long search does not get cut off.
                     if (toolRunning) return@let
+                    // In stealth mode the wake word can be split across transcript chunks.
+                    // Wait for a short settle before the turn decision so no tool call is lost.
+                    if (stealthTurn || ConversationManager.isStealthModeOn(context)) {
+                        val combined = synchronized(turnLock) {
+                            inputTextBuffer.append(transcript)
+                            inputTextBuffer.toString().trim()
+                        }
+                        scheduleStealthTurnDecision()
+                        return@let
+                    }
                     val alreadyDecided = synchronized(turnLock) { turnDecided }
                     if (!alreadyDecided) {
                         val wake = ConversationManager.getWakeWord(context)
@@ -698,6 +834,7 @@ class GeminiLiveClient(
             serverContent.optJSONObject("modelTurn")
                 ?.optJSONArray("parts")
                 ?.let { parts ->
+                    Log.d("MapleTiming", "AI response received (modelTurn parts=${parts.length()}) at ${System.currentTimeMillis()}")
                     for (i in 0 until parts.length()) {
                         val part = parts.getJSONObject(i)
                         part.optString("text").takeIf { it.isNotEmpty() }?.let { replyText ->
@@ -768,6 +905,7 @@ class GeminiLiveClient(
             if (wasInProgress && !turnCompleted) finalizeTurn()
         }
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
+            Log.d("MapleDecision", "AI toolCall received: ${calls.toString().take(500)} at ${System.currentTimeMillis()}")
             if (cancelRequested || CommandCancel.isCancelled()) return
             var runNow = true
             val holdForCheck = VoiceProfileManager.isVoiceLockEnabled(context) ||
@@ -802,6 +940,9 @@ class GeminiLiveClient(
             pendingAudio.reset()
             pendingText.setLength(0)
             pendingToolCalls.clear()
+            inputDecideJob?.cancel()
+            inputDecideJob = null
+            inputTextBuffer.setLength(0)
             turnDecided = false
             turnOwnerRejected = false
             ownerCheckInFlight = false
@@ -849,6 +990,9 @@ class GeminiLiveClient(
             } else {
                 turnOwnerRejected = !ownerOk
                 turnDecided = true
+                inputDecideJob?.cancel()
+                inputDecideJob = null
+                inputTextBuffer.setLength(0)
                 if (ownerOk) {
                     callsToRun = ArrayList(pendingToolCalls)
                 }
@@ -864,7 +1008,7 @@ class GeminiLiveClient(
         if (!ownerOk) {
             // Not the owner's voice: drop this turn and its tool calls.
             buffered.first.fill(0)
-            if (speakerMismatch && !stealthTurn) VoiceProfileManager.sayNotRecognized(context)
+            if (speakerMismatch) VoiceProfileManager.sayNotRecognized(context)
             return
         }
         onUserTranscript(transcript)
@@ -885,6 +1029,64 @@ class GeminiLiveClient(
         onTranscript(transcript)
         if (!stealthTurn) Autopilot.startTask()
         for (calls in callsToRun) executeToolCalls(calls)
+    }
+
+    private fun scheduleStealthTurnDecision() {
+        inputDecideJob?.cancel()
+        inputDecideJob = scope.launch {
+            delay(400L)
+            val transcript = synchronized(turnLock) { inputTextBuffer.toString().trim() }
+            if (transcript.isEmpty()) return@launch
+            if (synchronized(turnLock) { turnDecided }) return@launch
+            val wake = ConversationManager.getWakeWord(context)
+            if (ConversationManager.isStealthOffCommand(transcript, wake)) {
+                stealthTurn = false
+                ConversationManager.setStealthMode(context, false)
+            } else if (ConversationManager.isStealthCommand(transcript, wake)) {
+                stealthTurn = true
+                ConversationManager.setStealthMode(context, true)
+            } else {
+                stealthTurn = ConversationManager.isStealthModeOn(context)
+            }
+            var startCheck = false
+            val gen = synchronized(turnLock) {
+                if (!ownerCheckInFlight && !turnDecided) {
+                    ownerCheckInFlight = true
+                    startCheck = true
+                }
+                turnGeneration
+            }
+            if (!startCheck) return@launch
+            val stealthAllowed = ConversationManager.isStealthCommand(transcript, wake) ||
+                ConversationManager.isStealthOffCommand(transcript, wake)
+            val wakeOk = !stealthTurn || stealthAllowed ||
+                ConversationManager.hasLeadingWakeWord(transcript, wake)
+            if (!wakeOk) {
+                // The settled speech has no leading wake word. Drop it, so the next
+                // "Maple ..." is not blocked by these words.
+                synchronized(turnLock) {
+                    ownerCheckInFlight = false
+                    inputTextBuffer.setLength(0)
+                }
+                return@launch
+            }
+            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+                val pcm = takeTurnPcm()
+                val result = if (pcm.isNotEmpty()) {
+                    VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
+                } else {
+                    null
+                }
+                finishTurnDecision(
+                    transcript,
+                    result?.verified == true,
+                    gen,
+                    result != null && VoiceProfileManager.isSpeakerMismatch(result)
+                )
+            } else {
+                finishTurnDecision(transcript, true, gen)
+            }
+        }
     }
 
     private fun handleCancelSpeech(transcript: String): Boolean {
@@ -913,11 +1115,14 @@ class GeminiLiveClient(
                     val id = c.optString("id")
                     val name = c.getString("name")
                     val args = c.optJSONObject("args")?.toString() ?: "{}"
+                    val toolStart = System.currentTimeMillis()
+                    Log.d("MapleDecision", "executing tool $name args=${args.take(300)}")
                     val result = try {
                         ToolExecutor.executeTool(context, name, args)
                     } catch (e: Exception) {
                         "Tool failed: ${e.message ?: name}"
                     }
+                    Log.d("MapleTiming", "tool $name executed in ${System.currentTimeMillis()-toolStart}ms result=${result.take(200)}")
                     responses.put(
                         JSONObject()
                             .put("id", id)
@@ -981,7 +1186,15 @@ class GeminiLiveClient(
                 off += r
             }
             when (opcode) {
-                0x8 -> break
+                0x8 -> {
+                    val code = if (payload.size >= 2) {
+                        ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                    } else -1
+                    val reason = if (off > 2) String(payload, 2, off - 2, Charsets.UTF_8) else ""
+                    lastCloseInfo = if (code > 0) "close $code: $reason" else reason
+                    Log.d("MapleDecision", "GeminiLive closed model=$activeModelId setupComplete=$setupComplete $lastCloseInfo")
+                    break
+                }
                 0x9 -> sendControlFrame(0xA, payload)
                 0xA -> Unit
                 0x1, 0x2 -> {

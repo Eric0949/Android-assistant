@@ -13,6 +13,10 @@ object ChatUiBridge {
     val messages = mutableStateListOf<ChatMessageItem>()
     var isResponding by mutableStateOf(false)
         private set
+
+    @Volatile
+    var lastAssistantText: String = ""
+        private set
     var status by mutableStateOf("")
         private set
 
@@ -72,7 +76,10 @@ object ChatUiBridge {
                     extraImages = images
                 )
             )
-            if (clean.isNotEmpty()) liveAssistantListener?.invoke(clean, links)
+            if (clean.isNotEmpty()) {
+            lastAssistantText = clean
+            liveAssistantListener?.invoke(clean, links)
+        }
         }
     }
 

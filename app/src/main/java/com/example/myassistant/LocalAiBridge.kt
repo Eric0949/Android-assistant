@@ -103,6 +103,12 @@ object LocalAiBridge {
             }
         }
 
+        // 2b. Fast path: exact reply cache hit avoids the Web AI bridge round trip.
+        val cachedExact = WebAiBridge.lookupCachedReplyExact(context, clean)
+        if (cachedExact.isNotBlank()) {
+            return AskResult(true, cachedExact, fromCache = true, source = "cache")
+        }
+
         // 3. Primary online zero-token brain: Web AI bridge with full context.
         if (online && WebAiBridge.loadConfig(context).enabled) {
             onStatusUpdate("Searching web...")
@@ -113,7 +119,7 @@ object LocalAiBridge {
                     jpegBytes = jpegBytes,
                     screenContext = screenContext,
                     onProgress = { onStatusUpdate(it) },
-                    showPopup = true
+                    showPopup = !MaplePersonaStore.getActiveModeBehavior().hideMessagePreviews
                 )
             } catch (e: Exception) {
                 WebAiResult(false, "Web AI bridge error: ${e.message ?: "unknown error"}")
@@ -204,6 +210,9 @@ object LocalAiBridge {
     // Compact local prompt: system prompt plus the top 2-3 relevant vault memories.
     fun buildCompactLocalPrompt(context: Context, userPrompt: String, screenContext: String = ""): String {
         val sb = StringBuilder(buildLocalSystemPrompt(context, screenContext))
+        // Keep the last assistant reply so follow-up questions keep context.
+        val last = ChatUiBridge.lastAssistantText.trim().take(240)
+        if (last.isNotBlank()) sb.append(" Last reply: ").append(last).append(". ")
         val vault = MemoryVault.buildPromptBlock(context, userPrompt, 3)
         if (vault.isNotBlank()) sb.append(' ').append(vault)
         return sb.toString().trim()
@@ -212,7 +221,7 @@ object LocalAiBridge {
     // Compact local system prompt: active mode + voice style + up to 3 notes + screen snippet.
     private fun buildLocalSystemPrompt(context: Context, screenContext: String): String {
         val sb = StringBuilder()
-        sb.append("You are Maple, a concise offline Android assistant. Reply in 1-2 short sentences. ")
+        sb.append("You are Maple, a concise offline Android assistant. Reply in 1-2 short sentences. Answer only the user's question. If you do not know, say so. Do not add unrelated facts. ")
         val behavior = MaplePersonaStore.getActiveModeBehavior()
         sb.append("HUD mode: ").append(AIAvatar.hudMode.label).append(". ")
         if (behavior.hideMessagePreviews) sb.append("Stealth: ultra-brief and discreet. ")
@@ -221,7 +230,7 @@ object LocalAiBridge {
         val notes = LongTermMemoryStore.getAll(context)
             .sortedByDescending { it.updatedAt }
             .map { it.text }
-            .take(3)
+            .take(5)
         if (notes.isNotEmpty()) sb.append("Notes: ").append(notes.joinToString("; ")).append(" ")
         if (screenContext.isNotBlank()) {
             sb.append("Screen: ").append(screenContext.trim().take(400))

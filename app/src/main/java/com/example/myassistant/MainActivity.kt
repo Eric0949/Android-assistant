@@ -2,6 +2,7 @@ package com.example.myassistant
 
 import android.Manifest
 import android.app.AlertDialog as AndroidAlertDialog
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,7 +18,10 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -55,6 +59,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -68,11 +73,13 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -94,12 +101,14 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
@@ -185,6 +194,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showVoiceEnrollDialog by mutableStateOf(false)
     private var voiceEnrollRunning by mutableStateOf(false)
     private var voiceEnrollResult by mutableStateOf<String?>(null)
+    private var voiceEnrollNotice by mutableStateOf<String?>(null)
     private var voiceEnrollState by mutableStateOf(VoiceProfileManager.EnrollmentUiState())
 
     private var currentWakeWord by mutableStateOf("maple")
@@ -200,6 +210,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var avatarStyle by mutableStateOf(MapleAvatarStyle.HOLO)
     private var voiceStyle by mutableStateOf(MapleVoiceStyle.MAN)
     private var liveHudStyle by mutableStateOf(MapleLiveHudStyle.ORB)
+    private var waveConfig by mutableStateOf(HudConfig())
+    private var showWaveDialog by mutableStateOf(false)
     private var liveScreenObserve by mutableStateOf(true)
     private var hideCommandPrompt by mutableStateOf(true)
     private var installedAppsList by mutableStateOf(emptyList<Pair<String, String>>())
@@ -281,6 +293,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         avatarStyle = MaplePersonaStore.getAvatar(this)
         voiceStyle = MaplePersonaStore.getVoice(this)
         liveHudStyle = MaplePersonaStore.getLiveHud(this)
+        waveConfig = HudVisualizer.config(this)
         liveScreenObserve = MaplePersonaStore.isLiveObserveEnabled(this)
         hideCommandPrompt = MaplePersonaStore.isCommandPromptHidden(this)
         installedAppsList = AppIntents.listInstalledApps(this)
@@ -652,6 +665,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 speechRecognizer?.cancel()
                                 showControlsSheet = false
                                 voiceEnrollResult = null
+                                voiceEnrollNotice = null
                                 voiceEnrollRunning = false
                                 voiceEnrollState = VoiceProfileManager.EnrollmentUiState()
                                 showVoiceEnrollDialog = true
@@ -682,6 +696,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             },
                             onOpenPersona = { showControlsSheet = false; showPersonaDialog = true },
                             onOpenHudCustom = { showControlsSheet = false; showHudCustomDialog = true },
+                            onOpenWaveCustom = {
+                                waveConfig = HudVisualizer.config(this@MainActivity)
+                                showControlsSheet = false
+                                showWaveDialog = true
+                            },
                             onOpenWebAi = { showControlsSheet = false; showWebAiDialog = true },
                             onOpenUiAgent = { showControlsSheet = false; showUiAgentDialog = true },
                             onOpenApi = { showControlsSheet = false; showApiDialog = true },
@@ -787,6 +806,17 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showHudCustomDialog = false }
                         )
                     }
+                    if (showWaveDialog) {
+                        WaveCustomizeDialog(
+                            config = waveConfig,
+                            onChange = { updated ->
+                                waveConfig = updated
+                                HudVisualizer.updateConfig(this@MainActivity, updated)
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onDismiss = { showWaveDialog = false }
+                        )
+                    }
                     if (showWebAiDialog) WebAiBrowserDialog { showWebAiDialog = false }
                     if (showUiAgentDialog) UiAgentDialog { showUiAgentDialog = false }
                     if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
@@ -810,10 +840,23 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             result = voiceEnrollResult,
                             running = voiceEnrollRunning,
                             voiceNames = voiceProfileNames,
+                            notice = voiceEnrollNotice,
+                            onDeleteVoice = { name ->
+                                if (!voiceEnrollRunning) {
+                                    lifecycleScope.launch {
+                                        val res = VoiceProfileManager.deleteVoiceProfile(this@MainActivity, name)
+                                        voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this@MainActivity)
+                                        enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this@MainActivity)
+                                        voiceProfileNames = VoiceProfileManager.listVoiceProfiles(this@MainActivity).map { it.name }
+                                        voiceEnrollNotice = res
+                                    }
+                                }
+                            },
                             onStart = { name ->
                                 if (!voiceEnrollRunning) {
                                     voiceEnrollRunning = true
                                     voiceEnrollResult = null
+                                    voiceEnrollNotice = null
                                     lifecycleScope.launch {
                                         val res = VoiceProfileManager.enrollVoice(
                                             context = this@MainActivity,
@@ -974,9 +1017,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
             val webCfg = WebAiBridge.loadConfig(this@MainActivity)
             val searchIntent = AgentRouter.selectAgentForQuery(command) == AgentRole.WEB_SEARCH
-            // Use the Web AI bridge for web answers and image prompts only.
+            // Use the Web AI bridge for web answers only. Image prompts go through generateImageBitmap,
+            // which uses Web AI when enabled and falls back to Gemini.
             // App commands stay on the local agent and tools.
-            val wantsWebAi = searchIntent || RichMediaHelper.isImageGenerationPrompt(command)
+            val wantsWebAi = searchIntent && !RichMediaHelper.isImageGenerationPrompt(command)
             if (!stealth && webCfg.enabled && wantsWebAi && !RichMediaHelper.isVideoGenerationPrompt(command)) {
                 if (!LlmClient.isOnline(this@MainActivity)) {
                     val cached = SearchCache.find(this@MainActivity, command)
@@ -1713,6 +1757,91 @@ private fun HudCustomizeDialog(
 }
 
 @Composable
+private fun WaveCustomizeDialog(
+    config: HudConfig,
+    onChange: (HudConfig) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Voice Waves") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("Wave Style", style = MaterialTheme.typography.titleSmall)
+                WaveStyle.entries.forEach { style ->
+                    OutlinedButton(
+                        onClick = { onChange(config.copy(waveStyle = style)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (style == config.waveStyle) "${style.label} (Active)" else style.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Color Theme", style = MaterialTheme.typography.titleSmall)
+                WaveColorTheme.entries.forEach { theme ->
+                    OutlinedButton(
+                        onClick = { onChange(config.copy(theme = theme)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (theme == config.theme) "${theme.label} (Active)" else theme.label)
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Scale: ${String.format(Locale.US, "%.2f", config.scale)}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.scale,
+                    valueRange = HudVisualizer.SCALE_MIN..HudVisualizer.SCALE_MAX,
+                    onValueChange = { onChange(config.copy(scale = it)) }
+                )
+                Text("Glow: ${String.format(Locale.US, "%.2f", config.glowIntensity)}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.glowIntensity,
+                    valueRange = HudVisualizer.GLOW_MIN..HudVisualizer.GLOW_MAX,
+                    onValueChange = { onChange(config.copy(glowIntensity = it)) }
+                )
+                Text("Sensitivity: ${String.format(Locale.US, "%.2f", config.sensitivity)}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.sensitivity,
+                    valueRange = HudVisualizer.SENSITIVITY_MIN..HudVisualizer.SENSITIVITY_MAX,
+                    onValueChange = { onChange(config.copy(sensitivity = it)) }
+                )
+                Text("Backdrop: ${config.backdropAlpha}", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = config.backdropAlpha.toFloat(),
+                    valueRange = HudVisualizer.BACKDROP_MIN.toFloat()..HudVisualizer.BACKDROP_MAX.toFloat(),
+                    onValueChange = { onChange(config.copy(backdropAlpha = it.toInt())) }
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = { onChange(config.copy(waveOnlyMode = !config.waveOnlyMode)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.waveOnlyMode) "Wave Only Mode: ON" else "Wave Only Mode: OFF") }
+                OutlinedButton(
+                    onClick = { onChange(config.copy(overlayWaveOnAvatar = !config.overlayWaveOnAvatar)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.overlayWaveOnAvatar) "Overlay Wave on Avatar: ON" else "Overlay Wave on Avatar: OFF") }
+                OutlinedButton(
+                    onClick = { onChange(config.copy(showStatusLabel = !config.showStatusLabel)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.showStatusLabel) "Show Status Label: ON" else "Show Status Label: OFF") }
+                OutlinedButton(
+                    onClick = { onChange(config.copy(bubbleWaveEnabled = !config.bubbleWaveEnabled)) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (config.bubbleWaveEnabled) "Bubble Wave: ON" else "Bubble Wave: OFF") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
 private fun StarterChip(text: String, accentColor: Color, onClick: (String) -> Unit) {
     Surface(
         modifier = Modifier
@@ -1738,6 +1867,12 @@ private fun ChatBubbleRow(
     secondaryColor: Color,
     onOpenLink: (WebLinkCard) -> Unit
 ) {
+    val ctx = LocalContext.current
+    fun copyText() {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Maple reply", item.text))
+        Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (item.isUser) Arrangement.End else Arrangement.Start
@@ -1754,11 +1889,29 @@ private fun ChatBubbleRow(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = item.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                SelectionContainer {
+                    Text(
+                        text = item.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                if (!item.isUser && item.text.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Text(
+                            text = "Copy",
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { copyText() }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = primaryColor
+                        )
+                    }
+                }
                 val bubbleImages = listOfNotNull(item.imageBitmap) + item.extraImages
                 bubbleImages.forEach { bmp ->
                     Image(
@@ -1811,6 +1964,8 @@ private fun VoiceEnrollDialog(
     result: String?,
     running: Boolean,
     voiceNames: List<String>,
+    notice: String? = null,
+    onDeleteVoice: (String) -> Unit = {},
     onStart: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1831,9 +1986,25 @@ private fun VoiceEnrollDialog(
             ) {
                 if (voiceNames.isNotEmpty() && !finished && phase == VoiceProfileManager.EnrollmentPhase.PREPARE) {
                     Text(
-                        "Registered voices: ${voiceNames.joinToString(", ")}",
+                        "Registered voices:",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    voiceNames.forEach { name ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            TextButton(
+                                onClick = { onDeleteVoice(name) },
+                                enabled = !running
+                            ) { Text("Delete") }
+                        }
+                    }
+                }
+                if (notice != null && !finished) {
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
                 if (!running && phase == VoiceProfileManager.EnrollmentPhase.PREPARE) {
                     OutlinedTextField(
@@ -1979,6 +2150,7 @@ private fun ControlsDialog(
     onCycleLocale: () -> Unit,
     onOpenPersona: () -> Unit,
     onOpenHudCustom: () -> Unit,
+    onOpenWaveCustom: () -> Unit,
     onOpenWebAi: () -> Unit,
     onOpenUiAgent: () -> Unit,
     onOpenApi: () -> Unit,
@@ -2013,6 +2185,9 @@ private fun ControlsDialog(
                 }
                 OutlinedButton(onClick = onOpenHudCustom, modifier = Modifier.fillMaxWidth()) {
                     Text("HUD Theme & Style ($hudPalette / $hudDisplay)")
+                }
+                OutlinedButton(onClick = onOpenWaveCustom, modifier = Modifier.fillMaxWidth()) {
+                    Text("Voice Waves (Mode-Synced)")
                 }
                 OutlinedButton(onClick = onEnrollVoice, modifier = Modifier.fillMaxWidth()) {
                     Text(
@@ -2072,6 +2247,22 @@ private fun ControlsDialog(
 @Composable
 fun WebAiBrowserDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val dialogView = LocalView.current
+    DisposableEffect(Unit) {
+        var parent = dialogView.parent
+        while (parent != null) {
+            if (parent is DialogWindowProvider) {
+                parent.window.setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+                )
+                parent.window.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+                break
+            }
+            parent = parent.parent
+        }
+        onDispose {}
+    }
     val initial = remember { WebAiBridge.loadConfig(ctx) }
     var enabled by remember { mutableStateOf(initial.enabled) }
     var siteUrl by remember { mutableStateOf(initial.siteUrl) }
@@ -2117,6 +2308,14 @@ fun WebAiBrowserDialog(onDismiss: () -> Unit) {
                         val wv = WebAiBridge.getOrCreateWebView(c)
                         WebAiBridge.prepareForDialog(c, wv)
                         WebAiBridge.restoreWebViewForDialog(wv)
+                        wv.setOnTouchListener { v, _ ->
+                            v.requestFocus()
+                            v.postDelayed({
+                                val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                            }, 120L)
+                            false
+                        }
                         wv
                     },
                     modifier = Modifier

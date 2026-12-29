@@ -91,9 +91,20 @@ object FastDecisionRouter {
         if (clean.isEmpty()) return YesNo.UNKNOWN
         if (clean in YES_WORDS) return YesNo.YES
         if (clean in NO_WORDS) return YesNo.NO
-        val first = clean.split(Regex("\\s+")).firstOrNull().orEmpty()
+        val words = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val first = words.firstOrNull().orEmpty()
         if (first in YES_WORDS) return YesNo.YES
         if (first in NO_WORDS) return YesNo.NO
+        // Natural replies such as "i allow it", "yes please send it", "go ahead".
+        if (Regex("(?<![a-z])(no|not|never|huwag|ayaw|hindi)(?![a-z])").containsMatchIn(clean)) {
+            return YesNo.NO
+        }
+        if (clean.contains("go ahead") || clean.contains("allow it") ||
+            clean.contains("do it") || clean.contains("send it")
+        ) return YesNo.YES
+        if (Regex("(?<![a-z])(yes|yeah|yep|yup|confirm|confirmed|allow|approve|approved|proceed|sige|tuloy|ituloy)(?![a-z])")
+                .containsMatchIn(clean)
+        ) return YesNo.YES
         return YesNo.UNKNOWN
     }
 

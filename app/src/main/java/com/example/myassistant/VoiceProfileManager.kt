@@ -3,6 +3,7 @@ package com.example.myassistant
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Handler
@@ -10,6 +11,7 @@ import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import android.widget.Toast
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
@@ -39,6 +41,9 @@ object VoiceProfileManager {
     private const val KEYSTORE_ALIAS = "MapleVoiceprintMasterKey"
 
     private const val SAMPLE_RATE = 16000
+    // Unified capture source: must match the Gemini Live mic path (VOICE_COMMUNICATION)
+    // so enrollment and verification use the same Bluetooth mic route and DSP.
+    private const val CAPTURE_AUDIO_SOURCE = MediaRecorder.AudioSource.VOICE_COMMUNICATION
     private const val FRAME_SIZE = 512
     private const val HOP_SIZE = 256
     private const val NUM_BANDS = 24
@@ -152,6 +157,34 @@ object VoiceProfileManager {
     fun listVoiceProfiles(context: Context): List<VoiceProfileInfo> =
         loadProfiles(context).map { p -> VoiceProfileInfo(p.id, p.name, p.pitchHz) }
 
+    fun deleteVoiceProfile(context: Context, voiceName: String): String {
+        val cleanName = voiceName.trim()
+        val existing = loadProfiles(context)
+        if (existing.isEmpty()) return "No enrolled voice to delete."
+        val remaining = existing.filter { !it.name.equals(cleanName, ignoreCase = true) }
+        if (remaining.size == existing.size) return "Voice '$cleanName' not found."
+        val saved = if (remaining.isEmpty()) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_ENCRYPTED_PROFILE)
+                .remove(KEY_PROFILE_IV)
+                .putFloat(KEY_PITCH_HZ, 0f)
+                .apply()
+            true
+        } else {
+            saveEncryptedProfiles(context, remaining)
+        }
+        cachedProfiles = null
+        return if (saved) {
+            if (remaining.isEmpty()) {
+                setVoiceLockEnabled(context, false)
+            }
+            "Deleted voice '$cleanName'. Registered voices: ${remaining.size}."
+        } else {
+            "Failed to update voiceprint."
+        }
+    }
+
     // Enrollment & verification
 
     suspend fun enrollOwnerVoice(
@@ -208,7 +241,7 @@ object VoiceProfileManager {
                 elapsedMs = 0,
                 message = "Speak now"
             )
-            val pcm = capturePcmSamples(durationMs = ENROLL_TAKE_MS) { elapsed ->
+            val pcm = capturePcmSamples(context, durationMs = ENROLL_TAKE_MS, tag = "enroll") { elapsed ->
                 emit(
                     EnrollmentPhase.SPEAK,
                     sampleNumber,
@@ -293,6 +326,10 @@ object VoiceProfileManager {
         val result = verifyCommand(context, spokenTranscript)
         if (!result.verified) {
             notifyRejected(context, result.reason)
+            // In stealth mode a rejected voice would otherwise look like Maple ignored the wake word.
+            if (isSpeakerMismatch(result) && ConversationManager.isStealthModeOn(context)) {
+                sayNotRecognized(context)
+            }
         }
         return result.verified
     }
@@ -320,11 +357,11 @@ object VoiceProfileManager {
             }
         }
         // Capture two short takes if the first is too quiet, so the owner gets a fair retry.
-        var pcm = capturePcmSamples(durationMs = VERIFY_CAPTURE_MS)
+        var pcm = capturePcmSamples(context, durationMs = VERIFY_CAPTURE_MS, tag = "verify")
         var live = pcm?.let { extractVoiceFeatures(context, it) }
         if (live == null) {
             Thread.sleep(150L)
-            pcm = capturePcmSamples(durationMs = VERIFY_CAPTURE_MS)
+            pcm = capturePcmSamples(context, durationMs = VERIFY_CAPTURE_MS, tag = "verify")
             live = pcm?.let { extractVoiceFeatures(context, it) }
         }
         if (pcm == null) {
@@ -343,6 +380,14 @@ object VoiceProfileManager {
                 "Speech too quiet or noisy to verify."
             )
         }
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val inputDevice = audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull()
+        Log.d(
+            "MapleVoice",
+            "verify: samples=${pcm?.size ?: 0}, sampleRate=$SAMPLE_RATE, source=VOICE_COMMUNICATION, " +
+                "rms=${pcm?.let { rmsOfShorts(it) } ?: 0f}, audioMode=${audioManager?.mode}, " +
+                "inputDevice=${inputDevice?.productName ?: "unknown"}, scoOn=${audioManager?.isBluetoothScoOn}"
+        )
         compareWithProfiles(context, profiles, live)
     }
 
@@ -365,9 +410,22 @@ object VoiceProfileManager {
             }
         }
         if (pcmBytes.size < SAMPLE_RATE / 4) {
+            Log.w("MapleVoice", "verifyPcmSync: too few bytes (${pcmBytes.size})")
             return VerificationResult(false, 0f, false, "Speech too quiet or noisy to verify.")
         }
         val samples = pcm16BytesToShorts(pcmBytes)
+        // Log + dump a copy of the live-captured PCM for side-by-side comparison.
+        try {
+            val rms = rmsOfShorts(samples)
+            var peak = 0
+            for (s in samples) { val a = kotlin.math.abs(s.toInt()); if (a > peak) peak = a }
+            Log.d(
+                "MapleVoice",
+                "verifyPcmSync: bytes=${pcmBytes.size}, samples=${samples.size}, rms=$rms, peak=$peak, " +
+                    "source=VOICE_COMMUNICATION (live path)"
+            )
+            dumpPcmToFile(context, samples, "verify_live")
+        } catch (ignored: Exception) {}
         val maxSamples = SAMPLE_RATE * MAX_VERIFY_SECONDS
         val trimmed = if (samples.size > maxSamples) {
             samples.copyOfRange(samples.size - maxSamples, samples.size)
@@ -471,6 +529,11 @@ object VoiceProfileManager {
         val neural = live.embedding.size > LEGACY_EMBEDDING_DIM
         val threshold = if (neural) SHERPA_SIMILARITY_THRESHOLD else SIMILARITY_THRESHOLD
         val passed = similarity >= threshold && pitchOk
+        Log.d(
+            "MapleVoice",
+            "match: similarity=${(similarity * 100).toInt()}%, pitch=${live.pitchHz}, " +
+                "threshold=${(threshold * 100).toInt()}%, passed=$passed"
+        )
         if (passed && neural && similarity >= LEARN_MIN_SIMILARITY) {
             // Learn this verified voice sample so the voiceprint slowly follows the owner voice.
             adaptProfile(context, profile, live)
@@ -489,8 +552,23 @@ object VoiceProfileManager {
     fun isSpeakerMismatch(result: VerificationResult): Boolean =
         !result.verified && result.reason.startsWith("Speaker mismatch")
 
+    private const val REJECTION_COOLDOWN_MS = 10_000L
+    @Volatile
+    private var lastRejectionAt = 0L
+
+    /** True while a rejection was announced recently; used to stop repeated TV-triggered speech. */
+    fun isRejectionOnCooldown(): Boolean =
+        System.currentTimeMillis() - lastRejectionAt < REJECTION_COOLDOWN_MS
+
+    /** Mark a rejection as announced so cooldown applies to speech and toasts. */
+    fun markRejectionAnnounced() {
+        lastRejectionAt = System.currentTimeMillis()
+    }
+
     /** Maple says this out loud when the voice does not match the voice biometrics. */
     fun sayNotRecognized(context: Context) {
+        if (isRejectionOnCooldown()) return
+        markRejectionAnnounced()
         Handler(Looper.getMainLooper()).post {
             AIAvatar.speak("I don't recognize you.", context)
         }
@@ -506,9 +584,14 @@ object VoiceProfileManager {
 
     // Audio capture & DSP
 
+    @Volatile
+    private var captureCounter = 0
+
     @SuppressLint("MissingPermission")
     private fun capturePcmSamples(
+        context: Context,
         durationMs: Int,
+        tag: String = "verify",
         onElapsed: ((Int) -> Unit)? = null
     ): ShortArray? {
         val targetSamples = (SAMPLE_RATE * durationMs) / 1000
@@ -518,28 +601,54 @@ object VoiceProfileManager {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val prevMode = audioManager?.mode ?: AudioManager.MODE_NORMAL
+        var switchedMode = false
+        // Route to the communications device (Bluetooth intercom mic) consistently,
+        // so enrollment and verification share the same capture path.
+        try {
+            if (audioManager != null && prevMode != AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                switchedMode = true
+            }
+        } catch (ignored: Exception) {
+            switchedMode = false
+        }
+
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                CAPTURE_AUDIO_SOURCE,
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 minBuf * 2
             )
         } catch (ignored: Exception) {
+            if (switchedMode) try { audioManager?.mode = prevMode } catch (ignored: Exception) {}
             return null
         }
 
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            Log.w("MapleVoice", "capture: AudioRecord not initialized, source=$CAPTURE_AUDIO_SOURCE, rate=$SAMPLE_RATE")
             recorder.release()
+            if (switchedMode) try { audioManager?.mode = prevMode } catch (ignored: Exception) {}
             return null
         }
+
+        Log.d(
+            "MapleVoice",
+            "capture[$tag]: source=VOICE_COMMUNICATION($CAPTURE_AUDIO_SOURCE), sampleRate=${recorder.sampleRate}, " +
+                "channels=${recorder.channelCount}, format=${recorder.audioFormat}, minBuf=$minBuf, " +
+                "audioMode=${audioManager?.mode}, inputDevice=${audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull()?.productName ?: "unknown"}, " +
+                "scoOn=${audioManager?.isBluetoothScoOn}"
+        )
 
         val out = ShortArray(targetSamples)
         var offset = 0
         var lastReportMs = -1000
         val chunk = ShortArray(1024)
-        return try {
+        var result: ShortArray? = null
+        try {
             recorder.startRecording()
             while (offset < targetSamples) {
                 val toRead = minOf(chunk.size, targetSamples - offset)
@@ -554,19 +663,89 @@ object VoiceProfileManager {
                 }
             }
             onElapsed?.invoke((offset * 1000L / SAMPLE_RATE).toInt())
-            if (offset < SAMPLE_RATE / 3) null else out.copyOf(offset)
+            result = if (offset < SAMPLE_RATE / 3) null else out.copyOf(offset)
         } catch (ignored: Exception) {
-            null
+            result = null
         } finally {
-            try {
-                recorder.stop()
-            } catch (ignored: Exception) {
-            }
-            try {
-                recorder.release()
-            } catch (ignored: Exception) {
-            }
+            try { recorder.stop() } catch (ignored: Exception) {}
+            try { recorder.release() } catch (ignored: Exception) {}
         }
+
+        // Log + dump captured audio for side-by-side comparison.
+        if (result != null) {
+            val rms = rmsOfShorts(result)
+            var peak = 0
+            for (s in result) { val a = kotlin.math.abs(s.toInt()); if (a > peak) peak = a }
+            val clipCount = result.count { kotlin.math.abs(it.toInt()) >= 32700 }
+            Log.d(
+                "MapleVoice",
+                "capture[$tag]: captured=${result.size} samples (${result.size * 1000 / SAMPLE_RATE}ms), " +
+                    "rms=${rms}, peak=$peak, clipCount=$clipCount, offset=$offset"
+            )
+            dumpPcmToFile(context, result, tag)
+        } else {
+            Log.w("MapleVoice", "capture[$tag]: no audio captured (offset=$offset)")
+        }
+
+        if (switchedMode) try { audioManager?.mode = prevMode } catch (ignored: Exception) {}
+        return result
+    }
+
+    private fun dumpPcmToFile(context: Context, samples: ShortArray, tag: String) {
+        try {
+            val dir = context.getExternalFilesDir(null) ?: context.filesDir
+            val captureDir = java.io.File(dir, "voice_captures")
+            captureDir.mkdirs()
+            val idx = synchronized(this) { ++captureCounter }
+            val name = "${tag}_${idx}.wav"
+            val file = java.io.File(captureDir, name)
+            writeWav(file, samples, SAMPLE_RATE)
+            Log.d("MapleVoice", "capture[$tag]: saved ${file.absolutePath} (${samples.size} samples)")
+        } catch (e: Exception) {
+            Log.w("MapleVoice", "capture dump failed: ${e.message}")
+        }
+    }
+
+    private fun writeWav(file: java.io.File, samples: ShortArray, sampleRate: Int) {
+        val pcmBytes = samples.size * 2
+        val totalSize = 36 + pcmBytes
+        java.io.FileOutputStream(file).use { fos ->
+            val header = ByteArray(44)
+            // RIFF
+            header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+            putInt(header, 4, totalSize)
+            header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+            header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+            putInt(header, 16, 16) // subchunk1 size
+            putShort(header, 20, 1) // audio format PCM
+            putShort(header, 22, 1) // channels
+            putInt(header, 24, sampleRate)
+            putInt(header, 28, sampleRate * 2) // byte rate
+            putShort(header, 32, 2) // block align
+            putShort(header, 34, 16) // bits per sample
+            header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+            putInt(header, 40, pcmBytes)
+            fos.write(header)
+            val buf = ByteArray(samples.size * 2)
+            for (i in samples.indices) {
+                val v = samples[i].toInt()
+                buf[i * 2] = (v and 0xFF).toByte()
+                buf[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+            }
+            fos.write(buf)
+        }
+    }
+
+    private fun putInt(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v shr 8) and 0xFF).toByte()
+        b[off + 2] = ((v shr 16) and 0xFF).toByte()
+        b[off + 3] = ((v shr 24) and 0xFF).toByte()
+    }
+
+    private fun putShort(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v shr 8) and 0xFF).toByte()
     }
 
     private fun pcm16BytesToShorts(bytes: ByteArray): ShortArray {
@@ -804,6 +983,13 @@ object VoiceProfileManager {
             }
         }
         return if (bestLag > 0 && bestCorr > 0.0) SAMPLE_RATE.toFloat() / bestLag.toFloat() else null
+    }
+
+    private fun rmsOfShorts(samples: ShortArray): Float {
+        if (samples.isEmpty()) return 0f
+        var sum = 0.0
+        for (s in samples) sum += s.toDouble() * s.toDouble()
+        return (kotlin.math.sqrt(sum / samples.size) / 32768.0).toFloat()
     }
 
     private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {

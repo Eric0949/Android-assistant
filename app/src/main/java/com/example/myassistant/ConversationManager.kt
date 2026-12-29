@@ -233,7 +233,8 @@ object ConversationManager {
     // Clear yes words for the autopilot spoken gate.
     fun isYesCommand(spoken: String): Boolean {
         val lower = normalizeCancelText(spoken)
-        return lower in setOf(
+        if (lower.isEmpty()) return false
+        val exact = setOf(
             "yes",
             "yeah",
             "yep",
@@ -255,10 +256,40 @@ object ConversationManager {
             "send it now",
             "send now",
             "send",
+            "ok",
+            "okay",
+            "sure",
+            "allow",
+            "allow it",
+            "i allow",
+            "i allow it",
+            "allow it please",
+            "yes i allow it",
+            "yes allow it",
+            "approve",
+            "approved",
+            "approve it",
+            "i approve",
+            "permission granted",
+            "you can send",
+            "send it please",
             "sige",
+            "sige send",
             "oo",
-            "opo"
+            "opo",
+            "tuloy",
+            "ituloy"
         )
+        if (lower in exact) return true
+        // Natural replies like "yes please send it" or "i allow you to send".
+        if (Regex("(?<![a-z])(no|not|don't|dont|do not|never|huwag|ayaw|hindi)(?![a-z])").containsMatchIn(lower)) {
+            return false
+        }
+        if (lower.contains("go ahead") || lower.contains("do it") ||
+            lower.contains("send it") || lower.contains("allow it")
+        ) return true
+        return Regex("(?<![a-z])(yes|yeah|yep|yup|confirm|confirmed|allow|approve|approved|proceed|sige|tuloy|ituloy)(?![a-z])")
+            .containsMatchIn(lower)
     }
 
     // Words that mean yes to the keep going checkpoint.
@@ -278,6 +309,11 @@ object ConversationManager {
             "yeah",
             "yep",
             "yup",
+            "ok",
+            "okay",
+            "allow",
+            "allow it",
+            "i allow it",
             "sige",
             "tuloy",
             "ituloy",

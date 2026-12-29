@@ -27,6 +27,7 @@ enum class AgentRole(
         setOf(
             "navigate_google_maps", "analyze_active_maps_route", "pick_maps_route_in_place",
             "switch_to_motorcycle_route", "change_maps_destination_on_screen", "drag_map_pin",
+            "operate_maps",
             "double_tap_xy", "long_press_xy", "hold_drag_xy", "pinch_xy", "multi_touch_xy",
             "swipe_xy", "swipe_screen", "system_action"
         )
@@ -36,7 +37,7 @@ enum class AgentRole(
         "Messaging Agent",
         "You are the Messaging Specialist. Open Messenger, Viber, or SMS, read the thread, type replies, and confirm before tapping Send.",
         listOf("messaging", "message", "messenger", "sms", "viber", "reply", "chat"),
-        setOf("open_and_read_chat", "send_chat_reply")
+        setOf("open_and_read_chat", "send_chat_reply", "operate_messenger")
     ),
     SHOPPING(
         "shopping",
@@ -52,7 +53,7 @@ enum class AgentRole(
         listOf("media", "music", "playback", "song", "netflix", "youtube", "spotify"),
         setOf(
             "media_control", "search_in_app", "resume_last_activity", "play_last_netflix",
-            "close_app", "swipe_screen"
+            "close_app", "swipe_screen", "operate_youtube", "operate_spotify"
         )
     ),
     WEB_SEARCH(
@@ -96,7 +97,11 @@ object AgentRouter {
         "swipe_up",
         "remember_fact",
         "self_upgrade",
-        "screen_observe"
+        "screen_observe",
+        "copy_to_clipboard",
+        "paste_from_clipboard",
+        "open_url",
+        "copy_screen_text"
     )
 
     // Agent that is active in the live voice session (set by assign_agent).

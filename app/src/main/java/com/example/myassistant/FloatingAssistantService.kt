@@ -93,6 +93,7 @@ class FloatingAssistantService : Service() {
         const val ACTION_INCOMING_MESSAGE = "com.example.myassistant.INCOMING_MESSAGE"
         const val ACTION_AUTOPILOT_START = "com.example.myassistant.AUTOPILOT_START"
         const val ACTION_TOGGLE_LOCAL_AI = "com.example.myassistant.TOGGLE_LOCAL_AI"
+        const val ACTION_TOGGLE_VOICE_LOCK = "com.example.myassistant.TOGGLE_VOICE_LOCK"
         const val ACTION_ANALYZE_PHOTO = "com.example.myassistant.ANALYZE_PHOTO"
         // One-tap safety report export (PDF + CSV) and share sheet.
         const val ACTION_EXPORT_SAFETY_REPORT = "com.example.myassistant.EXPORT_SAFETY_REPORT"
@@ -103,6 +104,12 @@ class FloatingAssistantService : Service() {
         // safety analyzer in the background, saves the finding to the safety log, and speaks
         // only Severity + Finding + Corrective Action. Calls are throttled for thermal and RAM safety.
         const val ACTION_FIELD_SNAP_ANALYZE = "com.example.myassistant.FIELD_SNAP_ANALYZE"
+        // Mode-synced voice waves: toggle wave HUD, set wave style, set wave theme.
+        const val ACTION_TOGGLE_WAVE_HUD = "com.example.myassistant.TOGGLE_WAVE_HUD"
+        const val ACTION_SET_WAVE_STYLE = "com.example.myassistant.SET_WAVE_STYLE"
+        const val ACTION_SET_HUD_THEME = "com.example.myassistant.SET_HUD_THEME"
+        const val EXTRA_WAVE_STYLE = "wave_style"
+        const val EXTRA_HUD_THEME = "hud_theme"
         const val EXTRA_PHOTO_URI = "photo_uri"
         const val EXTRA_PHOTO_PATH = "photo_path"
         const val EXTRA_PHOTO_QUESTION = "photo_question"
@@ -117,12 +124,16 @@ class FloatingAssistantService : Service() {
         private const val NOTIF_ID = 1001
         private const val PREFS_STATE = "maple_service_state"
         private const val KEY_IS_STANDBY = "persisted_standby"
+        private const val KEY_VOICE_LOCK_BYPASSED = "voice_lock_bypassed"
         private const val KEY_BUBBLE_RIGHT = "floating_bubble_dock_right"
         private const val KEY_BUBBLE_Y_DP = "floating_bubble_y_dp"
         private const val BUBBLE_SIZE_DP = 96f
         private const val BUBBLE_EDGE_MARGIN_DP = 8f
         private const val MIC_RATE = 16000
         private const val SPK_RATE = 24000
+        // Stream mic input in small chunks: 20 ms at 16 kHz, 16-bit mono.
+        private const val MIC_CHUNK_MS = 20
+        private const val MIC_CHUNK_BYTES = MIC_RATE * 2 * MIC_CHUNK_MS / 1000
         private const val DOUBLE_PRESS_WINDOW_MS = 420L
         private val MEDIA_FOREGROUND_PACKAGES = setOf(
             "com.facebook.katana", "com.facebook.lite", "com.facebook.orca",
@@ -163,6 +174,11 @@ class FloatingAssistantService : Service() {
             val app = context.applicationContext
             MapleHudModeStore.setActive(app, MapleHudMode.STANDARD)
             activeInstance?.mainHandler?.post { activeInstance?.handleAutopilotDisabled() }
+        }
+
+        // Repaint the overlay after wave settings change in the app UI.
+        fun refreshWaveHudView() {
+            activeInstance?.mainHandler?.post { activeInstance?.hudOverlayView?.refreshVisualConfig() }
         }
     }
 
@@ -207,6 +223,7 @@ class FloatingAssistantService : Service() {
         private var silentLook = false
         private var autopilotLook = false
         private var ghostLabel = ""
+        private var hudConfig = HudVisualizer.config(context)
         private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
             typeface = Typeface.DEFAULT_BOLD
@@ -258,6 +275,7 @@ class FloatingAssistantService : Service() {
             compactMode = compact
             liveHudStyle = MaplePersonaStore.getLiveHud(context)
             hudAvatarStyle = MaplePersonaStore.getAvatar(context)
+            hudConfig = HudVisualizer.config(context)
             ModeLookStore.load(context)
             visibility = if (newMode == HudMode.HIDDEN) View.GONE else View.VISIBLE
             invalidate()
@@ -265,6 +283,12 @@ class FloatingAssistantService : Service() {
 
         fun setAudioLevel(level: Float) {
             liveAudioLevel = level.coerceIn(0f, 1f)
+        }
+
+        // Reload wave settings after a voice command or side-channel intent.
+        fun refreshVisualConfig() {
+            hudConfig = HudVisualizer.config(context)
+            invalidate()
         }
 
         // Ghost Bubble badge: a tiny one-word halo label (TRANSLATE / SAVE / SET / COMPARE).
@@ -503,10 +527,28 @@ class FloatingAssistantService : Service() {
             val responding = mode == HudMode.RESPONDING
             val thinking = mode == HudMode.THINKING
             val cx = width / 2f
+            val lookMode = AIAvatar.hudMode
+            val cfg = hudConfig
             if (compactMode) {
                 val cy = height / 2f
                 val bubbleRadius = minOf(width, height) * (0.38f + if (responding) smoothedAudioLevel * 0.08f else 0f)
-                drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
+                val showWave = cfg.bubbleWaveEnabled || cfg.waveOnlyMode
+                val drawAvatar = !cfg.waveOnlyMode && (!showWave || cfg.overlayWaveOnAvatar)
+                if (showWave && drawAvatar) {
+                    // Wave behind the 3D Data Mesh / avatar.
+                    HudVisualizer.drawWave(
+                        canvas, cx, cy, bubbleRadius * 0.96f, lookMode, cfg,
+                        smoothedAudioLevel, pulsePhase, responding, thinking
+                    )
+                    drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
+                } else if (showWave) {
+                    HudVisualizer.drawWave(
+                        canvas, cx, cy, bubbleRadius, lookMode, cfg,
+                        smoothedAudioLevel, pulsePhase, responding, thinking
+                    )
+                } else {
+                    drawLiveHud(canvas, cx, cy, bubbleRadius, responding, thinking)
+                }
                 // Amber pulse when an incoming chat sounds tense or frustrated.
                 if (EmotionalResonance.isAmberPulsing()) {
                     val amberPulse = 0.5f + 0.5f * Math.sin(pulsePhase.toDouble() * 2.2).toFloat()
@@ -516,7 +558,7 @@ class FloatingAssistantService : Service() {
                     ovalRect.set(cx - rr, cy - rr, cx + rr, cy + rr)
                     canvas.drawArc(ovalRect, ringAngle * 2f, 240f, false, arcPaint)
                 }
-                if (ghostLabel.isNotEmpty()) drawGhostBadge(canvas, cx, cy, bubbleRadius)
+                if (ghostLabel.isNotEmpty() && !stealthLook) drawGhostBadge(canvas, cx, cy, bubbleRadius)
                 ringAngle = (ringAngle + if (responding) 7f else if (thinking) 5.2f else 3.5f) % 360f
                 pulsePhase += when {
                     responding -> 0.14f + smoothedAudioLevel * 0.08f
@@ -526,10 +568,54 @@ class FloatingAssistantService : Service() {
                 postInvalidateOnAnimation()
                 return
             }
-            val cy = height * 0.30f
+            // Full-screen Live HUD: backdrop, mode wave, optional avatar, and status label.
+            HudVisualizer.drawBackdrop(canvas, width.toFloat(), height.toFloat(), cfg)
+            val stateText = when {
+                responding -> "RESPONDING"
+                thinking -> "THINKING"
+                else -> "LISTENING"
+            }
+            val arcHud = hudAvatarStyle == MapleAvatarStyle.ARC_REACTOR
+            val ultronHud = hudAvatarStyle == MapleAvatarStyle.ULTRON_CORE
+            val framedHud = arcHud || ultronHud
+            if (framedHud) {
+                HudCoreDesigns.drawHudFrame(
+                    canvas, lookMode, width.toFloat(), height.toFloat(),
+                    pulsePhase, responding, thinking, stateText, ultron = ultronHud
+                )
+            }
+            val cy = height * 0.36f
             val breathe = 1f + Math.sin(pulsePhase.toDouble()).toFloat() * 0.05f
-            val baseRadius = minOf(width, height) * 0.17f * (breathe + smoothedAudioLevel * 0.10f)
-            drawLiveHud(canvas, cx, cy, baseRadius * 1.8f, responding, thinking)
+            val baseRadius = minOf(width, height) * 0.20f * (breathe + smoothedAudioLevel * 0.10f) * cfg.scale
+            if (cfg.waveOnlyMode) {
+                HudVisualizer.drawWave(
+                    canvas, cx, cy, baseRadius, lookMode, cfg,
+                    smoothedAudioLevel, pulsePhase, responding, thinking
+                )
+            } else if (cfg.overlayWaveOnAvatar) {
+                HudVisualizer.drawWave(
+                    canvas, cx, cy, baseRadius * 1.2f, lookMode, cfg,
+                    smoothedAudioLevel, pulsePhase, responding, thinking
+                )
+                drawLiveHud(canvas, cx, cy, baseRadius, responding, thinking)
+            } else {
+                drawLiveHud(canvas, cx, cy, baseRadius, responding, thinking)
+                if (ultronHud) {
+                    HudCoreDesigns.drawUltronSpikes(
+                        canvas, cx, height * 0.80f,
+                        minOf(width * 0.38f, height * 0.17f), height * 0.105f,
+                        lookMode, pulsePhase, smoothedAudioLevel, responding
+                    )
+                } else {
+                    HudVisualizer.drawWave(
+                        canvas, cx, cy + baseRadius * 1.35f, baseRadius * 0.85f, lookMode, cfg,
+                        smoothedAudioLevel, pulsePhase, responding, thinking
+                    )
+                }
+            }
+            if (!framedHud) {
+                HudVisualizer.drawStatusLabel(canvas, cx, height.toFloat(), lookMode, cfg, stateText)
+            }
             ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
             pulsePhase += when {
                 responding -> 0.15f
@@ -600,9 +686,10 @@ class FloatingAssistantService : Service() {
                 MapleHudMode.AUTOPILOT -> Color.parseColor("#FFD67A")
                 else -> if (isDataMesh) Color.WHITE else Color.parseColor("#FFF4D2")
             }
+            val coreStyle = if (HudCoreDesigns.isDesign(hudAvatarStyle)) hudAvatarStyle else MapleAvatarStyle.DATA_MESH
             MaplePersonaStore.drawFloatingBubble(
                 canvas = canvas,
-                style = MapleAvatarStyle.DATA_MESH,
+                style = coreStyle,
                 cx = cx,
                 cy = cy,
                 bubbleRadius = radius,
@@ -1019,6 +1106,10 @@ class FloatingAssistantService : Service() {
     @Volatile
     private var bargeSpeechStart = 0L
     @Volatile
+    private var wasSpeakingForLatency = false
+    @Volatile
+    private var lastSpeechEndedAt = 0L
+    @Volatile
     private var lastBargeAt = 0L
     @Volatile
     private var lastAudioWriteAt = 0L
@@ -1147,6 +1238,13 @@ class FloatingAssistantService : Service() {
             return
         }
         setupTopHudOverlay()
+        if (LocalAiBridge.isEnabled(this) && !isStandby &&
+            MapleHudModeStore.active(this) == MapleHudMode.STEALTH
+        ) {
+            MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+            AIAvatar.setHudMode(MapleHudMode.STANDARD)
+        }
+        OfflineCommandEngine.warmupTts(this)
         setHudMode(HudMode.HIDDEN)
         ActionSafetyGate.setEmergencyStopHook {
             mainHandler.post {
@@ -1213,12 +1311,30 @@ class FloatingAssistantService : Service() {
             ACTION_TOGGLE_LOCAL_AI -> {
                 val next = !LocalAiBridge.isEnabled(this)
                 LocalAiBridge.setEnabled(this, next)
+                if (next) {
+                    isStandby = false
+                    isSleeping = false
+                    saveStandbyState(false)
+                    if (btScoRouted) routeBluetoothMic(false)
+                    setHudMode(HudMode.HIDDEN)
+                    MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+                    AIAvatar.setHudMode(MapleHudMode.STANDARD)
+                }
                 Toast.makeText(
                     this,
-                    if (next) "Local AI mode ON" else "Local AI mode OFF",
+                    if (next) "Local AI ON (STANDARD mode + live web)" else "Local AI mode OFF",
                     Toast.LENGTH_SHORT
                 ).show()
                 refreshNotification()
+            }
+            ACTION_TOGGLE_VOICE_LOCK -> {
+                val next = !isVoiceLockBypassed()
+                setVoiceLockBypassed(next)
+                Toast.makeText(
+                    this,
+                    if (next) "Voice Lock bypassed (temporarily OFF)" else "Voice Lock active (ON)",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             ACTION_ANALYZE_PHOTO -> {
                 if (isSleeping) return START_NOT_STICKY
@@ -1305,6 +1421,33 @@ class FloatingAssistantService : Service() {
                     saveStandbyState(false)
                     exitSleepMode(startLiveNow = true)
                 }
+            }
+            ACTION_TOGGLE_WAVE_HUD -> {
+                val nextWaveOnly = !HudVisualizer.config(this).waveOnlyMode
+                HudVisualizer.setWaveOnlyMode(this, nextWaveOnly)
+                HudVisualizer.setBubbleWaveEnabled(this, true)
+                refreshWaveHud()
+                Toast.makeText(
+                    this,
+                    if (nextWaveOnly) "Wave HUD ON" else "Avatar HUD ON",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return START_STICKY
+            }
+            ACTION_SET_WAVE_STYLE -> {
+                val style = WaveStyle.from(intent.getStringExtra(EXTRA_WAVE_STYLE))
+                HudVisualizer.setWaveStyle(this, style)
+                HudVisualizer.setBubbleWaveEnabled(this, true)
+                refreshWaveHud()
+                Toast.makeText(this, "Wave style: ${style.label}", Toast.LENGTH_SHORT).show()
+                return START_STICKY
+            }
+            ACTION_SET_HUD_THEME -> {
+                val theme = WaveColorTheme.from(intent.getStringExtra(EXTRA_HUD_THEME))
+                HudVisualizer.setTheme(this, theme)
+                refreshWaveHud()
+                Toast.makeText(this, "Wave theme: ${theme.label}", Toast.LENGTH_SHORT).show()
+                return START_STICKY
             }
             ACTION_INCOMING_MESSAGE -> {
                 if (MaplePower.isStopped(this)) return START_NOT_STICKY
@@ -2048,6 +2191,10 @@ class FloatingAssistantService : Service() {
             }
             VoiceModeCommand.STEALTH -> {
                 if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                // Leaving standby/sleep so the HUD can show the new mode.
+                isStandby = false
+                isSleeping = false
+                saveStandbyState(false)
                 ConversationManager.setStealthMode(this, true)
                 if (liveSessionActive) {
                     setHudMode(HudMode.STEALTH)
@@ -2058,6 +2205,10 @@ class FloatingAssistantService : Service() {
             }
             VoiceModeCommand.STANDARD -> {
                 if (MaplePower.isStopped(this)) MaplePower.setStopped(this, false)
+                // Leaving standby/sleep so the HUD can show the new mode.
+                isStandby = false
+                isSleeping = false
+                saveStandbyState(false)
                 val wasAutopilot = Autopilot.isEnabled(this)
                 if (wasAutopilot) {
                     Autopilot.setEnabled(this, false)
@@ -2089,6 +2240,63 @@ class FloatingAssistantService : Service() {
     private fun handleLiveModeCommand(raw: String) {
         val cmd = detectVoiceModeCommand(raw) ?: return
         applyVoiceModeCommand(cmd, fromWake = false)
+    }
+
+    // Mode-synced voice wave commands (wake-word gated at each call site).
+    private fun applyWaveVoiceCommand(raw: String, speak: Boolean = true): Boolean {
+        val phrase = normalizeVoicePhrase(raw)
+        if (phrase.isEmpty()) return false
+        if (phrase in setOf("voice wave mode", "wave mode", "wave hud", "voice wave", "waveform")) {
+            HudVisualizer.setBubbleWaveEnabled(this, true)
+            HudVisualizer.setWaveOnlyMode(this, true)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("Voice wave mode.", this)
+            return true
+        }
+        if (phrase in setOf("avatar mode", "avatar hud", "show avatar", "back to avatar")) {
+            HudVisualizer.setWaveOnlyMode(this, false)
+            HudVisualizer.setBubbleWaveEnabled(this, false)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("Avatar mode.", this)
+            return true
+        }
+        val style = when (phrase) {
+            "sine wave", "ribbon sine", "ribbon sine wave", "sine" -> WaveStyle.RIBBON_SINE
+            "bars wave", "bar wave", "spectrum bars", "bars", "spectrum" -> WaveStyle.SPECTRUM_BARS
+            "breath wave", "breath horizon", "breath line", "breath" -> WaveStyle.BREATH_LINE
+            "radar wave", "pilot radar", "pilot radar eq", "radar" -> WaveStyle.RADAR_EQ
+            "pulse wave", "heartbeat wave", "heartbeat ecg", "heartbeat", "pulse", "ecg" -> WaveStyle.HEARTBEAT_ECG
+            "auto wave", "auto mode wave", "auto wave mode", "auto wave style" -> WaveStyle.AUTO_MODE
+            else -> null
+        }
+        if (style != null) {
+            HudVisualizer.setWaveStyle(this, style)
+            HudVisualizer.setBubbleWaveEnabled(this, true)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("${style.label} on.", this)
+            return true
+        }
+        val theme = when (phrase) {
+            "cyan theme", "cyan wave", "electric cyan" -> WaveColorTheme.ELECTRIC_CYAN
+            "emerald theme", "green theme", "emerald wave" -> WaveColorTheme.NEON_EMERALD
+            "gold theme", "amber theme", "gold wave" -> WaveColorTheme.SOLAR_GOLD
+            "violet theme", "purple theme", "violet wave" -> WaveColorTheme.CYBER_VIOLET
+            "red theme", "crimson theme", "crimson pulse" -> WaveColorTheme.CRIMSON_PULSE
+            "white theme", "ice theme", "ice white" -> WaveColorTheme.ICE_WHITE
+            "auto theme", "auto color", "auto wave theme" -> WaveColorTheme.AUTO_MODE
+            else -> null
+        }
+        if (theme != null) {
+            HudVisualizer.setTheme(this, theme)
+            refreshWaveHud()
+            if (speak) AIAvatar.speak("${theme.label} theme on.", this)
+            return true
+        }
+        return false
+    }
+
+    private fun refreshWaveHud() {
+        mainHandler.post { hudOverlayView?.refreshVisualConfig() }
     }
 
     // --- Next-Gen Maple: Dual-Brain, Shadow Mode, Emotional Resonance, Ghost Bubble, Auto-Mode ---
@@ -2229,6 +2437,9 @@ class FloatingAssistantService : Service() {
         if (modeCmd != null) {
             mainHandler.post { applyVoiceModeCommand(modeCmd, fromWake = false) }
             return "Mode set: $step."
+        }
+        if (applyWaveVoiceCommand(step, speak = false)) {
+            return "Wave updated: $step."
         }
         val local = DualBrainRouter.tryReflex(this, step)
         if (local != null) return local
@@ -2440,6 +2651,7 @@ class FloatingAssistantService : Service() {
 
     private fun enterStandbyMode() {
         if (isStandby) return
+        try {
         isStandby = true
         isSleeping = false
         continuousConversation = false
@@ -2448,10 +2660,17 @@ class FloatingAssistantService : Service() {
         if (liveSessionActive) {
             stopLiveSession(unexpectedClose = false)
         }
+        MaplePower.setStopped(this, false)
         AIAvatar.setState("idle")
         setHudMode(HudMode.HIDDEN)
         refreshNotification()
-        mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+        mainHandler.post { listenForWakeWord() }
+        } catch (e: Exception) {
+            android.util.Log.e("MapleVoice", "enterStandbyMode failed: ${e.message}", e)
+            isStandby = false
+            saveStandbyState(false)
+            mainHandler.post { listenForWakeWord() }
+        }
     }
 
     private fun exitStandbyMode(startLiveNow: Boolean = false, initialPrompt: String = "", stealth: Boolean = false) {
@@ -2711,6 +2930,37 @@ class FloatingAssistantService : Service() {
             return
         }
         val wake = ConversationManager.getWakeWord(this)
+        val lowerFirst = first.lowercase()
+        if (continuousConversation) {
+            val endPhrases = listOf("thank you", "thanks", "that's all", "thats all", "that is all", "yun lang")
+            if (endPhrases.any { lowerFirst.contains(it) }) {
+                continuousConversation = false
+                setHudMode(HudMode.HIDDEN)
+                OfflineCommandEngine.speak(this, "Done. Say Maple to start again.")
+                mainHandler.postDelayed({ listenForWakeWord() }, 400L)
+                return
+            }
+        }
+
+        if (lowerFirst.contains("local ai mode") || lowerFirst.contains("use local ai")) {
+            LocalAiBridge.setEnabled(this, true)
+            isStandby = false
+            isSleeping = false
+            saveStandbyState(false)
+            if (btScoRouted) routeBluetoothMic(false)
+            MapleHudModeStore.setActive(this, MapleHudMode.STANDARD)
+            AIAvatar.setHudMode(MapleHudMode.STANDARD)
+            setHudMode(HudMode.HIDDEN)
+            OfflineCommandEngine.speak(this, "Local AI on, standard mode.")
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+            return
+        }
+        if (lowerFirst.contains("cloud mode") || lowerFirst.contains("use gemini live")) {
+            LocalAiBridge.setEnabled(this, false)
+            OfflineCommandEngine.speak(this, "Cloud Gemini Live on.")
+            mainHandler.postDelayed({ listenForWakeWord() }, 250L)
+            return
+        }
         // "tap the floating bubble" opens the Maple interface from any mode except sleep.
         if (!isSleeping) {
             val stealthOn = ConversationManager.isStealthModeOn(this)
@@ -2746,13 +2996,17 @@ class FloatingAssistantService : Service() {
                 return
             }
             serviceScope.launch {
-                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                     this@FloatingAssistantService,
                     spokenTranscript = wakeHit
                 )
                 if (!isOwner) {
+                    if (!VoiceProfileManager.isRejectionOnCooldown()) {
+                        VoiceProfileManager.markRejectionAnnounced()
+                        Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                    }
                     setHudMode(HudMode.HIDDEN)
-                    listenForWakeWord()
+                    mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                     return@launch
                 }
                 val standbyModeCmd = detectVoiceModeCommand(wakeHit)
@@ -2765,6 +3019,7 @@ class FloatingAssistantService : Service() {
                     applyVoiceModeCommand(standbyModeCmd, fromWake = true)
                     return@launch
                 }
+                if (applyWaveVoiceCommand(wakeHit)) return@launch
                 val remainder = ConversationManager.stripLeadingWakeWord(wakeHit, wake)
                     ?: ConversationManager.stripWakeWord(wakeHit, wake)
                 val stealth = applyStealthCommand(wakeHit, wake)
@@ -2787,32 +3042,41 @@ class FloatingAssistantService : Service() {
         // Normal mode: once active, no wake word is required for follow-ups.
         // Stealth mode: every command must start with the wake word.
         if (continuousConversation) {
-            if (ConversationManager.isStealthModeOn(this) &&
-                !ConversationManager.hasLeadingWakeWord(first, wake)
-            ) {
-                listenForWakeWord()
-                return
+            // In stealth mode any candidate can hold the wake word, not only the first one.
+            val spoken = if (ConversationManager.isStealthModeOn(this)) {
+                matchesWakeWordAccurate(candidates, wake) ?: run {
+                    listenForWakeWord()
+                    return
+                }
+            } else {
+                first
             }
             playWakeChime()
             serviceScope.launch {
-                val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+                val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                     this@FloatingAssistantService,
-                    spokenTranscript = first
+                    spokenTranscript = spoken
                 )
                 if (!isOwner) {
-                    listenForWakeWord()
+                    if (!VoiceProfileManager.isRejectionOnCooldown()) {
+                        VoiceProfileManager.markRejectionAnnounced()
+                        Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                    }
+                    setHudMode(HudMode.HIDDEN)
+                    mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                     return@launch
                 }
-                val contModeCmd = detectVoiceModeCommand(first)
+                val contModeCmd = detectVoiceModeCommand(spoken)
                 if (contModeCmd != null) {
                     applyVoiceModeCommand(contModeCmd, fromWake = true)
                     return@launch
                 }
-                val cleaned = ConversationManager.stripLeadingWakeWord(first, wake)
-                    ?: ConversationManager.stripWakeWord(first, wake).ifBlank { first }
-                val stealth = applyStealthCommand(first, wake)
-                val prompt = if (stealth || ConversationManager.isStealthOffCommand(first, wake)) {
-                    ConversationManager.stripStealthKeyword(first, wake).ifBlank { cleaned }
+                if (applyWaveVoiceCommand(spoken)) return@launch
+                val cleaned = ConversationManager.stripLeadingWakeWord(spoken, wake)
+                    ?: ConversationManager.stripWakeWord(spoken, wake).ifBlank { spoken }
+                val stealth = applyStealthCommand(spoken, wake)
+                val prompt = if (stealth || ConversationManager.isStealthOffCommand(spoken, wake)) {
+                    ConversationManager.stripStealthKeyword(spoken, wake).ifBlank { cleaned }
                 } else cleaned
                 if (tryFastPathOrDebate(prompt, stealth)) return@launch
                 startLiveSession(prompt, stealth)
@@ -2826,13 +3090,17 @@ class FloatingAssistantService : Service() {
         }
         playWakeChime()
         serviceScope.launch {
-            val isOwner = VoiceProfileManager.verifySpeakerMatchesOwner(
+            val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                 this@FloatingAssistantService,
                 spokenTranscript = matched
             )
             if (!isOwner) {
+                if (!VoiceProfileManager.isRejectionOnCooldown()) {
+                    VoiceProfileManager.markRejectionAnnounced()
+                    Toast.makeText(this@FloatingAssistantService, "Voice lock mismatch — try closer mic, re-enroll, or toggle Voice Lock off", Toast.LENGTH_SHORT).show()
+                }
                 setHudMode(HudMode.HIDDEN)
-                listenForWakeWord()
+                mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                 return@launch
             }
             continuousConversation = true
@@ -2841,6 +3109,7 @@ class FloatingAssistantService : Service() {
                 applyVoiceModeCommand(wakeModeCmd, fromWake = true)
                 return@launch
             }
+            if (applyWaveVoiceCommand(matched)) return@launch
             val remainder = ConversationManager.stripLeadingWakeWord(matched, wake)
                 ?: ConversationManager.stripWakeWord(matched, wake)
             val stealth = applyStealthCommand(matched, wake)
@@ -2937,7 +3206,7 @@ class FloatingAssistantService : Service() {
                     if (isDestroying) return@postDelayed
                     setHudMode(HudMode.HIDDEN)
                     listenForWakeWord()
-                }, 1600L)
+                }, estimateSpeakDelayMs(res.reply))
             }
         }
     }
@@ -2967,6 +3236,20 @@ class FloatingAssistantService : Service() {
         return true
     }
 
+    private fun isVoiceLockBypassed(): Boolean =
+        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_LOCK_BYPASSED, false)
+
+    private fun setVoiceLockBypassed(bypassed: Boolean) {
+        getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VOICE_LOCK_BYPASSED, bypassed)
+            .apply()
+    }
+
+    private fun estimateSpeakDelayMs(reply: String): Long =
+        (reply.length * 58L).coerceIn(1800L, 12000L)
+
     // Local AI turn: zero-setup hybrid brain (local reflex + Web AI bridge + offline cache).
     private fun runLocalAiTurn(prompt: String) {
         if (MaplePower.isStopped(this) || isDestroying || liveSessionActive) return
@@ -2977,7 +3260,13 @@ class FloatingAssistantService : Service() {
         }
         if (tryPendingPhotoTurn(clean)) return
         releaseSpeechRecognizer()
+        // Local AI must answer like Standard mode: leave standby/sleep so the HUD and voice are not muted.
+        if (!liveSessionActive && btScoRouted) {
+            routeBluetoothMic(false)
+        }
+        isStandby = false
         isSleeping = false
+        saveStandbyState(false)
         setHudMode(HudMode.THINKING, "LOCAL AI")
         serviceScope.launch(Dispatchers.IO) {
             val result = LocalAiBridge.ask(
@@ -3014,7 +3303,7 @@ class FloatingAssistantService : Service() {
                     if (isDestroying) return@postDelayed
                     setHudMode(HudMode.HIDDEN)
                     if (!liveSessionActive && !isStandby && !isSleeping) listenForWakeWord()
-                }, 1200L)
+                }, estimateSpeakDelayMs(result.reply))
             }
         }
     }
@@ -3318,10 +3607,9 @@ class FloatingAssistantService : Service() {
         val initialClean = VoiceGlossary.apply(this, initialPrompt).trim()
         // A voice question about an attached photo goes straight to the photo analyzer.
         if (tryPendingPhotoTurn(initialClean)) return
-        // Optional Local AI mode, or no Gemini key: use the zero-setup hybrid brain.
-        // When Local AI is off and a Gemini key exists, the Gemini Live path below is unchanged.
-        if (LocalAiBridge.isEnabled(this) || resolveGeminiApiKey().isBlank()) {
-            runLocalAiTurn(initialClean)
+        // Optional Local AI mode: use the zero-setup hybrid brain.
+        if (LocalAiBridge.isEnabled(this)) {
+            runLocalAiTurn(initialPrompt)
             return
         }
         val stealthNow = stealth || ConversationManager.isStealthModeOn(this)
@@ -3369,7 +3657,14 @@ class FloatingAssistantService : Service() {
                 } else {
                     modelSpeaking = true
                     liveClient?.setAudioPriority(true)
-                    lastAudioChunkAt = System.currentTimeMillis()
+                    val now = System.currentTimeMillis()
+                    lastAudioChunkAt = now
+                    // Debug: time from end of user speech to first audio chunk played.
+                    val ended = lastSpeechEndedAt
+                    if (ended > 0L) {
+                        lastSpeechEndedAt = 0L
+                        android.util.Log.d("MapleLatency", "speech-to-first-audio-ms=${now - ended}")
+                    }
                     // Hand audio to the playback thread so the socket read loop never stalls.
                     if (!playbackQueue.offer(pcm)) {
                         playbackQueue.clear()
@@ -3467,6 +3762,9 @@ class FloatingAssistantService : Service() {
             onUserCancel = {
                 mainHandler.post { stopEverything() }
             },
+            onInterrupted = {
+                mainHandler.post { interruptPlayback() }
+            },
             onUserTranscript = { text ->
                 mainHandler.post {
                     EmotionalResonance.analyzeText(text)
@@ -3488,6 +3786,8 @@ class FloatingAssistantService : Service() {
                     }
                     if (detectVoiceModeCommand(text) != null) {
                         handleLiveModeCommand(text)
+                    } else {
+                        applyWaveVoiceCommand(text, speak = false)
                     }
                     maybeNudgeEmotion()
                 }
@@ -3660,7 +3960,7 @@ class FloatingAssistantService : Service() {
         playbackQueue.clear()
         playbackThread = null
         releaseAudioTrack()
-        routeBluetoothMic(false)
+        if (btScoRouted) routeBluetoothMic(false)
         releaseDuckFocus()
         syncMediaSessionWithPlayback()
         if (!isSleeping && !isDestroying && isRunning) {
@@ -3680,7 +3980,7 @@ class FloatingAssistantService : Service() {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
-        audioTrack = AudioTrack.Builder()
+        val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -3694,9 +3994,13 @@ class FloatingAssistantService : Service() {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minBuf * 2)
+            .setBufferSizeInBytes(minBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        try {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        } catch (ignored: Exception) {
+        }
+        audioTrack = builder.build()
             .apply {
                 MaplePersonaStore.applyVoiceToAudioTrack(this, MaplePersonaStore.getVoice(this@FloatingAssistantService))
                 play()
@@ -3710,7 +4014,7 @@ class FloatingAssistantService : Service() {
         playbackThread = Thread {
             while (playbackGeneration == gen && liveSessionActive) {
                 val pcm = try {
-                    playbackQueue.poll(500L, TimeUnit.MILLISECONDS)
+                    playbackQueue.poll(100L, TimeUnit.MILLISECONDS)
                 } catch (ignored: InterruptedException) {
                     break
                 } ?: continue
@@ -3721,15 +4025,7 @@ class FloatingAssistantService : Service() {
                         audioTrack?.setVolume(0f)
                         continue
                     }
-                    // Jitter pre-buffer: wait up to ~45 ms for the next frame at utterance start.
-                    if (System.currentTimeMillis() - lastAudioWriteAt > 300L) {
-                        val extra = try {
-                            playbackQueue.poll(45L, TimeUnit.MILLISECONDS)
-                        } catch (ignored: InterruptedException) {
-                            null
-                        }
-                        if (extra != null) playbackQueue.offer(extra)
-                    }
+                    // Low latency: play each chunk as soon as it arrives.
                     val voice = MaplePersonaStore.getVoice(this@FloatingAssistantService)
                     val processed = MaplePersonaStore.processPcm16kOr24k(pcm, SPK_RATE, voice)
                     hudOverlayView?.setAudioLevel(computePcmRmsLevel(processed))
@@ -3750,6 +4046,20 @@ class FloatingAssistantService : Service() {
             isDaemon = true
             start()
         }
+    }
+
+    private fun interruptPlayback() {
+        playbackQueue.clear()
+        try {
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.play()
+        } catch (ignored: Exception) {
+        }
+        modelSpeaking = false
+        hudOverlayView?.setAudioLevel(0f)
+        AIAvatar.setAudioLevel(0f)
+        liveClient?.setAudioPriority(false)
     }
 
     private fun releaseAudioTrack() {
@@ -3782,6 +4092,18 @@ class FloatingAssistantService : Service() {
             } catch (ignored: Exception) {
                 return@launch
             }
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                android.util.Log.w("MapleVoice", "live mic: AudioRecord not initialized")
+                recorder.release()
+                return@launch
+            }
+            android.util.Log.d(
+                "MapleVoice",
+                "live mic: source=VOICE_COMMUNICATION, sampleRate=${recorder.sampleRate}, channels=${recorder.channelCount}, " +
+                    "format=${recorder.audioFormat}, audioMode=${(getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.mode}, " +
+                    "inputDevice=${(getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.firstOrNull()?.productName ?: "unknown"}, " +
+                    "scoOn=${(getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isBluetoothScoOn}"
+            )
             var echoCanceler: AcousticEchoCanceler? = null
             var noiseSuppressor: NoiseSuppressor? = null
             try {
@@ -3793,8 +4115,8 @@ class FloatingAssistantService : Service() {
                 }
             } catch (ignored: Exception) {
             }
-            // Fixed reusable capture buffer: no per-chunk allocation on the mic thread.
-            val buf = ByteArray(3200)
+            // Fixed reusable capture buffer: one small chunk (20-40 ms) per read.
+            val buf = ByteArray(MIC_CHUNK_BYTES)
             try {
                 recorder.startRecording()
                 while (isActive && liveSessionActive && !isDestroying) {
@@ -3809,6 +4131,7 @@ class FloatingAssistantService : Service() {
                     val speech = rms > 0.045f
                     if (speech) {
                         lastUserSpeechAt = now
+                        wasSpeakingForLatency = true
                         // Full-duplex barge-in: about 200 ms of speech while Maple speaks.
                         if (modelSpeaking) {
                             if (bargeSpeechStart == 0L) bargeSpeechStart = now
@@ -3821,6 +4144,10 @@ class FloatingAssistantService : Service() {
                         }
                     } else {
                         bargeSpeechStart = 0L
+                        if (wasSpeakingForLatency) {
+                            wasSpeakingForLatency = false
+                            lastSpeechEndedAt = now
+                        }
                     }
                     // Emotional Resonance: local acoustic cues (loudness + pitch proxy).
                     EmotionalResonance.analyzeAudio(buf)
@@ -3886,8 +4213,18 @@ class FloatingAssistantService : Service() {
     }
 
     private fun routeBluetoothMic(enable: Boolean) {
-        // Keep AudioManager in normal A2DP media mode so Bluetooth music stays uninterrupted.
-        btScoRouted = false
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (enable) {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                btScoRouted = true
+            } else {
+                am.mode = AudioManager.MODE_NORMAL
+                btScoRouted = false
+            }
+        } catch (ignored: Exception) {
+            btScoRouted = false
+        }
     }
 
     // --- Headset MediaSession ---

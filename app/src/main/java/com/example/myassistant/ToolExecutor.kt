@@ -2,6 +2,8 @@ package com.example.myassistant
 
 import android.content.Context
 import android.content.Intent
+import android.util.Log
+import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -11,10 +13,16 @@ object ToolExecutor {
 
     private class CommandCancelledException : Exception()
 
+    // Ring buffer of the last 5 tool decisions (input + output) for diagnosis.
+    private val recentDecisions = ArrayDeque<String>(6)
+    fun recentDecisionSummary(): String = recentDecisions.joinToString(" || ")
+
     suspend fun executeTool(context: Context, name: String, argsJson: String): String {
+        val start = System.currentTimeMillis()
+        Log.d("MapleTiming", "executeTool $name start args=${argsJson.take(300)}")
         if (CommandCancel.isCancelled()) return "Cancelled by the user. The command was stopped."
         CommandCancel.beginTool()
-        return try {
+        val result = try {
             val blocked = Autopilot.beforeTool(context, name)
             if (blocked != null) blocked else executeToolInner(context, name, argsJson)
         } catch (e: CommandCancelledException) {
@@ -24,6 +32,14 @@ object ToolExecutor {
         } finally {
             CommandCancel.endTool()
         }
+        val dur = System.currentTimeMillis() - start
+        Log.d("MapleTiming", "executeTool $name done in ${dur}ms result=${result.take(300)}")
+        Log.d("MapleDecision", "decision: tool=$name args=${argsJson.take(300)} -> ${result.take(300)}")
+        synchronized(recentDecisions) {
+            if (recentDecisions.size >= 5) recentDecisions.removeFirst()
+            recentDecisions.addLast("$name args=${argsJson.take(200)} -> ${result.take(200)}")
+        }
+        return result
     }
 
     private suspend fun toolDelay(ms: Long) {
@@ -409,32 +425,32 @@ object ToolExecutor {
                     if (!approved) {
                         return "Autopilot gate cancelled sending. Reply left as draft: $replyText"
                     }
+                    toolDelay(700)
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                     toolDelay(500)
                     return if (sent) "Confirmed and sent reply: $replyText"
                     else "Confirmed, but could not tap Send. Drafted: $replyText"
                 }
 
-                val hitsProtectedKeyword =
-                    SafetyGuard.isSensitiveAction(context, replyText) ||
-                        SafetyGuard.isSensitiveAction(context, "send messenger reply")
+                // Only the reply text can trigger the protected keyword check.
+                // Do not test the tool name, because "send" is always a keyword.
+                val hitsProtectedKeyword = SafetyGuard.isSensitiveAction(context, replyText)
 
-                if (hitsProtectedKeyword) {
-                    val approved = SafetyGuard.requestUserConfirmation(
-                        context,
-                        "Send Messenger reply: $replyText"
-                    )
-                    if (!approved) {
-                        return "Blocked by protected keyword guard. Reply left as draft: $replyText"
-                    }
+                if (hitsProtectedKeyword && !userConfirmedNow) {
+                    return "Drafted reply in chat box: $replyText. The user must first allow sending. " +
+                        "If the user already said yes or allow, call send_chat_reply again with the same reply_text and user_confirmed=true. " +
+                        "Otherwise ask the user to say yes or allow. Do not keep asking after the user allows it."
+                }
+                if (hitsProtectedKeyword && userConfirmedNow) {
+                    toolDelay(700)
                     val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
                     toolDelay(500)
-                    return if (sent) "Confirmed and sent reply: $replyText"
-                    else "Confirmed, but could not tap Send. Drafted: $replyText"
+                    return if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
                 }
 
                 if (!autoSendOn && !userConfirmedNow) {
-                    return "Auto-reply is OFF. Drafted in chat box without sending: $replyText. Ask the user to confirm before sending."
+                    return "Auto-reply is OFF. Drafted in chat box without sending: $replyText. " +
+                        "Ask the user to allow sending. After the user says yes or allow, call send_chat_reply again with the same reply_text and user_confirmed=true."
                 }
 
                 val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
@@ -579,6 +595,176 @@ object ToolExecutor {
                 if (ok) "Searched $query in $app. $screen" else "Could not find app $app."
             }
 
+            // App operating tools (tap the screen to operate each app)
+            "operate_youtube" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val query = args.optString("query").trim()
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "YouTube") }
+                        toolDelay(1600)
+                        if (ok) "Opened YouTube. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open YouTube."
+                    }
+                    "search", "play" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "YouTube") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search", "search") }
+                        toolDelay(700)
+                        if (query.isNotEmpty() && svc?.typeTextFluidly(query) == true) {
+                            withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                        }
+                        toolDelay(2200)
+                        if (action == "play") {
+                            withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(query) ?: svc?.clickByTextOrDesc("Play") }
+                            toolDelay(1800)
+                        }
+                        "YouTube ${action}: ${query.ifEmpty { "opened" }}. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    else -> "Unknown YouTube action: $action. Use open, search, or play."
+                }
+            }
+
+            "operate_spotify" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val query = args.optString("query").trim()
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "Spotify") }
+                        toolDelay(1600)
+                        if (ok) "Opened Spotify. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open Spotify."
+                    }
+                    "search", "play" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Spotify") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search", "search") }
+                        toolDelay(700)
+                        if (query.isNotEmpty() && svc?.typeTextFluidly(query) == true) {
+                            withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                        }
+                        toolDelay(2200)
+                        if (action == "play") {
+                            withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(query) }
+                            toolDelay(1800)
+                        }
+                        "Spotify ${action}: ${query.ifEmpty { "opened" }}. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    "next" -> { MediaControllerHelper.controlMedia(context, "next") }
+                    "previous" -> { MediaControllerHelper.controlMedia(context, "previous") }
+                    "pause", "play_pause", "toggle" -> { MediaControllerHelper.controlMedia(context, "toggle") }
+                    else -> "Unknown Spotify action: $action. Use open, search, play, next, previous, pause."
+                }
+            }
+
+            "operate_messenger" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val target = args.optString("target").trim().ifEmpty { args.optString("contact").trim() }
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "Messenger") }
+                        toolDelay(1600)
+                        if (ok) "Opened Messenger. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open Messenger."
+                    }
+                    "search" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Messenger") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search", "search") }
+                        toolDelay(700)
+                        if (target.isNotEmpty() && svc?.typeTextFluidly(target) == true) {
+                            toolDelay(1200)
+                        }
+                        "Messenger search: $target. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    "open_chat" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Messenger") }
+                        toolDelay(1600)
+                        if (target.isNotEmpty()) {
+                            withContext(Dispatchers.Main) { svc?.clickByTextOrDesc(target) }
+                            toolDelay(1200)
+                        }
+                        "Messenger chat with $target. ${svc?.readChatThread(20)}"
+                    }
+                    else -> "Unknown Messenger action: $action. Use open, search, open_chat."
+                }
+            }
+
+            "operate_maps" -> {
+                val action = args.optString("action", "open").lowercase().trim()
+                val query = args.optString("query").trim().ifEmpty { args.optString("destination").trim() }
+                val svc = AssistantAccessibilityService.instance
+                when (action) {
+                    "open" -> {
+                        val ok = withContext(Dispatchers.Main) { AppIntents.openApp(context, "Maps") }
+                        toolDelay(1600)
+                        if (ok) "Opened Google Maps. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Could not open Google Maps."
+                    }
+                    "search" -> {
+                        withContext(Dispatchers.Main) { AppIntents.openApp(context, "Maps") }
+                        toolDelay(1600)
+                        withContext(Dispatchers.Main) { svc?.clickByTextOrDesc("Search here", "Search", "search") }
+                        toolDelay(700)
+                        if (query.isNotEmpty() && svc?.typeTextFluidly(query) == true) {
+                            withContext(Dispatchers.Main) { svc.submitSearchAction() }
+                        }
+                        toolDelay(2000)
+                        "Maps search: $query. ${svc?.dumpScreenSnapshot(60).orEmpty()}"
+                    }
+                    "navigate" -> {
+                        val ok = AppIntents.navigateGoogleMaps(context, query)
+                        toolDelay(1600)
+                        svc?.selectMotorcycleRouteInPlace(avoidTolls = true)
+                        toolDelay(450)
+                        if (ok) "Launched Google Maps navigation to $query. ${svc?.dumpScreenSnapshot(60).orEmpty()}" else "Failed to open Google Maps."
+                    }
+                    else -> "Unknown Maps action: $action. Use open, search, navigate."
+                }
+            }
+
+            // Clipboard & link tools
+            "copy_to_clipboard" -> {
+                val text = args.optString("text").trim().ifEmpty { ChatUiBridge.lastAssistantText }
+                if (text.isEmpty()) return "No text to copy."
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Maple", text))
+                "Copied to clipboard: ${text.take(120)}${if (text.length > 120) "..." else ""}"
+            }
+
+            "paste_from_clipboard" -> {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                val clip = cm?.primaryClip
+                val text = clip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                if (text.isEmpty()) return "Clipboard is empty."
+                val svc = AssistantAccessibilityService.instance
+                val typed = svc?.typeTextFluidly(text) == true
+                toolDelay(400)
+                if (typed) "Pasted from clipboard: ${text.take(80)}" else "Could not paste; clipboard has: ${text.take(80)}"
+            }
+
+            "open_url" -> {
+                val url = args.optString("url").trim().ifEmpty { args.optString("link").trim() }
+                if (url.isEmpty()) return "No URL provided."
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    "Opened link: $url"
+                } catch (e: Exception) {
+                    "Could not open link: ${e.message}"
+                }
+            }
+
+            "copy_screen_text" -> {
+                val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
+                val text = svc.readScreenText()
+                if (text.isEmpty()) return "No text on screen."
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Maple", text))
+                "Copied screen text to clipboard (${text.length} chars)."
+            }
+
             "close_app" -> {
                 val appName = args.optString("app_name", "").trim()
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility inactive."
@@ -601,7 +787,9 @@ object ToolExecutor {
             // Accessibility & UI gestures
             "read_screen" -> {
                 val max = args.optString("max_items").toIntOrNull() ?: 60
-                AssistantAccessibilityService.instance?.dumpScreenSnapshot(max) ?: "Accessibility inactive."
+                val snap = AssistantAccessibilityService.instance?.dumpScreenSnapshot(max) ?: "Accessibility inactive."
+                Log.d("MapleScreenRead", "read_screen tool max=$max snapshot=${snap.take(500)}")
+                snap
             }
 
             "click_by_text" -> {
@@ -626,6 +814,7 @@ object ToolExecutor {
                     }
                 }
                 val clicked = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.clickByTextOrDesc(target) == true }
+                Log.d("MapleDecision", "click_by_text target=\"$target\" clicked=$clicked")
                 toolDelay(1100)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (clicked) "Clicked $target. $screen" else "Could not find $target. $screen"
@@ -634,10 +823,12 @@ object ToolExecutor {
             "tap_xy" -> {
                 val x = args.optString("x").toFloatOrNull() ?: args.optDouble("x", 0.0).toFloat()
                 val y = args.optString("y").toFloatOrNull() ?: args.optDouble("y", 0.0).toFloat()
+                Log.d("MapleCoords", "tap_xy tool raw args x=$x y=$y")
                 if (Autopilot.isEnabled(context)) {
                     val label = withContext(Dispatchers.Main) {
                         AssistantAccessibilityService.instance?.labelAtCoordinates(x, y).orEmpty()
                     }
+                    Log.d("MapleDecision", "tap_xy labelUnderTap=\"$label\"")
                     if (Autopilot.isRiskyButtonText(context, label)) {
                         val allowed = Autopilot.confirmRiskyAction(
                             context,
@@ -650,6 +841,7 @@ object ToolExecutor {
                     }
                 }
                 val ok = withContext(Dispatchers.Main) { AssistantAccessibilityService.instance?.tapAtCoordinates(x, y) == true }
+                Log.d("MapleDecision", "tap_xy result ok=$ok at ($x,$y)")
                 toolDelay(1000)
                 val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: ""
                 if (ok) "Tapped ($x, $y). $screen" else "Failed tap."
