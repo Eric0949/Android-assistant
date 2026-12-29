@@ -7,7 +7,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -451,7 +450,7 @@ class LlmClient(
 
         // Grounded search
 
-        fun runGroundedSearch(
+        suspend fun runGroundedSearch(
             context: Context,
             query: String,
             screenContext: String = "",
@@ -466,7 +465,7 @@ class LlmClient(
                 return false to "You are offline and no saved answer was found for that search."
             }
             if (tryBridge) {
-                val bridged = runBlocking { WebAiBridge.trySearch(context, query) }
+                val bridged = WebAiBridge.trySearch(context, query)
                 if (bridged != null) {
                     SearchCache.put(context, query, bridged.reply)
                     return true to bridged.reply

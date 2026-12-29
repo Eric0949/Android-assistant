@@ -83,7 +83,69 @@ object ChatUiBridge {
         }
     }
 
+    // Live assistant card: shows the reply while the Web AI page is still writing.
+    private var streamingMessageId: Long? = null
+
+    fun startStreamingAssistant(text: String = "") {
+        val clean = text.trim()
+        mainHandler.post {
+            val id = idGen.getAndIncrement()
+            streamingMessageId = id
+            messages.add(
+                ChatMessageItem(
+                    id = id,
+                    isUser = false,
+                    text = clean
+                )
+            )
+        }
+    }
+
+    fun updateStreamingAssistant(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        mainHandler.post {
+            val id = streamingMessageId ?: return@post
+            val idx = messages.indexOfFirst { it.id == id }
+            if (idx >= 0 && messages[idx].text != clean) {
+                messages[idx] = messages[idx].copy(text = clean)
+            }
+        }
+    }
+
+    fun finishStreamingAssistant(
+        text: String,
+        bitmap: Bitmap? = null,
+        links: List<WebLinkCard> = emptyList(),
+        images: List<Bitmap> = emptyList()
+    ) {
+        val clean = text.trim()
+        mainHandler.post {
+            val id = streamingMessageId
+            streamingMessageId = null
+            val idx = if (id != null) messages.indexOfFirst { it.id == id } else -1
+            if (idx >= 0) {
+                val finalText = clean.ifEmpty { messages[idx].text }
+                messages[idx] = messages[idx].copy(
+                    text = finalText,
+                    imageBitmap = bitmap,
+                    links = links,
+                    extraImages = images
+                )
+                if (finalText.isNotEmpty()) {
+                    lastAssistantText = finalText
+                    liveAssistantListener?.invoke(finalText, links)
+                }
+            } else {
+                addAssistant(text, bitmap = bitmap, links = links, images = images)
+            }
+        }
+    }
+
     fun clear() {
-        mainHandler.post { messages.clear() }
+        mainHandler.post {
+            streamingMessageId = null
+            messages.clear()
+        }
     }
 }

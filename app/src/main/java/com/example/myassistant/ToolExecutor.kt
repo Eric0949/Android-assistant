@@ -278,10 +278,19 @@ object ToolExecutor {
                 if (!quiet) FloatingAssistantService.showSearchThinking()
                 var webResult: WebAiResult? = null
                 var failure = ""
+                // Show the reply text while the Web AI page is still writing it.
+                var lastPartial = ""
+                if (!quiet) ChatUiBridge.startStreamingAssistant()
                 val res = WebAiBridge.askWebsiteAgent(
                     context = context,
                     prompt = query,
-                    onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) }
+                    onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) },
+                    onPartial = { partial ->
+                        if (!quiet && partial.isNotBlank() && partial != lastPartial) {
+                            lastPartial = partial
+                            ChatUiBridge.updateStreamingAssistant(partial)
+                        }
+                    }
                 )
                 if (res.ok && res.reply.isNotBlank()) {
                     webResult = res
@@ -306,14 +315,14 @@ object ToolExecutor {
                         val mediaCards = cards + out.videos.map { uri ->
                             WebLinkCard(title = "Play Web AI video", url = uri, isVideo = true)
                         }
-                        ChatUiBridge.addAssistant(
+                        ChatUiBridge.finishStreamingAssistant(
                             reply,
                             bitmap = out.images.firstOrNull(),
                             links = mediaCards,
                             images = if (out.images.size > 1) out.images.drop(1) else emptyList()
                         )
                     } else {
-                        ChatUiBridge.addAssistant(reply, links = cards)
+                        ChatUiBridge.finishStreamingAssistant(reply, links = cards)
                     }
                     ChatUiBridge.updateStatus("")
                 }
@@ -328,11 +337,23 @@ object ToolExecutor {
                 if (!quiet) FloatingAssistantService.showSearchThinking()
                 var webResult: WebAiResult? = null
                 var failure = ""
+                // Show the reply text while the Web AI page is still writing it.
+                var lastPartial = ""
+                if (!quiet) {
+                    ChatUiBridge.addUser(query)
+                    ChatUiBridge.startStreamingAssistant()
+                }
                 val res = WebAiBridge.askWebsiteAgent(
                     context = context,
                     prompt = query,
                     onProgress = { status -> if (!quiet) ChatUiBridge.updateStatus(status) },
-                    popupTitle = "Comparing prices"
+                    popupTitle = "Comparing prices",
+                    onPartial = { partial ->
+                        if (!quiet && partial.isNotBlank() && partial != lastPartial) {
+                            lastPartial = partial
+                            ChatUiBridge.updateStreamingAssistant(partial)
+                        }
+                    }
                 )
                 if (res.ok && res.reply.isNotBlank()) {
                     webResult = res
@@ -351,21 +372,20 @@ object ToolExecutor {
                     }
                 }
                 if (!quiet) {
-                    ChatUiBridge.addUser(query)
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
                     val out = webResult
                     if (out != null) {
                         val mediaCards = cards + out.videos.map { uri ->
                             WebLinkCard(title = "Play Web AI video", url = uri, isVideo = true)
                         }
-                        ChatUiBridge.addAssistant(
+                        ChatUiBridge.finishStreamingAssistant(
                             output,
                             bitmap = out.images.firstOrNull(),
                             links = mediaCards,
                             images = if (out.images.size > 1) out.images.drop(1) else emptyList()
                         )
                     } else {
-                        ChatUiBridge.addAssistant(output, links = cards)
+                        ChatUiBridge.finishStreamingAssistant(output, links = cards)
                     }
                     ChatUiBridge.updateStatus("")
                 }

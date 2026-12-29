@@ -27,7 +27,9 @@ import android.webkit.WebViewClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
@@ -38,6 +40,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class WebAiConfig(
     val enabled: Boolean = true,
@@ -522,20 +525,33 @@ object WebAiBridge {
         jpegBytes: ByteArray? = null,
         onProgress: (String) -> Unit = {},
         showPopup: Boolean = true,
-        popupTitle: String = "Searching the web"
-    ): WebAiResult = askMutex.withLock {
+        popupTitle: String = "Searching the web",
+        onPartial: (String) -> Unit = {}
+    ): WebAiResult = coroutineScope {
         val popup = showPopup && !isPopupHidden()
         val progress: (String) -> Unit = { msg ->
             onProgress(msg)
             if (popup) SearchPopup.status(msg)
         }
         if (popup) SearchPopup.start(context, popupTitle, prompt.take(140))
+        // Tell the user when an earlier Web AI task is still holding the page.
+        val lockHeld = AtomicBoolean(false)
+        val waitNotice = launch {
+            delay(1000L)
+            if (!lockHeld.get()) progress("Waiting for previous Web AI task...")
+        }
         val result = try {
-            withTimeoutOrNull(ASK_TIMEOUT_MS) {
-                askWebsiteAgentLocked(context, prompt, jpegBytes, progress)
-            } ?: WebAiResult(false, "Web AI took too long. Try the search again.")
+            askMutex.withLock {
+                lockHeld.set(true)
+                waitNotice.cancel()
+                withTimeoutOrNull(ASK_TIMEOUT_MS) {
+                    askWebsiteAgentLocked(context, prompt, jpegBytes, progress, onPartial)
+                } ?: WebAiResult(false, "Web AI took too long. Try the search again.")
+            }
         } catch (e: Exception) {
             WebAiResult(false, "Web AI bridge error: ${e.message ?: "unknown error"}")
+        } finally {
+            waitNotice.cancel()
         }
         if (result.ok && result.reply.isNotBlank()) {
             cacheReply(context, prompt, result.reply)
@@ -563,7 +579,8 @@ object WebAiBridge {
         context: Context,
         prompt: String,
         jpegBytes: ByteArray?,
-        onProgress: (String) -> Unit
+        onProgress: (String) -> Unit,
+        onPartial: (String) -> Unit = {}
     ): WebAiResult {
         val cfg = loadConfig(context)
         var attachedByBridge = false
@@ -594,10 +611,15 @@ object WebAiBridge {
                 view.loadUrl(cfg.siteUrl)
             } else if (loadedTurns >= MAX_TURNS_PER_CHAT) {
                 // Fresh chat: a short thread stays fast and replies are easier to match.
-                pageReady = false
-                lastLoadError = ""
+                // Clear the thread in the page first. A full reload costs up to 25 seconds.
                 loadedTurns = 0
-                view.loadUrl(cfg.siteUrl)
+                val cleared = evalJs(view, clearThreadJs())
+                if (!cleared.ok || cleared.value != "CLICKED") {
+                    pageReady = false
+                    lastLoadError = ""
+                    loadedTurns = 0
+                    view.loadUrl(cfg.siteUrl)
+                }
             }
             view.onResume()
             view.resumeTimers()
@@ -614,7 +636,7 @@ object WebAiBridge {
         }
         if (attachedByBridge) delay(300L)
         try {
-            return askWebsiteAgentInner(context, prompt, jpegBytes, cfg, wv, onProgress)
+            return askWebsiteAgentInner(context, prompt, jpegBytes, cfg, wv, onProgress, onPartial)
         } finally {
             release()
         }
@@ -1033,7 +1055,8 @@ object WebAiBridge {
         jpegBytes: ByteArray?,
         cfg: WebAiConfig,
         wv: WebView,
-        onProgress: (String) -> Unit
+        onProgress: (String) -> Unit,
+        onPartial: (String) -> Unit = {}
     ): WebAiResult {
         onProgress("Opening Web AI...")
 
@@ -1130,6 +1153,9 @@ object WebAiBridge {
         var stableTicks = 0
         var sendRetried = false
         var ticksSinceSend = 0
+        var lastLen = -1
+        var lastCount = -1
+        var quickOk = false
         suspend fun finish(): WebAiResult {
             onProgress("Reading reply...")
             val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
@@ -1141,6 +1167,30 @@ object WebAiBridge {
             ticksSinceSend++
             if (lastLoadError.isNotBlank()) {
                 return WebAiResult(false, "Page load failed: $lastLoadError")
+            }
+            // After text is on screen, poll a small length check.
+            // Read the full reply only when the length changes.
+            if (quickOk && lastSeen.isNotEmpty()) {
+                val q = evalJs(wv, quickAssistantJs())
+                var same = false
+                var busyNow = false
+                if (q.ok && q.value.isNotBlank()) {
+                    try {
+                        val qo = JSONObject(q.value)
+                        same = qo.optInt("count", -1) == lastCount && qo.optInt("len", -1) == lastLen
+                        busyNow = qo.optBoolean("busy", false)
+                    } catch (ignored: Exception) {
+                        same = false
+                    }
+                }
+                if (same) {
+                    stableTicks++
+                    val stableEnough = (!busyNow && stableTicks >= 2) || stableTicks >= 8
+                    if (stableEnough) {
+                        return finish()
+                    }
+                    return@repeat
+                }
             }
             val snap = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
             // If no known chat selector matched, fall back to the visible page text.
@@ -1161,17 +1211,29 @@ object WebAiBridge {
             }
             if (isNewTurn && effectiveText.isNotEmpty() && !isEchoOfUserPrompt) {
                 val newText = effectiveText
+                if (snap.text.isNotEmpty()) {
+                    lastLen = snap.text.length
+                    lastCount = snap.count
+                    quickOk = true
+                } else {
+                    quickOk = false
+                }
                 if (curNorm == lastSeenNorm) {
                     stableTicks++
                 } else {
                     lastSeen = newText
                     lastSeenNorm = curNorm
                     stableTicks = 0
+                    // Send the growing text to the UI now. Do not wait for the end.
+                    try {
+                        onPartial(newText)
+                    } catch (ignored: Exception) {
+                    }
                     onProgress("Web AI is responding...")
                 }
                 // Finish when the text is quiet and the page is not busy.
                 // A stuck busy flag still finishes after a longer quiet window.
-                val stableEnough = (!snap.busy && stableTicks >= 4) || stableTicks >= 16
+                val stableEnough = (!snap.busy && stableTicks >= 2) || stableTicks >= 8
                 if (stableEnough) {
                     return finish()
                 }
@@ -1668,6 +1730,104 @@ object WebAiBridge {
                 }
             }
             return 'NO_BUTTON';
+        })();
+    """.trimIndent()
+
+    // Click the page's own "New chat" control. This is much faster than a page reload.
+    private fun clearThreadJs(): String = """
+        (function() {
+            try {
+                function isVisible(el) {
+                    if (!el || el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+                    var cs = window.getComputedStyle(el);
+                    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+                    var rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }
+                var selectors = [
+                    '[data-test-id="new-chat-button"]',
+                    'button[aria-label*="New chat" i]',
+                    'a[aria-label*="New chat" i]',
+                    'a[href="/app"]',
+                    'a[href*="gemini.google.com/app"]'
+                ];
+                for (var s = 0; s < selectors.length; s++) {
+                    var found = document.querySelectorAll(selectors[s]);
+                    for (var i = 0; i < found.length; i++) {
+                        if (isVisible(found[i])) {
+                            found[i].click();
+                            return 'CLICKED';
+                        }
+                    }
+                }
+                return 'NO_BUTTON';
+            } catch (e) {
+                return 'ERR';
+            }
+        })();
+    """.trimIndent()
+
+    // Small poll: only the count, text length and busy flag. No full reply text.
+    private fun quickAssistantJs(): String = """
+        (function() {
+            function isUserNode(el) {
+                if (!el || !el.closest) return false;
+                return !!el.closest('user-query, user-query-content, [data-message-author-role="user"], .user-query, .query-text, .query-text-line');
+            }
+            function readText(el) {
+                if (!el) return '';
+                return String(el.innerText || el.textContent || '').trim();
+            }
+            var busy = !!document.querySelector(
+                'button[aria-label*="Stop" i], button[data-test-id*="stop" i], button[data-test-id="stop-button"], button.stop-button, [data-test-id="thinking-overlay-content"], [aria-busy="true"], mat-progress-spinner'
+            );
+            var selectors = [
+                'model-response .markdown',
+                'model-response message-content',
+                '.model-response-text',
+                'model-response',
+                'message-content .markdown',
+                'message-content',
+                'response-container .markdown',
+                'response-container',
+                '[data-message-author-role="assistant"] .markdown',
+                '[data-message-author-role="assistant"]',
+                '.prose',
+                '.markdown'
+            ];
+            for (var s = 0; s < selectors.length; s++) {
+                var nodes = document.querySelectorAll(selectors[s]);
+                if (nodes && nodes.length > 0) {
+                    var valid = [];
+                    for (var i = 0; i < nodes.length; i++) {
+                        if (isUserNode(nodes[i])) continue;
+                        var t = readText(nodes[i]);
+                        if (t.length > 0) valid.push(t);
+                    }
+                    if (valid.length > 0) {
+                        return JSON.stringify({
+                            count: valid.length,
+                            len: valid[valid.length - 1].length,
+                            busy: busy
+                        });
+                    }
+                }
+            }
+            var all = document.querySelectorAll('model-response, message-content, [class*="markdown"], [class*="response-content"], [class*="message-content"]');
+            var lastLen = -1;
+            var lastCount = 0;
+            for (var j = 0; j < all.length; j++) {
+                if (isUserNode(all[j])) continue;
+                var tx = readText(all[j]);
+                if (tx.length > 0) {
+                    lastLen = tx.length;
+                    lastCount = 1;
+                }
+            }
+            if (lastLen >= 0) {
+                return JSON.stringify({ count: lastCount, len: lastLen, busy: busy });
+            }
+            return JSON.stringify({ count: 0, len: -1, busy: busy });
         })();
     """.trimIndent()
 
