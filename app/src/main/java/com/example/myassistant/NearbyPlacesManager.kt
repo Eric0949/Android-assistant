@@ -75,7 +75,8 @@ object NearbyPlacesManager {
     fun hasPlacesQuery(text: String): Boolean {
         val t = text.lowercase()
         if (t.contains("hungry") || t.contains("craving") || t.contains("nearby") ||
-            t.contains("near me") || t.contains("near my")) return true
+            t.contains("near me") || t.contains("near my") ||
+            t.contains("nearest") || t.contains("closest")) return true
         if (categories.any { c -> c.keywords.any { k -> t.contains(k) } }) return true
         // Generic "buy/find/where" phrasing.
         return Regex("(?i)(buy|find|search|look for|where (is|are|can i))").containsMatchIn(text)
@@ -100,11 +101,26 @@ object NearbyPlacesManager {
         }
     }
 
+    private val stopwords = setOf(
+        "nearest", "closest", "near", "me", "to", "the", "a", "an", "where", "is", "are",
+        "can", "i", "find", "search", "buy", "store", "shop", "branch", "please", "maple",
+        "hey", "show", "want", "need", "looking", "for", "in", "at", "around", "my",
+        "location", "here", "nearby", "of", "and", "or", "with", "best", "good", "any",
+        "some", "this", "that", "which", "what", "who", "open", "now", "there", "do",
+        "you", "have", "has", "get", "go", "it", "its", "on", "by", "from"
+    )
+
     private fun genericKeyword(text: String): String {
+        val cleaned = text.lowercase().replace(Regex("[^a-z0-9'\\-\\s]"), " ")
+        val words = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() && it !in stopwords }
+        if (words.isNotEmpty()) return words.take(3).joinToString(" ")
         val m = Regex("(?i)(?:buy|find|search|look for)\\s+(?:a\\s+)?([a-zA-Z ]{3,30})").find(text)
         val kw = m?.groupValues?.get(1)?.trim()?.lowercase() ?: ""
-        return if (kw.isNotBlank()) kw.split(" ").first() else "shop"
+        return if (kw.isNotBlank()) kw.split(" ").first() else "place"
     }
+
+    private fun displayName(keyword: String): String = keyword.split(" ")
+        .joinToString(" ") { w -> w.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() } }
 
     suspend fun findNearby(context: Context, text: String): String =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -121,8 +137,6 @@ object NearbyPlacesManager {
             val allPlaces = if (isGeneric) {
                 val kw = genericKeyword(text)
                 fetchPlaces(lat, lon, listOf("shop~$kw", "name~$kw"), radius, kw)
-            } else if (isFood) {
-                fetchPlaces(lat, lon, resolvedCat.filters, radius, null)
             } else {
                 fetchPlaces(lat, lon, resolvedCat.filters, radius, null)
             }
@@ -154,16 +168,33 @@ object NearbyPlacesManager {
             val durations = fetchDurations(lat, lon, sorted.map { it.first })
 
             val sb = StringBuilder()
-            sb.append("$label places near $city (within ${radius / 1000} km):\n")
+            if (isGeneric) {
+                sb.append("Nearest ${displayName(label)} to $city (within ${radius / 1000} km):\n")
+            } else {
+                sb.append("$label places near $city (within ${radius / 1000} km):\n")
+            }
             sorted.forEachIndexed { i, (p, dist) ->
                 val mins = durations.getOrElse(i) { (dist / 25.0 * 60.0).roundToInt() }
-                sb.append("${i + 1}. ${p.name} - ${"%.1f".format(dist)} km, ~$mins min drive\n")
+                val addr = if (p.address.isNotBlank()) " - ${p.address}" else ""
+                sb.append("${i + 1}. ${p.name}$addr - ${"%.1f".format(dist)} km, ~$mins min drive\n")
+                if (p.hours.isNotBlank()) sb.append("   Hours: ${p.hours}\n")
+                if (p.phone.isNotBlank()) sb.append("   Phone: ${p.phone}\n")
+                if (p.website.isNotBlank()) sb.append("   Website: ${p.website}\n")
             }
-            sb.append("Open Maps to navigate to a store.")
+            sb.append("Open Maps to navigate.")
             sb.toString().trim()
         }
 
-    private data class Place(val name: String, val lat: Double, val lon: Double, val cuisine: String)
+    private data class Place(
+        val name: String,
+        val lat: Double,
+        val lon: Double,
+        val cuisine: String,
+        val address: String = "",
+        val hours: String = "",
+        val phone: String = "",
+        val website: String = ""
+    )
 
     private fun fetchPlaces(lat: Double, lon: Double, filters: List<String>, radius: Int, keyword: String?): List<Place> {
         val out = mutableListOf<Place>()
@@ -183,16 +214,12 @@ $union
                 );
                 out center;
             """.trimIndent()
-            val url = "https://overpass-api.de/api/interpreter?data=" +
-                java.net.URLEncoder.encode(query, "UTF-8")
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 12000
-                readTimeout = 20000
-                setRequestProperty("User-Agent", "Maple/1.0")
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
+            val endpointList = listOf(
+                "https://overpass-api.de/api/interpreter",
+                "https://overpass.kumi.systems/api/interpreter",
+                "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
+            )
+            val body = fetchOverpass(endpointList, query) ?: return out
             val root = JSONObject(body)
             val els = root.optJSONArray("elements") ?: JSONArray()
             val seen = HashSet<String>()
@@ -211,11 +238,45 @@ $union
                     else -> continue
                 }
                 val cuisine = tags.optString("cuisine").trim()
-                out.add(Place(name, plat, plon, cuisine))
+                val address = buildString {
+                    val street = tags.optString("addr:street").trim()
+                    val house = tags.optString("addr:housenumber").trim()
+                    val barrio = tags.optString("addr:suburb").trim()
+                    val cityT = tags.optString("addr:city").trim()
+                    if (street.isNotBlank()) append(if (house.isNotBlank()) "$house " else "").append(street)
+                    if (barrio.isNotBlank()) { if (isNotEmpty()) append(", "); append(barrio) }
+                    if (cityT.isNotBlank()) { if (isNotEmpty()) append(", "); append(cityT) }
+                }
+                val hours = tags.optString("opening_hours").trim()
+                val phone = tags.optString("phone").trim().ifEmpty { tags.optString("contact:phone").trim() }
+                val website = tags.optString("website").trim().ifEmpty { tags.optString("contact:website").trim() }
+                out.add(Place(name, plat, plon, cuisine, address, hours, phone, website))
             }
         } catch (ignored: Exception) {
         }
         return out
+    }
+
+    private fun fetchOverpass(endpoints: List<String>, query: String): String? {
+        val enc = java.net.URLEncoder.encode(query, "UTF-8")
+        for (base in endpoints) {
+            try {
+                val conn = (URL("$base?data=$enc").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 12000
+                    readTimeout = 20000
+                    setRequestProperty("User-Agent", "Maple/1.0")
+                }
+                val code = conn.responseCode
+                val body = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else ""
+                conn.disconnect()
+                if (body.isNotBlank()) return body
+            } catch (ignored: Exception) {
+            }
+        }
+        return null
     }
 
     private fun parseFilter(f: String): Triple<String, String, String> {
