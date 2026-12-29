@@ -10,49 +10,54 @@ import kotlin.math.*
 object NearbyPlacesManager {
 
     private const val RADIUS_DEFAULT_M = 10000
-    private const val RADIUS_HOSPITAL_M = 20000
+    private const val RADIUS_FAR_M = 20000
     private const val MAX_PLACES = 10
 
-    private fun radiusFor(cat: Category): Int = when (cat) {
-        Category.HOSPITAL, Category.CLINIC -> RADIUS_HOSPITAL_M
-        else -> RADIUS_DEFAULT_M
-    }
+    private data class Cat(
+        val label: String,
+        val keywords: List<String>,
+        val filters: List<String>,
+        val radius: Int = RADIUS_DEFAULT_M,
+        val food: Boolean = false
+    )
+
+    private val categories: List<Cat> = listOf(
+        Cat("food", listOf("hungry", "craving", "burger", "pizza", "food", "restaurant", "eatery", "meal", "fries", "chicken", "taco", "sushi", "ramen", "noodle", "cafe"), listOf("amenity=fast_food", "amenity=restaurant", "amenity=cafe"), food = true),
+        Cat("motorcycle store", listOf("motorcycle", "motorbike", "scooter"), listOf("shop=motorcycle", "name~motorcycle|motorbike"), radius = RADIUS_DEFAULT_M),
+        Cat("pharmacy", listOf("pharmacy", "drugstore", "medicine", "meds", "drug"), listOf("amenity=pharmacy", "shop=pharmacy")),
+        Cat("hospital", listOf("hospital"), listOf("amenity=hospital"), radius = RADIUS_FAR_M),
+        Cat("clinic", listOf("clinic", "doctor", "dentist", "dental"), listOf("amenity=clinic", "amenity=doctors", "amenity=dentist"), radius = RADIUS_FAR_M),
+        Cat("veterinary", listOf("vet", "veterinary", "animal clinic", "pet clinic"), listOf("amenity=veterinary")),
+        Cat("grocery store", listOf("grocery", "supermarket", "groceries", "market"), listOf("shop=supermarket", "shop=grocery")),
+        Cat("convenience store", listOf("convenience", "sari sari", "sari-sari", "minimart", "7-eleven", "7 eleven"), listOf("shop=convenience")),
+        Cat("gas station", listOf("gas station", "gasoline", "petrol", "fuel", "gasoline station"), listOf("amenity=fuel")),
+        Cat("ATM", listOf("atm", "cash machine", "withdraw"), listOf("amenity=atm")),
+        Cat("bank", listOf("bank", "banking"), listOf("amenity=bank")),
+        Cat("hardware store", listOf("hardware", "tools", "lumber", "construction materials"), listOf("shop=hardware", "shop=doityourself")),
+        Cat("electronics store", listOf("electronics", "gadget", "appliance"), listOf("shop=electronics", "shop=appliance")),
+        Cat("mobile phone store", listOf("phone store", "cellphone", "mobile phone", "smartphone shop"), listOf("shop=mobile_phone", "shop=telephone")),
+        Cat("salon", listOf("salon", "barber", "haircut", "hair cut", "beauty parlor", "parlor"), listOf("shop=hairdresser", "shop=beauty")),
+        Cat("laundry", listOf("laundry", "laundromat", "wash and fold"), listOf("shop=laundry")),
+        Cat("auto repair", listOf("auto repair", "car repair", "mechanic", "car service", "tire shop", "vulcanizing"), listOf("shop=car_repair", "amenity=car_repair")),
+        Cat("police station", listOf("police", "police station"), listOf("amenity=police")),
+        Cat("post office", listOf("post office", "postal", "courier", "padala"), listOf("amenity=post_office")),
+        Cat("parking", listOf("parking", "parking lot"), listOf("amenity=parking")),
+        Cat("school", listOf("school", "university", "college", "campus"), listOf("amenity=school", "amenity=university", "amenity=college")),
+        Cat("mall", listOf("mall", "shopping mall", "shopping center"), listOf("shop=mall", "amenity=marketplace"))
+    )
 
     fun hasPlacesQuery(text: String): Boolean {
         val t = text.lowercase()
-        return t.contains("hungry") || t.contains("craving") ||
-            t.contains("nearby") || t.contains("near me") || t.contains("near my") ||
-            t.contains("pharmacy") || t.contains("drugstore") || t.contains("medicine") ||
-            t.contains("hospital") || t.contains("clinic") || t.contains("doctor") ||
-            Regex("(?i)(want (a |to eat )?(burger|pizza|food|meal|fries|motorcycle|motorbike|scooter|car)|" +
-                "find.*(burger|restaurant|food|eatery|motorcycle|motorbike|shop|store|pharmacy|hospital|clinic)|" +
-                "where.*(buy|store|shop|pharmacy|hospital|clinic).*(motorcycle|motorbike|scooter|car|food|burger|medicine))").containsMatchIn(text)
+        if (t.contains("hungry") || t.contains("craving") || t.contains("nearby") ||
+            t.contains("near me") || t.contains("near my")) return true
+        if (categories.any { c -> c.keywords.any { k -> t.contains(k) } }) return true
+        // Generic "buy/find/where" phrasing.
+        return Regex("(?i)(buy|find|search|look for|where (is|are|can i))").containsMatchIn(text)
     }
 
-    private enum class Category { FOOD, MOTORCYCLE, PHARMACY, HOSPITAL, CLINIC, GENERIC }
-
-    private fun categoryOf(text: String): Category {
+    private fun matchCategory(text: String): Cat? {
         val t = text.lowercase()
-        return when {
-            t.contains("motorcycle") || t.contains("motorbike") || t.contains("scooter") -> Category.MOTORCYCLE
-            t.contains("pharmacy") || t.contains("drugstore") || t.contains("medicine") || t.contains("meds") -> Category.PHARMACY
-            t.contains("hospital") -> Category.HOSPITAL
-            t.contains("clinic") || t.contains("doctor") -> Category.CLINIC
-            t.contains("hungry") || t.contains("craving") || t.contains("burger") ||
-                t.contains("pizza") || t.contains("food") || t.contains("restaurant") ||
-                t.contains("eatery") || t.contains("meal") -> Category.FOOD
-            else -> Category.GENERIC
-        }
-    }
-
-    // A short label for the place type.
-    private fun placeLabel(cat: Category, text: String): String = when (cat) {
-        Category.FOOD -> foodKeyword(text)
-        Category.MOTORCYCLE -> "motorcycle store"
-        Category.PHARMACY -> "pharmacy"
-        Category.HOSPITAL -> "hospital"
-        Category.CLINIC -> "clinic"
-        Category.GENERIC -> "store"
+        return categories.firstOrNull { c -> c.keywords.any { k -> t.contains(k) } }
     }
 
     private fun foodKeyword(text: String): String {
@@ -69,9 +74,7 @@ object NearbyPlacesManager {
         }
     }
 
-    // Extract a search keyword for generic category.
     private fun genericKeyword(text: String): String {
-        // Take the noun after "buy" or "find" or use the whole text fallback.
         val m = Regex("(?i)(?:buy|find|search|look for)\\s+(?:a\\s+)?([a-zA-Z ]{3,30})").find(text)
         val kw = m?.groupValues?.get(1)?.trim()?.lowercase() ?: ""
         return if (kw.isNotBlank()) kw.split(" ").first() else "shop"
@@ -79,33 +82,40 @@ object NearbyPlacesManager {
 
     suspend fun findNearby(context: Context, text: String): String =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val cat = categoryOf(text)
-            val radius = radiusFor(cat)
+            val cat = matchCategory(text)
+            val isFood = cat?.food == true
+            val isGeneric = cat == null
+            val resolvedCat = cat ?: Cat("place", emptyList(), emptyList())
+            val radius = if (isGeneric) RADIUS_DEFAULT_M else resolvedCat.radius
+            val label = if (isFood) foodKeyword(text) else if (isGeneric) genericKeyword(text) else resolvedCat.label
             val lat = ContextBriefingManager.DEFAULT_LAT
             val lon = ContextBriefingManager.DEFAULT_LON
             val city = ContextBriefingManager.DEFAULT_CITY
-            val label = placeLabel(cat, text)
 
-            val allPlaces = fetchPlaces(lat, lon, cat, text, radius)
-            val filtered = when (cat) {
-                Category.FOOD -> {
-                    val kw = foodKeyword(text)
-                    val f = allPlaces.filter { p ->
-                        p.name.contains(kw, ignoreCase = true) ||
-                            p.cuisine.contains(kw, ignoreCase = true)
-                    }
-                    if (f.isNotEmpty()) f else allPlaces
-                }
-                Category.MOTORCYCLE -> allPlaces
-                Category.PHARMACY -> allPlaces
-                Category.HOSPITAL -> allPlaces
-                Category.CLINIC -> allPlaces
-                Category.GENERIC -> {
-                    val kw = genericKeyword(text)
-                    val f = allPlaces.filter { p -> p.name.contains(kw, ignoreCase = true) }
-                    if (f.isNotEmpty()) f else allPlaces
-                }
+            val allPlaces = if (isGeneric) {
+                val kw = genericKeyword(text)
+                fetchPlaces(lat, lon, listOf("shop~$kw", "name~$kw"), radius, kw)
+            } else if (isFood) {
+                fetchPlaces(lat, lon, resolvedCat.filters, radius, null)
+            } else {
+                fetchPlaces(lat, lon, resolvedCat.filters, radius, null)
             }
+
+            val filtered = if (isFood) {
+                val kw = foodKeyword(text)
+                val f = allPlaces.filter { p ->
+                    p.name.contains(kw, ignoreCase = true) ||
+                        p.cuisine.contains(kw, ignoreCase = true)
+                }
+                if (f.isNotEmpty()) f else allPlaces
+            } else if (isGeneric) {
+                val kw = genericKeyword(text)
+                val f = allPlaces.filter { p -> p.name.contains(kw, ignoreCase = true) }
+                if (f.isNotEmpty()) f else allPlaces
+            } else {
+                allPlaces
+            }
+
             if (filtered.isEmpty()) {
                 return@withContext "No $label found within ${radius / 1000} km of $city."
             }
@@ -129,64 +139,24 @@ object NearbyPlacesManager {
 
     private data class Place(val name: String, val lat: Double, val lon: Double, val cuisine: String)
 
-    private fun fetchPlaces(lat: Double, lon: Double, cat: Category, text: String, radius: Int): List<Place> {
+    private fun fetchPlaces(lat: Double, lon: Double, filters: List<String>, radius: Int, keyword: String?): List<Place> {
         val out = mutableListOf<Place>()
         try {
-            val query = when (cat) {
-                Category.FOOD -> """
-                    [out:json][timeout:25];
-                    (
-                      node["amenity"~"fast_food|restaurant|cafe"](around:$radius,$lat,$lon);
-                    );
-                    out center;
-                """.trimIndent()
-                Category.MOTORCYCLE -> """
-                    [out:json][timeout:25];
-                    (
-                      node["shop"="motorcycle"](around:$radius,$lat,$lon);
-                      node["name"~"motorcycle|motorbike",i](around:$radius,$lat,$lon);
-                      way["shop"="motorcycle"](around:$radius,$lat,$lon);
-                    );
-                    out center;
-                """.trimIndent()
-                Category.PHARMACY -> """
-                    [out:json][timeout:25];
-                    (
-                      node["amenity"="pharmacy"](around:$radius,$lat,$lon);
-                      node["shop"="pharmacy"](around:$radius,$lat,$lon);
-                      way["amenity"="pharmacy"](around:$radius,$lat,$lon);
-                    );
-                    out center;
-                """.trimIndent()
-                Category.HOSPITAL -> """
-                    [out:json][timeout:25];
-                    (
-                      node["amenity"="hospital"](around:$radius,$lat,$lon);
-                      way["amenity"="hospital"](around:$radius,$lat,$lon);
-                    );
-                    out center;
-                """.trimIndent()
-                Category.CLINIC -> """
-                    [out:json][timeout:25];
-                    (
-                      node["amenity"="clinic"](around:$radius,$lat,$lon);
-                      node["amenity"="doctors"](around:$radius,$lat,$lon);
-                      way["amenity"="clinic"](around:$radius,$lat,$lon);
-                    );
-                    out center;
-                """.trimIndent()
-                Category.GENERIC -> {
-                    val kw = genericKeyword(text)
-                    """
-                    [out:json][timeout:25];
-                    (
-                      node["shop"~"$kw",i](around:$radius,$lat,$lon);
-                      node["name"~"$kw",i](around:$radius,$lat,$lon);
-                    );
-                    out center;
-                    """.trimIndent()
-                }
+            val union = StringBuilder()
+            for (f in filters) {
+                // f like "amenity=pharmacy" or "shop=motorcycle" or "name~motorcycle|motorbike" or "shop~kw"
+                val (tag, op, value) = parseFilter(f)
+                val tagExpr = if (op == "~") "[$tag~\"$value\",i]" else "[$tag=\"$value\"]"
+                union.append("      node$tagExpr(around:$radius,$lat,$lon);\n")
+                union.append("      way$tagExpr(around:$radius,$lat,$lon);\n")
             }
+            val query = """
+                [out:json][timeout:25];
+                (
+$union
+                );
+                out center;
+            """.trimIndent()
             val url = "https://overpass-api.de/api/interpreter?data=" +
                 java.net.URLEncoder.encode(query, "UTF-8")
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -220,6 +190,19 @@ object NearbyPlacesManager {
         } catch (ignored: Exception) {
         }
         return out
+    }
+
+    private fun parseFilter(f: String): Triple<String, String, String> {
+        // returns (tag, op, value)
+        val eq = f.indexOf('=')
+        val tilde = f.indexOf('~')
+        return if (tilde in 0 until eq || (eq < 0 && tilde >= 0)) {
+            val parts = f.split("~", limit = 2)
+            Triple(parts[0], "~", parts[1])
+        } else {
+            val parts = f.split("=", limit = 2)
+            Triple(parts[0], "=", parts[1])
+        }
     }
 
     private fun fetchDurations(srcLat: Double, srcLon: Double, places: List<Place>): List<Int> {
