@@ -519,6 +519,15 @@ object ToolExecutor {
                 if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
             }
 
+            "find_nearby_food" -> {
+                val food = args.optString("food").trim().ifEmpty { "burger" }
+                try {
+                    NearbyFoodManager.findNearbyFood(context, food)
+                } catch (e: Exception) {
+                    "Could not find nearby food: ${e.message ?: "unknown error"}"
+                }
+            }
+
             // Maps & navigation
             "analyze_active_maps_route" -> {
                 val svc = AssistantAccessibilityService.instance ?: return "Accessibility service inactive."

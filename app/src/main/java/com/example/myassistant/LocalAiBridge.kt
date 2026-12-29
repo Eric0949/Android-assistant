@@ -78,6 +78,19 @@ object LocalAiBridge {
             ContextBriefingManager.refreshWeather(context)
         }
 
+        // 1b. Nearby food / burger places.
+        if (NearbyFoodManager.hasFoodQuery(clean)) {
+            onStatusUpdate("Finding nearby food...")
+            val res = try {
+                NearbyFoodManager.findNearbyFood(context, clean)
+            } catch (e: Exception) {
+                "Could not find nearby food: ${e.message ?: "unknown error"}"
+            }
+            if (res.isNotBlank()) {
+                return AskResult(true, res, source = "food")
+            }
+        }
+
         // 2. Shop price detection.
         val product = detectShopProduct(clean)
         if (online && jpegBytes == null && product != null) {
