@@ -1203,7 +1203,10 @@ class FloatingAssistantService : Service() {
         try {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyAssistant::Wake").apply {
-                acquire(3600000L)
+                // Keep the CPU awake while the assistant runs. A timed lock (1 hour)
+                // expired and let Android stop the service in silent/standby mode.
+                setReferenceCounted(false)
+                acquire()
             }
         } catch (ignored: Exception) {
         }
@@ -1561,7 +1564,7 @@ class FloatingAssistantService : Service() {
                 }
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {

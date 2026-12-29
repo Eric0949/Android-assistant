@@ -1189,6 +1189,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
         val i = Intent(this, FloatingAssistantService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
+        // Ask Android to keep the assistant running in the background.
+        requestIgnoreBatteryOptimizations()
         appendAssistantMessage("Ultron HUD armed (${avatarStyle.label} / ${voiceStyle.label}). Say $currentWakeWord to begin.")
     }
 
