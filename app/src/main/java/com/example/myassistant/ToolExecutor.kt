@@ -522,9 +522,18 @@ object ToolExecutor {
             "find_nearby_food" -> {
                 val food = args.optString("food").trim().ifEmpty { "burger" }
                 try {
-                    NearbyFoodManager.findNearbyFood(context, food)
+                    NearbyPlacesManager.findNearby(context, food)
                 } catch (e: Exception) {
                     "Could not find nearby food: ${e.message ?: "unknown error"}"
+                }
+            }
+
+            "find_nearby_places" -> {
+                val query = args.optString("query").trim().ifEmpty { "store" }
+                try {
+                    NearbyPlacesManager.findNearby(context, query)
+                } catch (e: Exception) {
+                    "Could not find nearby places: ${e.message ?: "unknown error"}"
                 }
             }
 
