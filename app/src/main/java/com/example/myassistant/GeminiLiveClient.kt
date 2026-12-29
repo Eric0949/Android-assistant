@@ -138,6 +138,8 @@ class GeminiLiveClient(
     private val replyBuffer = StringBuilder()
     private val replyLock = Any()
     private val inputTextBuffer = StringBuilder()
+    @Volatile
+    private var stealthAccumulatorAt = 0L
     private var inputDecideJob: Job? = null
     private val writeLock = Any()
     private val turnLock = Any()
@@ -272,6 +274,7 @@ class GeminiLiveClient(
                 inputDecideJob?.cancel()
                 inputDecideJob = null
                 inputTextBuffer.setLength(0)
+                stealthAccumulatorAt = 0L
                 turnDecided = false
                 turnOwnerRejected = false
                 ownerCheckInFlight = false
@@ -753,6 +756,7 @@ class GeminiLiveClient(
                 inputDecideJob?.cancel()
                 inputDecideJob = null
                 inputTextBuffer.setLength(0)
+                stealthAccumulatorAt = 0L
             }
             pauseFramesForAudio = false
             try { onInterrupted() } catch (ignored: Exception) {}
@@ -772,9 +776,18 @@ class GeminiLiveClient(
                     // In stealth mode the wake word can be split across transcript chunks.
                     // Wait for a short settle before the turn decision so no tool call is lost.
                     if (stealthTurn || ConversationManager.isStealthModeOn(context)) {
-                        val combined = synchronized(turnLock) {
+                        val now = System.currentTimeMillis()
+                        synchronized(turnLock) {
+                            // Drop stale accumulation so unrelated later speech does not
+                            // get glued to an old wake word.
+                            if (stealthAccumulatorAt > 0L && now - stealthAccumulatorAt > 4000L) {
+                                inputTextBuffer.setLength(0)
+                                stealthAccumulatorAt = 0L
+                stealthAccumulatorAt = 0L
+                            }
+                            if (inputTextBuffer.isNotBlank()) inputTextBuffer.append(' ')
                             inputTextBuffer.append(transcript)
-                            inputTextBuffer.toString().trim()
+                            stealthAccumulatorAt = now
                         }
                         // Buffer chunks so a split wake word is not dropped.
                         scheduleStealthTurnDecision()
@@ -958,10 +971,14 @@ class GeminiLiveClient(
             pendingToolCalls.clear()
             inputDecideJob?.cancel()
             inputDecideJob = null
-            inputTextBuffer.setLength(0)
+            if (!stealthTurn) {
+                inputTextBuffer.setLength(0)
+                stealthAccumulatorAt = 0L
+            }
             turnDecided = false
             turnOwnerRejected = false
             ownerCheckInFlight = false
+
             turnGeneration++
             Pair(audio, text)
         }
@@ -1009,6 +1026,8 @@ class GeminiLiveClient(
                 inputDecideJob?.cancel()
                 inputDecideJob = null
                 inputTextBuffer.setLength(0)
+                stealthAccumulatorAt = 0L
+                stealthAccumulatorAt = 0L
                 if (ownerOk) {
                     callsToRun = ArrayList(pendingToolCalls)
                 }
@@ -1052,7 +1071,7 @@ class GeminiLiveClient(
     private fun scheduleStealthTurnDecision() {
         inputDecideJob?.cancel()
         inputDecideJob = scope.launch {
-            delay(350L)
+            delay(1200L)
             val transcript = synchronized(turnLock) { inputTextBuffer.toString().trim() }
             tryStealthTurnDecision(transcript)
         }
@@ -1091,22 +1110,34 @@ class GeminiLiveClient(
             synchronized(turnLock) {
                 ownerCheckInFlight = false
                 inputTextBuffer.setLength(0)
+                stealthAccumulatorAt = 0L
+                stealthAccumulatorAt = 0L
             }
+            return
+        }
+        // Wait for the command part before deciding; a bare wake word alone is
+        // not a command and may be followed by more speech in the next turn.
+        val stripped = ConversationManager.stripLeadingWakeWord(transcript, wake)
+        val hasCommand = !stripped.isNullOrBlank()
+        if (!stealthAllowed && !hasCommand) {
+            synchronized(turnLock) { ownerCheckInFlight = false }
             return
         }
         if (VoiceProfileManager.isVoiceLockEnabled(context)) {
             val pcm = takeTurnPcm()
-            val result = if (pcm.isNotEmpty()) {
-                VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
+            if (pcm.isEmpty()) {
+                // No captured audio for this turn: trust the wake-word path that
+                // already verified the speaker and do not drop the command.
+                finishTurnDecision(transcript, true, gen)
             } else {
-                null
+                val result = VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
+                finishTurnDecision(
+                    transcript,
+                    result.verified,
+                    gen,
+                    VoiceProfileManager.isSpeakerMismatch(result)
+                )
             }
-            finishTurnDecision(
-                transcript,
-                result?.verified == true,
-                gen,
-                result != null && VoiceProfileManager.isSpeakerMismatch(result)
-            )
         } else {
             finishTurnDecision(transcript, true, gen)
         }

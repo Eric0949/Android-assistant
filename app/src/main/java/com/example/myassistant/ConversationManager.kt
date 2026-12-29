@@ -149,8 +149,16 @@ object ConversationManager {
 
     // Sticky stealth mode state. It stays on until the user cancels it.
     fun isStealthModeOn(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_STEALTH_MODE, false)
+        if (context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_STEALTH_MODE, false)
+        ) return true
+        // Keep the stealth state in sync with the HUD mode, so switching the HUD
+        // to Stealth also enables stealth behavior (wake word + silent tools).
+        return try {
+            MapleHudModeStore.active(context) == MapleHudMode.STEALTH
+        } catch (ignored: Exception) {
+            false
+        }
     }
 
     fun setStealthMode(context: Context, enabled: Boolean) {
