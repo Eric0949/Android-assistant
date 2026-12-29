@@ -326,6 +326,10 @@ object VoiceProfileManager {
         val result = verifyCommand(context, spokenTranscript)
         if (!result.verified) {
             notifyRejected(context, result.reason)
+            // In stealth mode a rejected voice would otherwise look like Maple ignored the wake word.
+            if (isSpeakerMismatch(result) && ConversationManager.isStealthModeOn(context)) {
+                sayNotRecognized(context)
+            }
         }
         return result.verified
     }
