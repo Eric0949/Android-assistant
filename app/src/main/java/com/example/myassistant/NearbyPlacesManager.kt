@@ -9,24 +9,35 @@ import kotlin.math.*
 
 object NearbyPlacesManager {
 
-    private const val RADIUS_M = 10000
+    private const val RADIUS_DEFAULT_M = 10000
+    private const val RADIUS_HOSPITAL_M = 20000
     private const val MAX_PLACES = 10
+
+    private fun radiusFor(cat: Category): Int = when (cat) {
+        Category.HOSPITAL, Category.CLINIC -> RADIUS_HOSPITAL_M
+        else -> RADIUS_DEFAULT_M
+    }
 
     fun hasPlacesQuery(text: String): Boolean {
         val t = text.lowercase()
         return t.contains("hungry") || t.contains("craving") ||
             t.contains("nearby") || t.contains("near me") || t.contains("near my") ||
+            t.contains("pharmacy") || t.contains("drugstore") || t.contains("medicine") ||
+            t.contains("hospital") || t.contains("clinic") || t.contains("doctor") ||
             Regex("(?i)(want (a |to eat )?(burger|pizza|food|meal|fries|motorcycle|motorbike|scooter|car)|" +
-                "find.*(burger|restaurant|food|eatery|motorcycle|motorbike|shop|store)|" +
-                "where.*(buy|store|shop).*(motorcycle|motorbike|scooter|car|food|burger))").containsMatchIn(text)
+                "find.*(burger|restaurant|food|eatery|motorcycle|motorbike|shop|store|pharmacy|hospital|clinic)|" +
+                "where.*(buy|store|shop|pharmacy|hospital|clinic).*(motorcycle|motorbike|scooter|car|food|burger|medicine))").containsMatchIn(text)
     }
 
-    private enum class Category { FOOD, MOTORCYCLE, GENERIC }
+    private enum class Category { FOOD, MOTORCYCLE, PHARMACY, HOSPITAL, CLINIC, GENERIC }
 
     private fun categoryOf(text: String): Category {
         val t = text.lowercase()
         return when {
             t.contains("motorcycle") || t.contains("motorbike") || t.contains("scooter") -> Category.MOTORCYCLE
+            t.contains("pharmacy") || t.contains("drugstore") || t.contains("medicine") || t.contains("meds") -> Category.PHARMACY
+            t.contains("hospital") -> Category.HOSPITAL
+            t.contains("clinic") || t.contains("doctor") -> Category.CLINIC
             t.contains("hungry") || t.contains("craving") || t.contains("burger") ||
                 t.contains("pizza") || t.contains("food") || t.contains("restaurant") ||
                 t.contains("eatery") || t.contains("meal") -> Category.FOOD
@@ -38,6 +49,9 @@ object NearbyPlacesManager {
     private fun placeLabel(cat: Category, text: String): String = when (cat) {
         Category.FOOD -> foodKeyword(text)
         Category.MOTORCYCLE -> "motorcycle store"
+        Category.PHARMACY -> "pharmacy"
+        Category.HOSPITAL -> "hospital"
+        Category.CLINIC -> "clinic"
         Category.GENERIC -> "store"
     }
 
@@ -66,12 +80,13 @@ object NearbyPlacesManager {
     suspend fun findNearby(context: Context, text: String): String =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val cat = categoryOf(text)
+            val radius = radiusFor(cat)
             val lat = ContextBriefingManager.DEFAULT_LAT
             val lon = ContextBriefingManager.DEFAULT_LON
             val city = ContextBriefingManager.DEFAULT_CITY
             val label = placeLabel(cat, text)
 
-            val allPlaces = fetchPlaces(lat, lon, cat, text)
+            val allPlaces = fetchPlaces(lat, lon, cat, text, radius)
             val filtered = when (cat) {
                 Category.FOOD -> {
                     val kw = foodKeyword(text)
@@ -82,6 +97,9 @@ object NearbyPlacesManager {
                     if (f.isNotEmpty()) f else allPlaces
                 }
                 Category.MOTORCYCLE -> allPlaces
+                Category.PHARMACY -> allPlaces
+                Category.HOSPITAL -> allPlaces
+                Category.CLINIC -> allPlaces
                 Category.GENERIC -> {
                     val kw = genericKeyword(text)
                     val f = allPlaces.filter { p -> p.name.contains(kw, ignoreCase = true) }
@@ -89,7 +107,7 @@ object NearbyPlacesManager {
                 }
             }
             if (filtered.isEmpty()) {
-                return@withContext "No $label found within ${RADIUS_M / 1000} km of $city."
+                return@withContext "No $label found within ${radius / 1000} km of $city."
             }
 
             val sorted = filtered
@@ -100,7 +118,7 @@ object NearbyPlacesManager {
             val durations = fetchDurations(lat, lon, sorted.map { it.first })
 
             val sb = StringBuilder()
-            sb.append("$label places near $city (within ${RADIUS_M / 1000} km):\n")
+            sb.append("$label places near $city (within ${radius / 1000} km):\n")
             sorted.forEachIndexed { i, (p, dist) ->
                 val mins = durations.getOrElse(i) { (dist / 25.0 * 60.0).roundToInt() }
                 sb.append("${i + 1}. ${p.name} - ${"%.1f".format(dist)} km, ~$mins min drive\n")
@@ -111,23 +129,49 @@ object NearbyPlacesManager {
 
     private data class Place(val name: String, val lat: Double, val lon: Double, val cuisine: String)
 
-    private fun fetchPlaces(lat: Double, lon: Double, cat: Category, text: String): List<Place> {
+    private fun fetchPlaces(lat: Double, lon: Double, cat: Category, text: String, radius: Int): List<Place> {
         val out = mutableListOf<Place>()
         try {
             val query = when (cat) {
                 Category.FOOD -> """
                     [out:json][timeout:25];
                     (
-                      node["amenity"~"fast_food|restaurant|cafe"](around:$RADIUS_M,$lat,$lon);
+                      node["amenity"~"fast_food|restaurant|cafe"](around:$radius,$lat,$lon);
                     );
                     out center;
                 """.trimIndent()
                 Category.MOTORCYCLE -> """
                     [out:json][timeout:25];
                     (
-                      node["shop"="motorcycle"](around:$RADIUS_M,$lat,$lon);
-                      node["name"~"motorcycle|motorbike",i](around:$RADIUS_M,$lat,$lon);
-                      way["shop"="motorcycle"](around:$RADIUS_M,$lat,$lon);
+                      node["shop"="motorcycle"](around:$radius,$lat,$lon);
+                      node["name"~"motorcycle|motorbike",i](around:$radius,$lat,$lon);
+                      way["shop"="motorcycle"](around:$radius,$lat,$lon);
+                    );
+                    out center;
+                """.trimIndent()
+                Category.PHARMACY -> """
+                    [out:json][timeout:25];
+                    (
+                      node["amenity"="pharmacy"](around:$radius,$lat,$lon);
+                      node["shop"="pharmacy"](around:$radius,$lat,$lon);
+                      way["amenity"="pharmacy"](around:$radius,$lat,$lon);
+                    );
+                    out center;
+                """.trimIndent()
+                Category.HOSPITAL -> """
+                    [out:json][timeout:25];
+                    (
+                      node["amenity"="hospital"](around:$radius,$lat,$lon);
+                      way["amenity"="hospital"](around:$radius,$lat,$lon);
+                    );
+                    out center;
+                """.trimIndent()
+                Category.CLINIC -> """
+                    [out:json][timeout:25];
+                    (
+                      node["amenity"="clinic"](around:$radius,$lat,$lon);
+                      node["amenity"="doctors"](around:$radius,$lat,$lon);
+                      way["amenity"="clinic"](around:$radius,$lat,$lon);
                     );
                     out center;
                 """.trimIndent()
@@ -136,8 +180,8 @@ object NearbyPlacesManager {
                     """
                     [out:json][timeout:25];
                     (
-                      node["shop"~"$kw",i](around:$RADIUS_M,$lat,$lon);
-                      node["name"~"$kw",i](around:$RADIUS_M,$lat,$lon);
+                      node["shop"~"$kw",i](around:$radius,$lat,$lon);
+                      node["name"~"$kw",i](around:$radius,$lat,$lon);
                     );
                     out center;
                     """.trimIndent()
