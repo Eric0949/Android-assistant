@@ -1,0 +1,74 @@
+name: Publish Debug APK to Releases
+
+# Builds the debug APK and attaches it to a rolling "latest" GitHub Release.
+# Release assets do not use the Actions artifact storage quota, so the APK
+# stays downloadable even when artifact uploads are blocked by storage limits.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Fix AndroidManifest namespace
+        run: |
+          NS=$(echo "aHR0cDovL3NjaGVtYXMuYW5kcm9pZC5jb20vYXBrL3Jlcy9hbmRyb2lk" | base64 -d)
+          sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"$NS\"|" app/src/main/AndroidManifest.xml
+
+      - name: Restore and verify fixed signing keystore
+        env:
+          MAPLE_KEYSTORE_B64: ${{ secrets.MAPLE_KEYSTORE_B64 }}
+          MAPLE_KEYSTORE_PASS: ${{ secrets.MAPLE_KEYSTORE_PASS }}
+          MAPLE_KEY_ALIAS: ${{ secrets.MAPLE_KEY_ALIAS }}
+          MAPLE_KEY_PASS: ${{ secrets.MAPLE_KEY_PASS }}
+        run: |
+          if [ -z "$MAPLE_KEYSTORE_B64" ] || [ -z "$MAPLE_KEYSTORE_PASS" ] || [ -z "$MAPLE_KEY_ALIAS" ] || [ -z "$MAPLE_KEY_PASS" ]; then
+            echo "ERROR: One or more MAPLE_KEYSTORE_* repository secrets are missing."
+            exit 1
+          fi
+          KS_PATH="${{ runner.temp }}/maple-release.jks"
+          printf "%s" "$MAPLE_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
+          keytool -list -keystore "$KS_PATH" -storepass "$MAPLE_KEYSTORE_PASS" -alias "$MAPLE_KEY_ALIAS"
+
+      - name: Build Debug APK
+        env:
+          MAPLE_KEYSTORE_PATH: ${{ runner.temp }}/maple-release.jks
+          MAPLE_KEYSTORE_PASS: ${{ secrets.MAPLE_KEYSTORE_PASS }}
+          MAPLE_KEY_ALIAS: ${{ secrets.MAPLE_KEY_ALIAS }}
+          MAPLE_KEY_PASS: ${{ secrets.MAPLE_KEY_PASS }}
+        run: gradle assembleDebug --stacktrace
+
+      - name: Publish APK to rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK" || { echo "APK not found at $APK"; exit 1; }
+          cp "$APK" MapleAssistant-debug.apk
+          gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create latest --repo "$GITHUB_REPOSITORY" \
+              --title "Latest Debug APK" \
+              --notes "Automated rolling release: always contains the newest debug APK built from main. Install by downloading MapleAssistant-debug.apk and allowing installs from unknown sources."
+          gh release upload latest MapleAssistant-debug.apk --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Published to: https://github.com/$GITHUB_REPOSITORY/releases/latest"
