@@ -44,6 +44,8 @@ object NearbyPlacesManager {
         Cat("parking", listOf("parking", "parking lot"), listOf("amenity=parking")),
         Cat("school", listOf("school", "university", "college", "campus"), listOf("amenity=school", "amenity=university", "amenity=college")),
         Cat("mall", listOf("mall", "shopping mall", "shopping center"), listOf("shop=mall", "amenity=marketplace")),
+        Cat("market", listOf("market", "flea market", "tiangge", "palengke", "flea", "bazaar"), listOf("amenity=marketplace")),
+        Cat("department store", listOf("department store", "department"), listOf("shop=department_store")),
         Cat("gym", listOf("gym", "fitness", "workout", "sport center", "sports center", "sport centre", "sports centre"), listOf("leisure=fitness_centre", "leisure=sports_centre", "amenity=gym")),
         Cat("casino", listOf("casino", "gambling"), listOf("amenity=casino")),
         Cat("church", listOf("church", "chapel", "cathedral", "parish"), listOf("amenity=place_of_worship", "building=church")),
