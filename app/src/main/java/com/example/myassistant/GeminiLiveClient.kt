@@ -620,6 +620,12 @@ class GeminiLiveClient(
             MapleHudModeStore.active(context)
         }
         val silentModality = lookMode == MapleHudMode.SILENT
+        val stealthOn = stealthTurn || ConversationManager.isStealthModeOn(context)
+        val stealthRule = if (stealthOn) {
+            "Stealth mode is currently ON. Execute every spoken command that starts with the wake word \"$wakeWord\" at once with tools. Do not ask for confirmation. Do not speak, narrate, or write any reply. Ignore speech that does not start with \"$wakeWord\". "
+        } else {
+            ""
+        }
         val modeRule = when (lookMode) {
             MapleHudMode.STEALTH ->
                 "HUD mode is STEALTH (Ninja) - Whisper and Privacy. Give ultra-brief, discreet 1-sentence answers. " +
@@ -642,6 +648,7 @@ class GeminiLiveClient(
             modeRule + emotionRule + echoMemory +
             "Voice style: ${voice.speakingStyleInstruction} " +
             "Stealth mode is OFF by default. It turns on ONLY when the user says a stealth word on purpose (for example \"$wakeWord stealth mode activate\", \"go into stealth mode\", or \"$wakeWord stealth open YouTube\"). Then run the command immediately with the needed tools, do not ask for confirmation, and do not speak, narrate, or write any reply. " +
+            stealthRule +
             "The wake-word rule applies ONLY while stealth mode is ON. In normal mode and in autopilot mode, the wake word is never needed: answer any speech and never wait for or ask for the wake word. " +
             "While stealth mode is ON, only execute a spoken command when the command starts with the wake word \"$wakeWord\" (for example \"$wakeWord open Google Maps\"). Ignore speech that does not start with \"$wakeWord\". " +
             "When a message starts with \"Stealth command\", the wake word check already passed. Execute that command at once with tools and stay silent. " +
@@ -769,6 +776,7 @@ class GeminiLiveClient(
                             inputTextBuffer.append(transcript)
                             inputTextBuffer.toString().trim()
                         }
+                        // Buffer chunks so a split wake word is not dropped.
                         scheduleStealthTurnDecision()
                         return@let
                     }
@@ -930,6 +938,14 @@ class GeminiLiveClient(
         val mutedAtComplete = Autopilot.isGateMuted()
         Autopilot.onModelTurnComplete()
         val lockOnAtComplete = VoiceProfileManager.isVoiceLockEnabled(context)
+        // Stealth: if the turn ends before the decision ran, decide the buffered
+        // speech now so held tool calls are not dropped.
+        if (stealthTurn) {
+            val pendingStealth = synchronized(turnLock) {
+                if (!turnDecided && inputTextBuffer.isNotBlank()) inputTextBuffer.toString().trim() else ""
+            }
+            if (pendingStealth.isNotEmpty()) tryStealthTurnDecision(pendingStealth)
+        }
         var rejectedThisTurn = false
         val flush = synchronized(turnLock) {
             val wasDecided = turnDecided
@@ -1031,57 +1047,64 @@ class GeminiLiveClient(
         for (calls in callsToRun) executeToolCalls(calls)
     }
 
+    // Re-checks the buffered speech after a short settle. The turn end also
+    // flushes a pending decision, so a fast turnComplete never drops a command.
     private fun scheduleStealthTurnDecision() {
         inputDecideJob?.cancel()
         inputDecideJob = scope.launch {
-            delay(400L)
+            delay(350L)
             val transcript = synchronized(turnLock) { inputTextBuffer.toString().trim() }
-            if (transcript.isEmpty()) return@launch
-            if (synchronized(turnLock) { turnDecided }) return@launch
-            val wake = ConversationManager.getWakeWord(context)
-            if (ConversationManager.isStealthOffCommand(transcript, wake)) {
-                stealthTurn = false
-                ConversationManager.setStealthMode(context, false)
-            } else if (ConversationManager.isStealthCommand(transcript, wake)) {
-                stealthTurn = true
-                ConversationManager.setStealthMode(context, true)
+            tryStealthTurnDecision(transcript)
+        }
+    }
+
+    // Decides when the buffered speech starts with the wake word (or is a stealth toggle).
+    private fun tryStealthTurnDecision(transcript: String) {
+        if (transcript.isEmpty()) return
+        if (synchronized(turnLock) { turnDecided }) return
+        val wake = ConversationManager.getWakeWord(context)
+        if (ConversationManager.isStealthOffCommand(transcript, wake)) {
+            stealthTurn = false
+            ConversationManager.setStealthMode(context, false)
+        } else if (ConversationManager.isStealthCommand(transcript, wake)) {
+            stealthTurn = true
+            ConversationManager.setStealthMode(context, true)
+        } else {
+            stealthTurn = ConversationManager.isStealthModeOn(context)
+        }
+        var startCheck = false
+        val gen = synchronized(turnLock) {
+            if (!ownerCheckInFlight && !turnDecided) {
+                ownerCheckInFlight = true
+                startCheck = true
+            }
+            turnGeneration
+        }
+        if (!startCheck) return
+        val stealthAllowed = ConversationManager.isStealthCommand(transcript, wake) ||
+            ConversationManager.isStealthOffCommand(transcript, wake)
+        val wakeOk = !stealthTurn || stealthAllowed ||
+            ConversationManager.hasLeadingWakeWord(transcript, wake)
+        if (!wakeOk) {
+            // The wake word is not in the transcript yet. Wait for more speech.
+            synchronized(turnLock) { ownerCheckInFlight = false }
+            return
+        }
+        if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+            val pcm = takeTurnPcm()
+            val result = if (pcm.isNotEmpty()) {
+                VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
             } else {
-                stealthTurn = ConversationManager.isStealthModeOn(context)
+                null
             }
-            var startCheck = false
-            val gen = synchronized(turnLock) {
-                if (!ownerCheckInFlight && !turnDecided) {
-                    ownerCheckInFlight = true
-                    startCheck = true
-                }
-                turnGeneration
-            }
-            if (!startCheck) return@launch
-            val stealthAllowed = ConversationManager.isStealthCommand(transcript, wake) ||
-                ConversationManager.isStealthOffCommand(transcript, wake)
-            val wakeOk = !stealthTurn || stealthAllowed ||
-                ConversationManager.hasLeadingWakeWord(transcript, wake)
-            if (!wakeOk) {
-                // The wake word is not in the transcript yet. Wait for more speech.
-                synchronized(turnLock) { ownerCheckInFlight = false }
-                return@launch
-            }
-            if (VoiceProfileManager.isVoiceLockEnabled(context)) {
-                val pcm = takeTurnPcm()
-                val result = if (pcm.isNotEmpty()) {
-                    VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
-                } else {
-                    null
-                }
-                finishTurnDecision(
-                    transcript,
-                    result?.verified == true,
-                    gen,
-                    result != null && VoiceProfileManager.isSpeakerMismatch(result)
-                )
-            } else {
-                finishTurnDecision(transcript, true, gen)
-            }
+            finishTurnDecision(
+                transcript,
+                result?.verified == true,
+                gen,
+                result != null && VoiceProfileManager.isSpeakerMismatch(result)
+            )
+        } else {
+            finishTurnDecision(transcript, true, gen)
         }
     }
 
