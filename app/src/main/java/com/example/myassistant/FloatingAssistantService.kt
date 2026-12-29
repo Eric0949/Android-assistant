@@ -3792,10 +3792,20 @@ class FloatingAssistantService : Service() {
                     if (pendingDraft != null) {
                         when (FastDecisionRouter.parseConfirmation(text)) {
                             FastDecisionRouter.YesNo.YES -> {
+                                val draft = ToolExecutor.pendingChatDraft
                                 ToolExecutor.clearPendingChatDraft()
                                 val svc = AssistantAccessibilityService.instance
                                 if (svc != null) {
-                                    mainHandler.post { svc.tapSendButtonSmart() }
+                                    serviceScope.launch {
+                                        val sent = svc.tapSendButtonSmart(draft)
+                                        if (!sent) {
+                                            mainHandler.post {
+                                                if (!ConversationManager.isStealthModeOn(this@FloatingAssistantService)) {
+                                                    showLiveCard("The message did not go out. Tap Send manually.")
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if (!ConversationManager.isStealthModeOn(this@FloatingAssistantService)) {
                                     showLiveCard("Sent reply.")

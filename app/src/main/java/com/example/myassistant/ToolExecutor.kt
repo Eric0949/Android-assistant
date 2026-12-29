@@ -15,9 +15,12 @@ object ToolExecutor {
     // "yes" / "send it" confirmation can tap Send without relying on the model.
     @Volatile
     var pendingChatDraft: String? = null
+    @Volatile
+    var pendingChatDraftAtMs: Long = 0L
 
     fun clearPendingChatDraft() {
         pendingChatDraft = null
+        pendingChatDraftAtMs = 0L
     }
 
     private class CommandCancelledException : Exception()
@@ -419,8 +422,20 @@ object ToolExecutor {
                 val autoSendOn = StyleMemoryStore.isAutoReplyEnabled(context)
                 val userConfirmedNow = args.optString("user_confirmed", "false").equals("true", ignoreCase = true)
 
-                // A new reply attempt supersedes any previous pending draft.
-                pendingChatDraft = null
+                // Remembered-draft allowance (stateful "allow" gate).
+                val nowMs = System.currentTimeMillis()
+                val rememberedDraft = pendingChatDraft
+                val rememberedAt = pendingChatDraftAtMs
+                val withinTtl = rememberedDraft != null && rememberedAt > 0L &&
+                    (nowMs - rememberedAt) <= 120_000L
+                val sameText = rememberedDraft != null &&
+                    rememberedDraft.trim().equals(replyText, ignoreCase = true)
+                // A turn is considered new when enough time has passed for the user
+                // to have spoken a confirmation (>= 2.5 s). Calls closer together
+                // are treated as the same turn and never auto-send.
+                val newTurn = rememberedAt == 0L || (nowMs - rememberedAt) >= 2_500L
+                val rememberedAllowed = withinTtl && sameText && newTurn
+                val confirmedAllowed = userConfirmedNow && newTurn
 
                 withContext(Dispatchers.Main) { svc.focusChatInputBox() }
                 toolDelay(350)
@@ -432,9 +447,12 @@ object ToolExecutor {
                 val stealthOn = ConversationManager.isStealthModeOn(context)
                 if (stealthOn) {
                     toolDelay(700)
-                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart(replyText) }
                     toolDelay(500)
-                    if (sent) pendingChatDraft = null
+                    if (sent) clearPendingChatDraft() else {
+                        pendingChatDraft = replyText
+                        pendingChatDraftAtMs = nowMs
+                    }
                     return if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
                 }
 
@@ -446,12 +464,16 @@ object ToolExecutor {
                     )
                     if (!approved) {
                         pendingChatDraft = replyText
+                        pendingChatDraftAtMs = nowMs
                         return "Autopilot gate cancelled sending. Reply left as draft: $replyText"
                     }
                     toolDelay(700)
-                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart(replyText) }
                     toolDelay(500)
-                    if (sent) pendingChatDraft = null
+                    if (sent) clearPendingChatDraft() else {
+                        pendingChatDraft = replyText
+                        pendingChatDraftAtMs = nowMs
+                    }
                     return if (sent) "Confirmed and sent reply: $replyText"
                     else "Confirmed, but could not tap Send. Drafted: $replyText"
                 }
@@ -460,31 +482,41 @@ object ToolExecutor {
                 // Do not test the tool name, because "send" is always a keyword.
                 val hitsProtectedKeyword = SafetyGuard.isSensitiveAction(context, replyText)
 
-                if (hitsProtectedKeyword && !userConfirmedNow) {
+                val allowProtected = confirmedAllowed || rememberedAllowed
+                if (hitsProtectedKeyword && !allowProtected) {
                     pendingChatDraft = replyText
+                    pendingChatDraftAtMs = nowMs
                     return "Drafted reply in chat box: $replyText. The user must first allow sending. " +
                         "Read the draft aloud and ask the user to say yes or allow. " +
                         "Maple will send it automatically when the user confirms; do not call send_chat_reply again."
                 }
-                if (hitsProtectedKeyword && userConfirmedNow) {
+                if (hitsProtectedKeyword && allowProtected) {
                     toolDelay(700)
-                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart(replyText) }
                     toolDelay(500)
-                    if (sent) pendingChatDraft = null
+                    if (sent) clearPendingChatDraft() else {
+                        pendingChatDraft = replyText
+                        pendingChatDraftAtMs = nowMs
+                    }
                     return if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
                 }
 
-                if (!autoSendOn && !userConfirmedNow) {
+                val allowAuto = confirmedAllowed || rememberedAllowed
+                if (!autoSendOn && !allowAuto) {
                     pendingChatDraft = replyText
+                    pendingChatDraftAtMs = nowMs
                     return "Auto-reply is OFF. Drafted in chat box without sending: $replyText. " +
                         "Read the draft aloud and ask the user to allow sending. " +
                         "Maple will send it automatically when the user confirms; do not call send_chat_reply again."
                 }
 
-                val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart() }
+                val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart(replyText) }
                 toolDelay(500)
-                if (sent) pendingChatDraft = null
-                if (sent) "Sent reply: $replyText" else "Drafted reply (tap Send manually): $replyText"
+                if (sent) clearPendingChatDraft() else {
+                    pendingChatDraft = replyText
+                    pendingChatDraftAtMs = nowMs
+                }
+                if (sent) "Sent reply: $replyText" else "Could not tap Send. Drafted: $replyText"
             }
 
             // Maps & navigation

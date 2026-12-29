@@ -2,6 +2,7 @@ package com.example.myassistant
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -306,8 +307,27 @@ class AssistantAccessibilityService : AccessibilityService() {
         return target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
     }
 
-    fun tapSendButtonSmart(): Boolean {
-        if (clickByTextOrDesc("Send message", "Send SMS", "Send MMS", "Send", "SMS", "Send chat", "Send button")) return true
+    fun readChatInputText(): String {
+        val roots = getAllWindowRoots()
+        val input = roots.firstNotNullOfOrNull {
+            it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(it)
+        } ?: return ""
+        return input.text?.toString().orEmpty()
+    }
+
+    suspend fun tapSendButtonSmart(expectedDraft: String? = null): Boolean {
+        val draft = expectedDraft?.trim().orEmpty()
+        val textHit = clickByTextOrDesc("Send message", "Send SMS", "Send MMS", "Send", "SMS", "Send chat", "Send button", "Ipadala")
+        if (textHit) {
+            if (draft.isNotEmpty()) {
+                delay(700)
+                val remaining = readChatInputText()
+                if (remaining.contains(draft, ignoreCase = true) || remaining.trim() == draft) {
+                    return false
+                }
+            }
+            return true
+        }
         val roots = getAllWindowRoots()
         val input = roots.firstNotNullOfOrNull {
             it.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableNode(it)
@@ -317,9 +337,24 @@ class AssistantAccessibilityService : AccessibilityService() {
             input.getBoundsInScreen(rect)
             val (liveW, _) = getLiveScreenSize()
             tapAtRealCoordinates((liveW.toFloat() - 68f).coerceAtLeast(rect.right + 24f), rect.exactCenterY())
+            if (draft.isNotEmpty()) {
+                delay(700)
+                val remaining = readChatInputText()
+                if (remaining.contains(draft, ignoreCase = true) || remaining.trim() == draft) {
+                    return false
+                }
+            }
             return true
         }
-        return submitSearchAction()
+        val submitted = submitSearchAction()
+        if (submitted && draft.isNotEmpty()) {
+            delay(700)
+            val remaining = readChatInputText()
+            if (remaining.contains(draft, ignoreCase = true) || remaining.trim() == draft) {
+                return false
+            }
+        }
+        return submitted
     }
 
     suspend fun typeTextFluidly(text: String): Boolean {
@@ -335,16 +370,32 @@ class AssistantAccessibilityService : AccessibilityService() {
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         delay(150)
         val currentTyped = StringBuilder()
+        var setTextOk = true
         for (ch in text) {
             if (cancelCurrentAction) return false
             currentTyped.append(ch)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, currentTyped.toString())
             }
-            if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
+            if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                setTextOk = false
+                break
+            }
             delay(45L)
         }
-        return true
+        if (setTextOk) return true
+        // Fallback: paste via clipboard for inputs that reject ACTION_SET_TEXT.
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("maple", text))
+            delay(120)
+            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            delay(120)
+            target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        } catch (e: Exception) {
+            false
+        }
     }
 
     fun submitSearchAction(): Boolean {
