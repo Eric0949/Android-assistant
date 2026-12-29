@@ -43,7 +43,31 @@ object NearbyPlacesManager {
         Cat("post office", listOf("post office", "postal", "courier", "padala"), listOf("amenity=post_office")),
         Cat("parking", listOf("parking", "parking lot"), listOf("amenity=parking")),
         Cat("school", listOf("school", "university", "college", "campus"), listOf("amenity=school", "amenity=university", "amenity=college")),
-        Cat("mall", listOf("mall", "shopping mall", "shopping center"), listOf("shop=mall", "amenity=marketplace"))
+        Cat("mall", listOf("mall", "shopping mall", "shopping center"), listOf("shop=mall", "amenity=marketplace")),
+        Cat("gym", listOf("gym", "fitness", "workout", "sport center", "sports center", "sport centre", "sports centre"), listOf("leisure=fitness_centre", "leisure=sports_centre", "amenity=gym")),
+        Cat("casino", listOf("casino", "gambling"), listOf("amenity=casino")),
+        Cat("church", listOf("church", "chapel", "cathedral", "parish"), listOf("amenity=place_of_worship", "building=church")),
+        Cat("temple", listOf("temple", "pagoda"), listOf("amenity=place_of_worship")),
+        Cat("mosque", listOf("mosque", "masjid"), listOf("amenity=place_of_worship")),
+        Cat("synagogue", listOf("synagogue"), listOf("amenity=place_of_worship")),
+        Cat("library", listOf("library", "books"), listOf("amenity=library")),
+        Cat("museum", listOf("museum", "gallery", "art gallery"), listOf("tourism=museum", "tourism=gallery")),
+        Cat("cinema", listOf("cinema", "movie", "movies", "theater", "theatre"), listOf("amenity=cinema", "amenity=theatre")),
+        Cat("bar", listOf("bar", "pub", "nightclub", "club", "drinks"), listOf("amenity=bar", "amenity=pub", "amenity=nightclub")),
+        Cat("bakery", listOf("bakery", "bread", "cake", "pastry"), listOf("shop=bakery")),
+        Cat("butcher", listOf("butcher", "meat shop", "meat store"), listOf("shop=butcher")),
+        Cat("fishmonger", listOf("fish market", "seafood", "fish shop"), listOf("shop=seafood", "shop=fishmonger")),
+        Cat("car dealer", listOf("car dealer", "car shop", "auto dealer", "buy car", "car store"), listOf("shop=car", "shop=car_repair")),
+        Cat("car wash", listOf("car wash", "carwash"), listOf("amenity=car_wash")),
+        Cat("car rental", listOf("car rental", "rent a car", "rent car"), listOf("amenity=car_rental")),
+        Cat("taxi", listOf("taxi", "cab"), listOf("amenity=taxi")),
+        Cat("bus station", listOf("bus station", "bus stop", "bus terminal"), listOf("amenity=bus_station", "highway=bus_stop")),
+        Cat("train station", listOf("train station", "railway", "rail station"), listOf("railway=station")),
+        Cat("hotel", listOf("hotel", "inn", "lodging", "accommodation", "stay"), listOf("tourism=hotel", "tourism=guest_house", "tourism=hostel")),
+        Cat("park", listOf("park", "garden", "playground"), listOf("leisure=park", "leisure=playground")),
+        Cat("swimming pool", listOf("swimming pool", "pool"), listOf("leisure=swimming_pool")),
+        Cat("stadium", listOf("stadium", "arena", "sports stadium"), listOf("leisure=stadium")),
+        Cat("zoo", listOf("zoo", "aquarium"), listOf("tourism=zoo", "tourism=aquarium"))
     )
 
     fun hasPlacesQuery(text: String): Boolean {
