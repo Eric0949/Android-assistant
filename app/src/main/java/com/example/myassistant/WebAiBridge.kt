@@ -73,7 +73,8 @@ object WebAiBridge {
         val count: Int,
         val text: String,
         val busy: Boolean,
-        val body: String = ""
+        val body: String = "",
+        val parts: List<String> = emptyList()
     )
 
     private val cookieExecutor = Executors.newSingleThreadExecutor()
@@ -1158,7 +1159,28 @@ object WebAiBridge {
         var quickOk = false
         suspend fun finish(): WebAiResult {
             onProgress("Reading reply...")
-            val finalAnswer = if (cfg.summarizeReply) compileLocally(lastSeen) else lastSeen
+            // Re-read the full last response container so the tail is not lost.
+            val finalSnap = parseSnapshot(evalJs(wv, snapshotAssistantJs()))
+            val freshParts = if (finalSnap.parts.isNotEmpty()) {
+                finalSnap.parts.drop(before.count.coerceAtMost(finalSnap.parts.size))
+            } else {
+                emptyList()
+            }
+            val fresh = freshParts.joinToString("\n\n").trim().ifEmpty { finalSnap.text.trim() }
+            val freshNorm = normalizeCompare(fresh)
+            val bestText = when {
+                fresh.isEmpty() -> lastSeen
+                freshNorm == beforeNorm || freshNorm == normalizedPrompt -> lastSeen
+                fresh.length < lastSeen.length && lastSeen.contains(fresh) -> lastSeen
+                else -> fresh
+            }
+            if (bestText.isNotEmpty() && bestText != lastSeen) {
+                try {
+                    onPartial(bestText)
+                } catch (ignored: Exception) {
+                }
+            }
+            val finalAnswer = if (cfg.summarizeReply) compileLocally(bestText) else bestText
             val (images, videos) = collectMedia(context, wv, waitForMedia = expectsMedia)
             return WebAiResult(true, finalAnswer, images, videos)
         }
@@ -1185,7 +1207,9 @@ object WebAiBridge {
                 }
                 if (same) {
                     stableTicks++
-                    val stableEnough = (!busyNow && stableTicks >= 2) || stableTicks >= 8
+                    // Finish after 2 quiet ticks when idle. If the page is still
+                    // composing, wait up to 6 quiet ticks before finishing.
+                    val stableEnough = (!busyNow && stableTicks >= 2) || stableTicks >= 6
                     if (stableEnough) {
                         return finish()
                     }
@@ -1232,8 +1256,8 @@ object WebAiBridge {
                     onProgress("Web AI is responding...")
                 }
                 // Finish when the text is quiet and the page is not busy.
-                // A stuck busy flag still finishes after a longer quiet window.
-                val stableEnough = (!snap.busy && stableTicks >= 2) || stableTicks >= 8
+                // If the page is still composing, wait up to 6 quiet ticks.
+                val stableEnough = (!snap.busy && stableTicks >= 2) || stableTicks >= 6
                 if (stableEnough) {
                     return finish()
                 }
@@ -1591,11 +1615,20 @@ object WebAiBridge {
         }
         return try {
             val obj = JSONObject(eval.value)
+            val parts = ArrayList<String>()
+            val arr = obj.optJSONArray("parts")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val p = arr.optString(i, "").trim()
+                    if (p.isNotEmpty()) parts.add(p)
+                }
+            }
             AssistantSnapshot(
                 count = obj.optInt("count", 0),
                 text = obj.optString("text", "").trim(),
                 busy = obj.optBoolean("busy", false),
-                body = obj.optString("body", "").trim()
+                body = obj.optString("body", "").trim(),
+                parts = parts
             )
         } catch (ignored: Exception) {
             AssistantSnapshot(count = 0, text = eval.value.trim(), busy = false)
@@ -1782,18 +1815,13 @@ object WebAiBridge {
                 'button[aria-label*="Stop" i], button[data-test-id*="stop" i], button[data-test-id="stop-button"], button.stop-button, [data-test-id="thinking-overlay-content"], [aria-busy="true"], mat-progress-spinner'
             );
             var selectors = [
-                'model-response .markdown',
-                'model-response message-content',
-                '.model-response-text',
                 'model-response',
-                'message-content .markdown',
                 'message-content',
-                'response-container .markdown',
                 'response-container',
-                '[data-message-author-role="assistant"] .markdown',
                 '[data-message-author-role="assistant"]',
-                '.prose',
-                '.markdown'
+                '.model-response-text',
+                '.markdown',
+                '.prose'
             ];
             for (var s = 0; s < selectors.length; s++) {
                 var nodes = document.querySelectorAll(selectors[s]);
@@ -1845,18 +1873,13 @@ object WebAiBridge {
                 'button[aria-label*="Stop" i], button[data-test-id*="stop" i], button[data-test-id="stop-button"], button.stop-button, [data-test-id="thinking-overlay-content"], [aria-busy="true"], mat-progress-spinner'
             );
             var selectors = [
-                'model-response .markdown',
-                'model-response message-content',
-                '.model-response-text',
                 'model-response',
-                'message-content .markdown',
                 'message-content',
-                'response-container .markdown',
                 'response-container',
-                '[data-message-author-role="assistant"] .markdown',
                 '[data-message-author-role="assistant"]',
-                '.prose',
-                '.markdown'
+                '.model-response-text',
+                '.markdown',
+                '.prose'
             ];
             for (var s = 0; s < selectors.length; s++) {
                 var nodes = document.querySelectorAll(selectors[s]);
@@ -1871,6 +1894,7 @@ object WebAiBridge {
                         return JSON.stringify({
                             count: valid.length,
                             text: valid[valid.length - 1],
+                            parts: valid,
                             busy: busy
                         });
                     }
@@ -1885,7 +1909,7 @@ object WebAiBridge {
                 if (tx.length > 0) lastText = tx;
             }
             if (lastText.length > 0) {
-                return JSON.stringify({ count: 1, text: lastText, busy: busy });
+                return JSON.stringify({ count: 1, text: lastText, parts: [lastText], busy: busy });
             }
             var bodyText = '';
             try {

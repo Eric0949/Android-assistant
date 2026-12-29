@@ -1082,6 +1082,7 @@ class FloatingAssistantService : Service() {
     private var liveCardParams: WindowManager.LayoutParams? = null
     private var liveCardTitle: TextView? = null
     private var liveCardBody: TextView? = null
+    private var liveCardExpanded = false
     private val hideLiveCardRunnable = Runnable { hideLiveCard() }
     private var lastLiveCardText = ""
     private var snapAnimator: ValueAnimator? = null
@@ -3856,7 +3857,11 @@ class FloatingAssistantService : Service() {
         val card = ensureLiveCardView() ?: return
         if (!status && clean == lastLiveCardText) return
         lastLiveCardText = if (status) lastLiveCardText else clean
-        liveCardTitle?.text = if (status) "● MAPLE" else "MAPLE"
+        liveCardTitle?.text = when {
+            liveCardExpanded -> "MAPLE · tap to open chat"
+            status -> "● MAPLE"
+            else -> "MAPLE"
+        }
         liveCardBody?.text = clean
         mainHandler.removeCallbacks(hideLiveCardRunnable)
         card.animate().cancel()
@@ -3865,12 +3870,17 @@ class FloatingAssistantService : Service() {
             card.visibility = View.VISIBLE
         }
         card.animate().alpha(1f).setDuration(200L).start()
-        mainHandler.postDelayed(hideLiveCardRunnable, if (status) 8000L else 12000L)
+        if (!liveCardExpanded) {
+            mainHandler.postDelayed(hideLiveCardRunnable, if (status) 8000L else 12000L)
+        }
     }
 
     private fun hideLiveCard() {
         mainHandler.removeCallbacks(hideLiveCardRunnable)
         lastLiveCardText = ""
+        liveCardExpanded = false
+        liveCardBody?.maxLines = 14
+        liveCardBody?.ellipsize = TextUtils.TruncateAt.END
         val card = liveCardView ?: return
         if (card.visibility != View.VISIBLE) return
         card.animate().cancel()
@@ -3920,14 +3930,25 @@ class FloatingAssistantService : Service() {
             ).apply { topMargin = dpToPx(6f) }
         )
         container.setOnClickListener {
-            hideLiveCard()
-            try {
-                startActivity(
-                    Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    }
-                )
-            } catch (ignored: Exception) {
+            val bodyView = liveCardBody
+            val overflows = (bodyView?.text?.length ?: 0) > 420
+            if (!liveCardExpanded && overflows) {
+                // First tap shows the full text instead of cutting it at 14 lines.
+                liveCardExpanded = true
+                bodyView?.maxLines = Int.MAX_VALUE
+                bodyView?.ellipsize = null
+                liveCardTitle?.text = "MAPLE · tap to open chat"
+                mainHandler.removeCallbacks(hideLiveCardRunnable)
+            } else {
+                hideLiveCard()
+                try {
+                    startActivity(
+                        Intent(this, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                    )
+                } catch (ignored: Exception) {
+                }
             }
         }
         outer.addView(

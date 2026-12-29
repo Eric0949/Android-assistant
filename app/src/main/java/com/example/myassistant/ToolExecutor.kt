@@ -308,7 +308,10 @@ object ToolExecutor {
                         reply = cached
                     }
                 }
-                if (!quiet) {
+                if (quiet) {
+                    // Stealth keeps the voice muted, but the full result still goes to chat.
+                    ChatUiBridge.addAssistant(reply)
+                } else {
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(query, reply) else emptyList()
                     val out = webResult
                     if (out != null) {
@@ -371,7 +374,10 @@ object ToolExecutor {
                         output = cached
                     }
                 }
-                if (!quiet) {
+                if (quiet) {
+                    // Stealth keeps the voice muted, but the full result still goes to chat.
+                    ChatUiBridge.addAssistant(output)
+                } else {
                     val cards = if (ok) RichMediaHelper.extractLinksFromReply(query, output) else emptyList()
                     val out = webResult
                     if (out != null) {
