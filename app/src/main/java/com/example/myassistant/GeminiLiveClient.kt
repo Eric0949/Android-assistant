@@ -783,7 +783,6 @@ class GeminiLiveClient(
                             if (stealthAccumulatorAt > 0L && now - stealthAccumulatorAt > 4000L) {
                                 inputTextBuffer.setLength(0)
                                 stealthAccumulatorAt = 0L
-                stealthAccumulatorAt = 0L
                             }
                             if (inputTextBuffer.isNotBlank()) inputTextBuffer.append(' ')
                             inputTextBuffer.append(transcript)
@@ -943,6 +942,12 @@ class GeminiLiveClient(
                 }
             }
             if (runNow) executeToolCalls(calls)
+            // Stealth: try to release held tool calls promptly instead of waiting
+            // for the next transcript or turn end.
+            if (!runNow && (stealthTurn || ConversationManager.isStealthModeOn(context))) {
+                val buffered = synchronized(turnLock) { inputTextBuffer.toString().trim() }
+                tryStealthTurnDecision(buffered)
+            }
         }
     }
 
@@ -952,12 +957,17 @@ class GeminiLiveClient(
         Autopilot.onModelTurnComplete()
         val lockOnAtComplete = VoiceProfileManager.isVoiceLockEnabled(context)
         // Stealth: if the turn ends before the decision ran, decide the buffered
-        // speech now so held tool calls are not dropped.
+        // speech now so held tool calls are not dropped. Even when the transcript
+        // is empty, pending tool calls are still executed (the model only calls
+        // tools for a valid command).
         if (stealthTurn) {
             val pendingStealth = synchronized(turnLock) {
-                if (!turnDecided && inputTextBuffer.isNotBlank()) inputTextBuffer.toString().trim() else ""
+                if (!turnDecided) inputTextBuffer.toString().trim() else ""
             }
-            if (pendingStealth.isNotEmpty()) tryStealthTurnDecision(pendingStealth)
+            val hasPendingCalls = synchronized(turnLock) { pendingToolCalls.isNotEmpty() }
+            if (pendingStealth.isNotEmpty() || hasPendingCalls) {
+                tryStealthTurnDecision(pendingStealth)
+            }
         }
         var rejectedThisTurn = false
         val flush = synchronized(turnLock) {
@@ -968,7 +978,9 @@ class GeminiLiveClient(
             val text = if (flushUndecided) pendingText.toString() else ""
             pendingAudio.reset()
             pendingText.setLength(0)
-            pendingToolCalls.clear()
+            // In stealth mode, keep pending tool calls for a later decision
+            // instead of dropping them when the turn completes early.
+            if (!stealthTurn) pendingToolCalls.clear()
             inputDecideJob?.cancel()
             inputDecideJob = null
             if (!stealthTurn) {
@@ -1027,7 +1039,6 @@ class GeminiLiveClient(
                 inputDecideJob = null
                 inputTextBuffer.setLength(0)
                 stealthAccumulatorAt = 0L
-                stealthAccumulatorAt = 0L
                 if (ownerOk) {
                     callsToRun = ArrayList(pendingToolCalls)
                 }
@@ -1046,7 +1057,7 @@ class GeminiLiveClient(
             if (speakerMismatch) VoiceProfileManager.sayNotRecognized(context)
             return
         }
-        onUserTranscript(transcript)
+        if (transcript.isNotBlank()) onUserTranscript(transcript)
         if (stealthTurn) {
             buffered.first.fill(0)
         } else {
@@ -1061,7 +1072,7 @@ class GeminiLiveClient(
             }
             ChatUiBridge.addUser(transcript)
         }
-        onTranscript(transcript)
+        if (transcript.isNotBlank()) onTranscript(transcript)
         if (!stealthTurn) Autopilot.startTask()
         for (calls in callsToRun) executeToolCalls(calls)
     }
@@ -1079,7 +1090,10 @@ class GeminiLiveClient(
 
     // Decides when the buffered speech starts with the wake word (or is a stealth toggle).
     private fun tryStealthTurnDecision(transcript: String) {
-        if (transcript.isEmpty()) return
+        val hasPendingCalls = synchronized(turnLock) { pendingToolCalls.isNotEmpty() }
+        // Allow an empty transcript only when there are pending tool calls to
+        // execute; the model already validated the command in that case.
+        if (transcript.isEmpty() && !hasPendingCalls) return
         if (synchronized(turnLock) { turnDecided }) return
         val wake = ConversationManager.getWakeWord(context)
         if (ConversationManager.isStealthOffCommand(transcript, wake)) {
@@ -1100,9 +1114,12 @@ class GeminiLiveClient(
             turnGeneration
         }
         if (!startCheck) return
-        val stealthAllowed = ConversationManager.isStealthCommand(transcript, wake) ||
-            ConversationManager.isStealthOffCommand(transcript, wake)
-        val wakeOk = !stealthTurn || stealthAllowed ||
+        val stealthAllowed = transcript.isNotEmpty() && (
+            ConversationManager.isStealthCommand(transcript, wake) ||
+                ConversationManager.isStealthOffCommand(transcript, wake)
+        )
+        // Trust pending tool calls even without a transcript (model validated).
+        val wakeOk = transcript.isEmpty() || !stealthTurn || stealthAllowed ||
             ConversationManager.hasLeadingWakeWord(transcript, wake)
         if (!wakeOk) {
             // The settled speech has no leading wake word. Drop it, so the next
@@ -1111,19 +1128,18 @@ class GeminiLiveClient(
                 ownerCheckInFlight = false
                 inputTextBuffer.setLength(0)
                 stealthAccumulatorAt = 0L
-                stealthAccumulatorAt = 0L
             }
             return
         }
         // Wait for the command part before deciding; a bare wake word alone is
         // not a command and may be followed by more speech in the next turn.
-        val stripped = ConversationManager.stripLeadingWakeWord(transcript, wake)
-        val hasCommand = !stripped.isNullOrBlank()
-        if (!stealthAllowed && !hasCommand) {
+        val stripped = if (transcript.isEmpty()) null else ConversationManager.stripLeadingWakeWord(transcript, wake)
+        val hasCommand = transcript.isEmpty() || !stripped.isNullOrBlank()
+        if (!stealthAllowed && !hasCommand && transcript.isNotEmpty()) {
             synchronized(turnLock) { ownerCheckInFlight = false }
             return
         }
-        if (VoiceProfileManager.isVoiceLockEnabled(context)) {
+        if (VoiceProfileManager.isVoiceLockEnabled(context) && transcript.isNotEmpty()) {
             val pcm = takeTurnPcm()
             if (pcm.isEmpty()) {
                 // No captured audio for this turn: trust the wake-word path that
