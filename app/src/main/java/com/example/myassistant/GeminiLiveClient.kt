@@ -583,7 +583,6 @@ class GeminiLiveClient(
         } catch (ignored: Exception) {
             ""
         }
-        val screen = AssistantAccessibilityService.instance?.dumpScreenSnapshot(60) ?: "Accessibility inactive."
         val wakeWord = ConversationManager.getWakeWord(context)
         val voice = MaplePersonaStore.getVoice(context)
         val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(context)
@@ -680,7 +679,8 @@ class GeminiLiveClient(
             "When the user asks you to improve yourself, learn a new behavior rule, or change your own voice, avatar, or HUD, call self_upgrade. " +
             "Call screen_observe to turn live screen observing on or off. " +
             replyRule + autopilotRule + observeRule + upgradeBlock +
-            "$opinionRules $longTermMem $mem Installed apps: $apps. Current screen: $screen"
+            "$opinionRules $longTermMem $mem Installed apps: $apps. " +
+            "The screen is not described in this prompt. Use the live screenshots you receive, and call read_screen for exact labels and coordinates of the current screen."
         val thinkingModel = isThinkingModel()
         val normalizedModel = if (activeModelId.startsWith("models/")) activeModelId else "models/$activeModelId"
         // SILENT mode uses TEXT modality (no audio output) to save tokens and data.
@@ -1024,7 +1024,7 @@ class GeminiLiveClient(
         if (!ownerOk) {
             // Not the owner's voice: drop this turn and its tool calls.
             buffered.first.fill(0)
-            if (speakerMismatch && !stealthTurn) VoiceProfileManager.sayNotRecognized(context)
+            if (speakerMismatch) VoiceProfileManager.sayNotRecognized(context)
             return
         }
         onUserTranscript(transcript)
@@ -1086,8 +1086,12 @@ class GeminiLiveClient(
         val wakeOk = !stealthTurn || stealthAllowed ||
             ConversationManager.hasLeadingWakeWord(transcript, wake)
         if (!wakeOk) {
-            // The wake word is not in the transcript yet. Wait for more speech.
-            synchronized(turnLock) { ownerCheckInFlight = false }
+            // The settled speech has no leading wake word. Drop it, so the next
+            // "Maple ..." is not blocked by these words.
+            synchronized(turnLock) {
+                ownerCheckInFlight = false
+                inputTextBuffer.setLength(0)
+            }
             return
         }
         if (VoiceProfileManager.isVoiceLockEnabled(context)) {
