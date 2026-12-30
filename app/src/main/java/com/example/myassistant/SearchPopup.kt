@@ -38,7 +38,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tan
 
 // Siri-style floating Maple panel for web search and price checks.
 // Searching: compact strip with the glowing orb and a status line.
@@ -713,25 +719,97 @@ object SearchPopup {
         }
         pager.onIndexChanged = { idx -> buildDots(ctx, places.size, idx) }
 
-        // Load each place photo off the main thread. A missing photo keeps the placeholder.
+        // Load each place photo off the main thread. When a place has no photo,
+        // or the photo fails to load, show a map of its location instead.
         cardViews.forEachIndexed { i, holder ->
-            val url = places[i].photoUrl?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            val place = places[i]
+            val url = place.photoUrl?.takeIf { it.isNotBlank() }
+            val lat = place.latitude
+            val lon = place.longitude
+            if (url == null && (lat == null || lon == null)) return@forEachIndexed
             val job = scope.launch {
-                val bmp = try {
-                    LinkPreviewFetcher.fetchImage(url)
+                var bmp: Bitmap? = null
+                if (url != null) {
+                    bmp = try {
+                        LinkPreviewFetcher.fetchImage(url)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                if (bmp != null) {
+                    if (root != null) {
+                        holder.image.setImageBitmap(bmp)
+                        holder.image.visibility = View.VISIBLE
+                        holder.placeholder.visibility = View.GONE
+                        holder.pin.visibility = View.GONE
+                    }
+                    return@launch
+                }
+                if (lat == null || lon == null) return@launch
+                val map = try {
+                    loadPlaceMap(lat, lon, holder.frameWidth, holder.frameHeight)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     null
-                }
-                if (bmp != null && root != null) {
-                    holder.image.setImageBitmap(bmp)
-                    holder.image.visibility = View.VISIBLE
-                    holder.placeholder.visibility = View.GONE
-                }
+                } ?: return@launch
+                if (root == null) return@launch
+                holder.image.setImageBitmap(map.first)
+                holder.image.visibility = View.VISIBLE
+                holder.placeholder.visibility = View.GONE
+                holder.pin.visibility = View.VISIBLE
+                positionPin(holder, map.second, map.third)
             }
             placesImageJobs.add(job)
         }
+    }
+
+    // Build a small map image for a place that has no photo. It reads one
+    // OpenStreetMap tile and crops it around the place. No API key is needed.
+    private suspend fun loadPlaceMap(
+        lat: Double,
+        lon: Double,
+        frameWidth: Int,
+        frameHeight: Int
+    ): Triple<Bitmap, Float, Float>? {
+        val zoom = 16
+        val tiles = (1 shl zoom).toDouble()
+        val latRad = Math.toRadians(lat.coerceIn(-85.05, 85.05))
+        val xF = (lon + 180.0) / 360.0 * tiles
+        val yF = (1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * tiles
+        val tileX = floor(xF).toInt()
+        val tileY = floor(yF).toInt()
+        val px = ((xF - tileX) * 256.0).toFloat()
+        val py = ((yF - tileY) * 256.0).toFloat()
+        val tile = LinkPreviewFetcher.fetchImage(
+            "https://tile.openstreetmap.org/$zoom/$tileX/$tileY.png"
+        ) ?: return null
+        val tw = tile.width
+        val th = tile.height
+        if (tw <= 0 || th <= 0) return null
+        val cropW = minOf(tw, 232)
+        val ratio = if (frameWidth > 0) frameHeight.toFloat() / frameWidth.toFloat() else 0.4f
+        val cropH = (cropW * ratio).roundToInt().coerceIn(32, th)
+        val x0 = (px - cropW / 2f).roundToInt().coerceIn(0, tw - cropW)
+        val y0 = (py - cropH / 2f).roundToInt().coerceIn(0, th - cropH)
+        val crop = try {
+            Bitmap.createBitmap(tile, x0, y0, cropW, cropH)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val fx = ((px - x0) / cropW).coerceIn(0f, 1f)
+        val fy = ((py - y0) / cropH).coerceIn(0f, 1f)
+        return Triple(crop, fx, fy)
+    }
+
+    private fun positionPin(holder: PlaceCardViews, fx: Float, fy: Float) {
+        val lp = holder.pin.layoutParams as? FrameLayout.LayoutParams ?: return
+        lp.leftMargin = ((holder.frameWidth - holder.pinSize) * fx.coerceIn(0f, 1f)).roundToInt()
+        lp.topMargin = ((holder.frameHeight - holder.pinSize) * fy.coerceIn(0f, 1f)).roundToInt()
+        lp.gravity = Gravity.TOP or Gravity.START
+        holder.pin.layoutParams = lp
     }
 
     private fun cancelPlaceImageJobs() {
@@ -785,7 +863,15 @@ object SearchPopup {
         }
     }
 
-    private class PlaceCardViews(val root: View, val image: ImageView, val placeholder: View)
+    private class PlaceCardViews(
+        val root: View,
+        val image: ImageView,
+        val placeholder: View,
+        val pin: TextView,
+        val frameWidth: Int,
+        val frameHeight: Int,
+        val pinSize: Int
+    )
 
     private fun buildPlaceCardContent(ctx: Context, place: PlaceChoice, widthPx: Int): PlaceCardViews {
         val card = LinearLayout(ctx).apply {
@@ -793,9 +879,11 @@ object SearchPopup {
             layoutParams = LinearLayout.LayoutParams(widthPx, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
+        val frameHeight = dp(ctx, 120)
+        val pinSize = dp(ctx, 30)
         val imageFrame = TopRoundedFrame(ctx, dp(ctx, 24).toFloat()).apply {
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 120)
+                LinearLayout.LayoutParams.MATCH_PARENT, frameHeight
             )
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -826,11 +914,12 @@ object SearchPopup {
         }
         val pin = TextView(ctx).apply {
             text = "\uD83D\uDCCD"
-            textSize = 26f
+            textSize = 18f
             gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = FrameLayout.LayoutParams(pinSize, pinSize).apply {
+                leftMargin = (widthPx - pinSize) / 2
+                topMargin = (frameHeight - pinSize) / 2
+            }
             visibility = if (photoUrl.isNullOrBlank()) View.VISIBLE else View.GONE
         }
         imageFrame.addView(placeholder)
@@ -887,7 +976,7 @@ object SearchPopup {
             card.setPadding(0, 0, 0, dp(ctx, 10))
         }
 
-        return PlaceCardViews(card, img, placeholder)
+        return PlaceCardViews(card, img, placeholder, pin, widthPx, frameHeight, pinSize)
     }
 
     private fun buildPlacesCard(ctx: Context): LinearLayout {
