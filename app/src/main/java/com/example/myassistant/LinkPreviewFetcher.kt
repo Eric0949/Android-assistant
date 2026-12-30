@@ -44,6 +44,18 @@ object LinkPreviewFetcher {
         }
     }
 
+    // Public so the nearby-places card can load place photos the same safe way.
+    suspend fun fetchImage(imageUrl: String): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            val bytes = getBytes(imageUrl.trim(), MAX_IMAGE_BYTES, "image/*")?.second
+            if (bytes == null || bytes.isEmpty()) null else decodeThumbnail(bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun doFetch(rawUrl: String): LinkPreview? {
         val cleaned = normalizeUrl(rawUrl)
         if (cleaned.isEmpty()) return null

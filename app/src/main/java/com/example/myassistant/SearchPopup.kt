@@ -22,7 +22,9 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -42,6 +44,8 @@ import kotlin.math.sin
 // Searching: compact strip with the glowing orb and a status line.
 // Result with a link: card with a real link preview (image, domain, title, description),
 // then the reply and OPEN LINK / CLOSE buttons.
+// Nearby places: swipeable place cards with a photo header, name, distance, address,
+// and a DIRECTIONS / CLOSE row.
 object SearchPopup {
     private const val AUTO_HIDE_RESULT_MS = 28_000L
     private const val AUTO_HIDE_SEARCH_MS = 150_000L
@@ -49,8 +53,20 @@ object SearchPopup {
     private const val REPLY_MAX_HEIGHT_DP = 220
     private const val BG_COLOR = "#F2131418"
 
-    // One tappable place row. Tap opens Google Maps to that place.
-    data class PlaceChoice(val name: String, val detail: String, val query: String)
+    // One nearby place. Tap DIRECTIONS to open Google Maps to that place.
+    // The first three fields keep the old call shape. The rest are optional.
+    data class PlaceChoice(
+        val name: String,
+        val detail: String,
+        val query: String,
+        val distanceLabel: String = "",
+        val tagLabel: String = "",
+        val rating: Double? = null,
+        val address: String = "",
+        val latitude: Double? = null,
+        val longitude: Double? = null,
+        val photoUrl: String? = null
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -75,13 +91,22 @@ object SearchPopup {
     private var sectionLabel: TextView? = null
     private var replyScroll: MaxHeightScrollView? = null
     private var bodyView: TextView? = null
-    private var choicesView: LinearLayout? = null
     private var actionRow: LinearLayout? = null
     private var linkButton: TextView? = null
     private var closeButton: TextView? = null
     private var currentLink: String? = null
     private var previewGeneration = 0
     private var previewJob: Job? = null
+
+    // Nearby places card state.
+    private var placesCard: LinearLayout? = null
+    private var placesPager: CardPagerView? = null
+    private var placesDots: LinearLayout? = null
+    private var placesDirectionsButton: TextView? = null
+    private var placesTitleLabel: TextView? = null
+    private var currentPlaces: List<PlaceChoice> = emptyList()
+    private var placesImageJobs: MutableList<Job> = mutableListOf()
+
     private val hideTask = Runnable { removeCard() }
 
     fun start(context: Context, title: String, detail: String = "") {
@@ -144,7 +169,7 @@ object SearchPopup {
         }
     }
 
-    // Show up to 3 places as tappable rows. Tap opens Maps navigation to that place.
+    // Show up to 3 places as swipeable cards. DIRECTIONS opens Maps to the chosen place.
     fun finishPlaces(context: Context, title: String, choices: List<PlaceChoice>) {
         val ctx = context.applicationContext
         mainHandler.post {
@@ -197,6 +222,7 @@ object SearchPopup {
         ensureCard(ctx)
         if (searching) {
             resultCard?.visibility = View.GONE
+            placesCard?.visibility = View.GONE
             searchStrip?.visibility = View.VISIBLE
             stripTitle?.text = title
             val status = query?.takeIf { it.isNotBlank() }
@@ -207,35 +233,33 @@ object SearchPopup {
             previewJob?.cancel()
             previewJob = null
             previewGeneration++
+            cancelPlaceImageJobs()
             currentLink = null
         } else {
             searchStrip?.visibility = View.GONE
-            resultCard?.visibility = View.VISIBLE
-            currentLink = link
-            val hasLink = !link.isNullOrBlank()
             if (choices != null) {
-                hidePreview()
-                sectionLabel?.text = title.uppercase()
-                bodyView?.text = ""
-                replyScroll?.visibility = View.GONE
-                populateChoices(ctx, choices)
-                styleActions(ctx, hasOpen = false)
-            } else if (hasLink) {
-                val url = link ?: ""
-                showPreviewLoading(url, title)
-                sectionLabel?.text = "WHAT MAPLE FOUND"
-                bodyView?.text = body
-                replyScroll?.visibility = View.VISIBLE
-                populateChoices(ctx, null)
-                styleActions(ctx, hasOpen = true)
-                startPreviewFetch(ctx, title, url)
+                showPlaces(ctx, title, choices)
             } else {
-                hidePreview()
-                sectionLabel?.text = title.uppercase()
-                bodyView?.text = body
-                replyScroll?.visibility = View.VISIBLE
-                populateChoices(ctx, null)
-                styleActions(ctx, hasOpen = false)
+                placesCard?.visibility = View.GONE
+                cancelPlaceImageJobs()
+                resultCard?.visibility = View.VISIBLE
+                currentLink = link
+                val hasLink = !link.isNullOrBlank()
+                if (hasLink) {
+                    val url = link ?: ""
+                    showPreviewLoading(url, title)
+                    sectionLabel?.text = "WHAT MAPLE FOUND"
+                    bodyView?.text = body
+                    replyScroll?.visibility = View.VISIBLE
+                    styleActions(ctx, hasOpen = true)
+                    startPreviewFetch(ctx, title, url)
+                } else {
+                    hidePreview()
+                    sectionLabel?.text = title.uppercase()
+                    bodyView?.text = body
+                    replyScroll?.visibility = View.VISIBLE
+                    styleActions(ctx, hasOpen = false)
+                }
             }
         }
         mainHandler.removeCallbacks(hideTask)
@@ -542,14 +566,6 @@ object SearchPopup {
             )
         )
 
-        val choicesBox = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(ctx, 8) }
-        }
         val actions = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -585,10 +601,13 @@ object SearchPopup {
         content.addView(divider)
         content.addView(label)
         content.addView(scroll)
-        content.addView(choicesBox)
         content.addView(actions)
         card.addView(header)
         card.addView(content)
+
+        // Nearby places card.
+        val places = buildPlacesCard(ctx)
+        places.visibility = View.GONE
 
         val outer = FrameLayout(ctx).apply {
             setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
@@ -601,6 +620,13 @@ object SearchPopup {
             )
             addView(
                 card,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(
+                places,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT
@@ -626,10 +652,10 @@ object SearchPopup {
         sectionLabel = label
         replyScroll = scroll
         bodyView = body
-        choicesView = choicesBox
         actionRow = actions
         linkButton = openButton
         closeButton = closeBtn
+        placesCard = places
 
         val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -666,61 +692,360 @@ object SearchPopup {
         }
     }
 
-    private fun populateChoices(ctx: Context, choices: List<PlaceChoice>?) {
-        val box = choicesView ?: return
-        box.removeAllViews()
-        if (choices == null) {
-            box.visibility = View.GONE
-            return
+    // --- Places (nearby-search) card ---
+
+    private fun showPlaces(ctx: Context, title: String, places: List<PlaceChoice>) {
+        cancelPlaceImageJobs()
+        searchStrip?.visibility = View.GONE
+        resultCard?.visibility = View.GONE
+        placesCard?.visibility = View.VISIBLE
+        currentPlaces = places
+        placesTitleLabel?.text = title.uppercase()
+
+        val pager = placesPager ?: return
+        val cardWidthPx = pager.cardWidthPx
+        val cardViews = places.map { place -> buildPlaceCardContent(ctx, place, cardWidthPx) }
+        pager.setCards(cardViews.map { it.root })
+        buildDots(ctx, places.size, 0)
+        placesDirectionsButton?.setOnClickListener {
+            val place = currentPlaces.getOrNull(pager.currentIndex) ?: return@setOnClickListener
+            openDirections(ctx, place)
         }
-        box.visibility = View.VISIBLE
-        choices.forEachIndexed { i, choice ->
-            val item = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), dp(ctx, 10))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#2A2C33"))
-                    cornerRadius = dp(ctx, 16).toFloat()
+        pager.onIndexChanged = { idx -> buildDots(ctx, places.size, idx) }
+
+        // Load each place photo off the main thread. A missing photo keeps the placeholder.
+        cardViews.forEachIndexed { i, holder ->
+            val url = places[i].photoUrl?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            val job = scope.launch {
+                val bmp = try {
+                    LinkPreviewFetcher.fetchImage(url)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
                 }
-                isClickable = true
-                contentDescription = "Choose ${choice.name}"
-                setOnClickListener { choosePlace(ctx, choice) }
+                if (bmp != null && root != null) {
+                    holder.image.setImageBitmap(bmp)
+                    holder.image.visibility = View.VISIBLE
+                    holder.placeholder.visibility = View.GONE
+                }
             }
-            val nameView = TextView(ctx).apply {
-                text = "${i + 1}. ${choice.name}"
-                setTextColor(Color.WHITE)
-                textSize = 15f
-                setTypeface(typeface, Typeface.BOLD)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val detailView = TextView(ctx).apply {
-                text = choice.detail
-                setTextColor(Color.parseColor("#B8BECC"))
-                textSize = 12.5f
-                setLineSpacing(0f, 1.1f)
-            }
-            item.addView(nameView)
-            item.addView(detailView)
-            box.addView(
-                item,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { if (i > 0) topMargin = dp(ctx, 8) }
-            )
+            placesImageJobs.add(job)
         }
     }
 
-    // Maple acts on the chosen place: open Maps navigation and say what it does.
-    private fun choosePlace(ctx: Context, choice: PlaceChoice) {
+    private fun cancelPlaceImageJobs() {
+        placesImageJobs.forEach { it.cancel() }
+        placesImageJobs.clear()
+    }
+
+    private fun openDirections(ctx: Context, place: PlaceChoice) {
         removeCard()
-        OfflineCommandEngine.speak(ctx, "Opening Maps to ${choice.name}.")
+        OfflineCommandEngine.speak(ctx, "Opening Maps to ${place.name}.")
         scope.launch {
-            val ok = AppIntents.navigateGoogleMaps(ctx, choice.query)
+            val lat = place.latitude
+            val lon = place.longitude
+            var ok = false
+            if (lat != null && lon != null) {
+                try {
+                    val geo = Uri.parse("geo:$lat,$lon?q=$lat,$lon(${Uri.encode(place.name)})")
+                    val intent = Intent(Intent.ACTION_VIEW, geo).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    ctx.startActivity(intent)
+                    ok = true
+                } catch (_: Exception) {
+                    ok = false
+                }
+            }
+            if (!ok) ok = AppIntents.navigateGoogleMaps(ctx, place.query)
             if (!ok) Toast.makeText(ctx, "Could not open Maps.", Toast.LENGTH_SHORT).show()
         }
     }
+
+    private fun buildDots(ctx: Context, count: Int, activeIndex: Int) {
+        val dots = placesDots ?: return
+        dots.removeAllViews()
+        for (i in 0 until count) {
+            val dot = View(ctx).apply {
+                val size = if (i == activeIndex) dp(ctx, 7) else dp(ctx, 6)
+                layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                    leftMargin = dp(ctx, 3)
+                    rightMargin = dp(ctx, 3)
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(
+                        if (i == activeIndex) Color.parseColor("#56E2FF")
+                        else Color.parseColor("#3A3D46")
+                    )
+                }
+            }
+            dots.addView(dot)
+        }
+    }
+
+    private class PlaceCardViews(val root: View, val image: ImageView, val placeholder: View)
+
+    private fun buildPlaceCardContent(ctx: Context, place: PlaceChoice, widthPx: Int): PlaceCardViews {
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(widthPx, LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        val imageFrame = TopRoundedFrame(ctx, dp(ctx, 24).toFloat()).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 120)
+            )
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(Color.parseColor("#1B1D24"))
+            }
+        }
+        val photoUrl = place.photoUrl
+        val placeholder = View(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            background = if (photoUrl.isNullOrBlank()) {
+                // No photo available: a plain pin-on-gradient placeholder.
+                GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(Color.parseColor("#2A2E3A"), Color.parseColor("#1B1D24"))
+                )
+            } else {
+                shimmerGradient()
+            }
+        }
+        val img = ImageView(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        val pin = TextView(ctx).apply {
+            text = "\uD83D\uDCCD"
+            textSize = 26f
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            visibility = if (photoUrl.isNullOrBlank()) View.VISIBLE else View.GONE
+        }
+        imageFrame.addView(placeholder)
+        imageFrame.addView(img)
+        imageFrame.addView(pin)
+        card.addView(imageFrame)
+
+        val name = TextView(ctx).apply {
+            text = place.name
+            setTextColor(Color.WHITE)
+            textSize = 15.5f
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 16), 0)
+        }
+        card.addView(name)
+
+        val metaText = buildString {
+            if (place.distanceLabel.isNotBlank()) append(place.distanceLabel)
+            if (place.tagLabel.isNotBlank()) {
+                if (isNotEmpty()) append("  \u00b7  ")
+                append(place.tagLabel)
+            }
+            val rating = place.rating
+            if (rating != null) {
+                if (isNotEmpty()) append("  \u00b7  ")
+                append("\u2605 ${"%.1f".format(rating)}")
+            }
+        }
+        if (metaText.isNotBlank()) {
+            val meta = TextView(ctx).apply {
+                text = metaText
+                setTextColor(accent)
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(ctx, 16), dp(ctx, 4), dp(ctx, 16), 0)
+            }
+            card.addView(meta)
+        }
+
+        if (place.address.isNotBlank()) {
+            val address = TextView(ctx).apply {
+                text = place.address
+                setTextColor(Color.parseColor("#AEB3C0"))
+                textSize = 12.5f
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setLineSpacing(0f, 1.15f)
+                setPadding(dp(ctx, 16), dp(ctx, 6), dp(ctx, 16), dp(ctx, 4))
+            }
+            card.addView(address)
+        } else {
+            card.setPadding(0, 0, 0, dp(ctx, 10))
+        }
+
+        return PlaceCardViews(card, img, placeholder)
+    }
+
+    private fun buildPlacesCard(ctx: Context): LinearLayout {
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground(ctx, radius = 26)
+            elevation = dp(ctx, 14).toFloat()
+            clipChildren = false
+        }
+
+        val label = TextView(ctx).apply {
+            setTextColor(Color.parseColor("#6E7380"))
+            textSize = 10.5f
+            setTypeface(typeface, Typeface.BOLD)
+            letterSpacing = 0.14f
+            setPadding(dp(ctx, 18), dp(ctx, 14), dp(ctx, 18), dp(ctx, 6))
+            text = "NEARBY"
+        }
+        placesTitleLabel = label
+        card.addView(label)
+
+        // Screen width minus the outer FrameLayout's 14dp side padding, so the
+        // pager shows exactly one full-width card per page.
+        val metrics = ctx.resources.displayMetrics
+        val cardWidthPx = metrics.widthPixels - dp(ctx, 28)
+
+        val pager = CardPagerView(ctx, cardWidthPx)
+        placesPager = pager
+        card.addView(
+            pager,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val dotsRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(ctx, 10), 0, dp(ctx, 4))
+        }
+        placesDots = dotsRow
+        card.addView(dotsRow)
+
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(ctx, 14), dp(ctx, 2), dp(ctx, 14), dp(ctx, 14))
+        }
+        val directions = actionButton(
+            ctx, "DIRECTIONS", Color.WHITE, gradientFill = true
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 62f
+            ).apply { rightMargin = dp(ctx, 10) }
+        }
+        placesDirectionsButton = directions
+        val close = actionButton(
+            ctx, "CLOSE", Color.parseColor("#C9CDD6"), gradientFill = false
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 38f
+            )
+            setOnClickListener { removeCard() }
+        }
+        row.addView(directions)
+        row.addView(close)
+        card.addView(row)
+
+        return card
+    }
+
+    // Lightweight hand-rolled swipeable pager: drag-to-snap between full-width
+    // cards, no extra Gradle dependency.
+    private class CardPagerView(context: Context, val cardWidthPx: Int) : FrameLayout(context) {
+        private val track = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        var currentIndex = 0
+            private set
+        private var cardCount = 0
+        private var startX = 0f
+        private var startTranslation = 0f
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        var onIndexChanged: ((Int) -> Unit)? = null
+
+        init {
+            addView(track, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+
+        fun setCards(views: List<View>) {
+            track.removeAllViews()
+            cardCount = views.size
+            views.forEach { v -> track.addView(v) }
+            currentIndex = 0
+            track.translationX = 0f
+        }
+
+        private fun goTo(newIndex: Int) {
+            currentIndex = newIndex.coerceIn(0, (cardCount - 1).coerceAtLeast(0))
+            val target = -currentIndex * cardWidthPx.toFloat()
+            track.animate().translationX(target).setDuration(220L).start()
+            onIndexChanged?.invoke(currentIndex)
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            if (cardCount <= 1) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = ev.rawX
+                    startTranslation = track.translationX
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (kotlin.math.abs(ev.rawX - startX) > touchSlop) return true
+                }
+            }
+            return false
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (cardCount <= 1) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = ev.rawX
+                    startTranslation = track.translationX
+                    track.animate().cancel()
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - startX
+                    val minTranslation = -((cardCount - 1).coerceAtLeast(0) * cardWidthPx).toFloat()
+                    track.translationX = (startTranslation + dx).coerceIn(minTranslation, 0f)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dx = ev.rawX - startX
+                    val threshold = cardWidthPx * 0.22f
+                    var target = currentIndex
+                    if (dx <= -threshold) target = (currentIndex + 1).coerceAtMost(cardCount - 1)
+                    else if (dx >= threshold) target = (currentIndex - 1).coerceAtLeast(0)
+                    goTo(target)
+                }
+            }
+            return true
+        }
+    }
+
+    private fun cardBackground(ctx: Context, radius: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(BG_COLOR))
+            cornerRadius = dp(ctx, radius).toFloat()
+            setStroke(dp(ctx, 1), Color.parseColor("#2AFFFFFF"))
+        }
+
+    private fun shimmerGradient(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(
+            Color.parseColor("#1B1D24"),
+            Color.parseColor("#23262F"),
+            Color.parseColor("#1B1D24")
+        )
+    )
 
     private fun actionButton(
         ctx: Context,
@@ -768,10 +1093,15 @@ object SearchPopup {
         sectionLabel = null
         replyScroll = null
         bodyView = null
-        choicesView = null
         actionRow = null
         linkButton = null
         closeButton = null
+        placesCard = null
+        placesPager = null
+        placesDots = null
+        placesDirectionsButton = null
+        placesTitleLabel = null
+        currentPlaces = emptyList()
     }
 
     private fun removeCard() {
@@ -779,6 +1109,7 @@ object SearchPopup {
         previewJob?.cancel()
         previewJob = null
         previewGeneration++
+        cancelPlaceImageJobs()
         val view = root ?: run {
             clearRefs()
             currentLink = null
@@ -794,7 +1125,7 @@ object SearchPopup {
         }
     }
 
-    // Frame that clips its children to the top rounded corners of the card.
+    // Frame that clips its children to the top rounded corners.
     private class TopRoundedFrame(context: Context, private val radiusPx: Float) : FrameLayout(context) {
         private val clipPath = Path()
 

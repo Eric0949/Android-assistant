@@ -189,7 +189,20 @@ object NearbyPlacesManager {
                     if (p.phone.isNotBlank()) append(" · ${p.phone}")
                 }
                 val query = if (p.address.isNotBlank()) "${p.name}, ${p.address}" else "${p.name}, $city"
-                choices.add(SearchPopup.PlaceChoice(p.name, detail, query))
+                val tag = if (isFood) p.cuisine.ifBlank { foodKeyword(text) } else resolvedCat.label
+                choices.add(
+                    SearchPopup.PlaceChoice(
+                        name = p.name,
+                        detail = detail,
+                        query = query,
+                        distanceLabel = "${"%.1f".format(dist)} km \u00b7 ~$mins min drive",
+                        tagLabel = tag,
+                        address = p.address,
+                        latitude = p.lat,
+                        longitude = p.lon,
+                        photoUrl = p.image.takeIf { it.isNotBlank() }
+                    )
+                )
                 if (p.hours.isNotBlank()) sb.append("   Hours: ${p.hours}\n")
                 if (p.phone.isNotBlank()) sb.append("   Phone: ${p.phone}\n")
                 if (p.website.isNotBlank()) sb.append("   Website: ${p.website}\n")
@@ -222,7 +235,8 @@ object NearbyPlacesManager {
         val address: String = "",
         val hours: String = "",
         val phone: String = "",
-        val website: String = ""
+        val website: String = "",
+        val image: String = ""
     )
 
     private fun fetchPlaces(lat: Double, lon: Double, filters: List<String>, radius: Int, keyword: String?): List<Place> {
@@ -279,7 +293,8 @@ $union
                 val hours = tags.optString("opening_hours").trim()
                 val phone = tags.optString("phone").trim().ifEmpty { tags.optString("contact:phone").trim() }
                 val website = tags.optString("website").trim().ifEmpty { tags.optString("contact:website").trim() }
-                out.add(Place(name, plat, plon, cuisine, address, hours, phone, website))
+                val image = tags.optString("image").trim()
+                out.add(Place(name, plat, plon, cuisine, address, hours, phone, website, image))
             }
         } catch (ignored: Exception) {
         }
