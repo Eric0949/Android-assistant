@@ -564,8 +564,18 @@ object WebAiBridge {
     // Fill the floating popup with the search reply and the first web link.
     private fun finishSearchPopup(context: Context, query: String, res: WebAiResult, label: String) {
         if (res.ok && res.reply.isNotBlank()) {
-            val link = RichMediaHelper.extractLinksFromReply(query, res.reply).firstOrNull()?.url
-            SearchPopup.finish(context, "$label - result", res.reply, link)
+            val rawLink = RichMediaHelper.extractLinksFromReply(query, res.reply).firstOrNull()?.url
+            // ScamShield check before the popup fetches a preview or offers OPEN LINK.
+            var reply = res.reply
+            var link: String? = rawLink
+            if (!rawLink.isNullOrBlank()) {
+                val check = ScamShield.scanText(rawLink)
+                if (check.level == ScamShield.LEVEL_HIGH_RISK) {
+                    link = null
+                    reply = reply.trimEnd() + "\n\n" + ScamShield.format(check)
+                }
+            }
+            SearchPopup.finish(context, "$label - result", reply, link)
         } else {
             SearchPopup.finish(
                 context,
