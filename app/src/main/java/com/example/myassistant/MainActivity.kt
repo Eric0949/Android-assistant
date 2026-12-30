@@ -303,7 +303,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this)
         voiceProfileNames = VoiceProfileManager.listVoiceProfiles(this).map { it.name }
 
-        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }

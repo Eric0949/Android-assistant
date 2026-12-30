@@ -1,10 +1,22 @@
 package com.example.myassistant
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Bundle
+import android.os.Looper
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
+import kotlin.coroutines.resume
 import kotlin.math.*
 
 object NearbyPlacesManager {
@@ -130,9 +142,10 @@ object NearbyPlacesManager {
             val resolvedCat = cat ?: Cat("place", emptyList(), emptyList())
             val radius = if (isGeneric) RADIUS_DEFAULT_M else resolvedCat.radius
             val label = if (isFood) foodKeyword(text) else if (isGeneric) genericKeyword(text) else resolvedCat.label
-            val lat = ContextBriefingManager.DEFAULT_LAT
-            val lon = ContextBriefingManager.DEFAULT_LON
-            val city = ContextBriefingManager.DEFAULT_CITY
+            val here = currentLocation(context)
+            val lat = here.first
+            val lon = here.second
+            val city = here.third
 
             val allPlaces = if (isGeneric) {
                 val kw = genericKeyword(text)
@@ -211,6 +224,114 @@ object NearbyPlacesManager {
             showNearbyPopup(context, popupTitle, choices)
             sb.toString().trim()
         }
+
+    // Use the phone's real location when the user gave permission. If there is no
+    // permission or no fix, fall back to the default city so search still works.
+    private suspend fun currentLocation(context: Context): Triple<Double, Double, String> {
+        val fix = deviceLocation(context)
+        if (fix == null) {
+            return Triple(
+                ContextBriefingManager.DEFAULT_LAT,
+                ContextBriefingManager.DEFAULT_LON,
+                ContextBriefingManager.DEFAULT_CITY
+            )
+        }
+        return Triple(fix.first, fix.second, reverseCity(context, fix.first, fix.second))
+    }
+
+    private fun hasLocationPermission(context: Context): Boolean {
+        val fine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val coarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
+    private suspend fun deviceLocation(context: Context): Pair<Double, Double>? {
+        if (!hasLocationPermission(context)) return null
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        var best: Location? = null
+        try {
+            for (p in lm.getProviders(true)) {
+                val l = try {
+                    lm.getLastKnownLocation(p)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (best == null || l.time > best.time) best = l
+            }
+        } catch (_: Exception) {
+            // Keep whatever fix was read.
+        }
+        // A recent last-known fix is good enough and saves time.
+        if (best != null && System.currentTimeMillis() - best.time < 2 * 60 * 1000L) {
+            return best.latitude to best.longitude
+        }
+        val providers = try {
+            lm.getProviders(true)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val preferred = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
+            .filter { it in providers }
+        val fresh = currentFix(lm, preferred)
+        val chosen = fresh ?: best ?: return null
+        return chosen.latitude to chosen.longitude
+    }
+
+    private suspend fun currentFix(lm: LocationManager, providers: List<String>): Location? {
+        if (providers.isEmpty()) return null
+        return withTimeoutOrNull(4500L) {
+            suspendCancellableCoroutine<Location?> { cont ->
+                var done = false
+                val listener = object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        if (done) return
+                        done = true
+                        try {
+                            lm.removeUpdates(this)
+                        } catch (_: Exception) {
+                            // Ignore cleanup errors.
+                        }
+                        if (cont.isActive) cont.resume(location)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                    override fun onProviderEnabled(provider: String) {}
+                    override fun onProviderDisabled(provider: String) {}
+                }
+                cont.invokeOnCancellation {
+                    done = true
+                    try {
+                        lm.removeUpdates(listener)
+                    } catch (_: Exception) {
+                        // Ignore cleanup errors.
+                    }
+                }
+                try {
+                    @Suppress("DEPRECATION")
+                    for (p in providers) lm.requestSingleUpdate(p, listener, Looper.getMainLooper())
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
+    }
+
+    private fun reverseCity(context: Context, lat: Double, lon: Double): String {
+        return try {
+            @Suppress("DEPRECATION")
+            val addr = Geocoder(context, Locale.getDefault()).getFromLocation(lat, lon, 1)
+                ?.firstOrNull()
+            val name = addr?.locality?.takeIf { it.isNotBlank() }
+                ?: addr?.subAdminArea?.takeIf { it.isNotBlank() }
+                ?: addr?.adminArea?.takeIf { it.isNotBlank() }
+            name ?: "your area"
+        } catch (_: Exception) {
+            "your area"
+        }
+    }
 
     // Show the top 3 results in the floating Maple pop-up card as tappable rows.
     // A tap opens Google Maps to the chosen place.
