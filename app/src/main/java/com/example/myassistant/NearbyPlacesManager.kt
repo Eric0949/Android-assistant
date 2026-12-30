@@ -175,36 +175,39 @@ object NearbyPlacesManager {
                 "${displayName(label)} near $city"
             }
             val sb = StringBuilder()
-            val items = StringBuilder()
+            val choices = mutableListOf<SearchPopup.PlaceChoice>()
             sb.append("$popupTitle (within ${radius / 1000} km):\n")
             sorted.forEachIndexed { i, (p, dist) ->
                 val mins = durations.getOrElse(i) { (dist / 25.0 * 60.0).roundToInt() }
                 val addr = if (p.address.isNotBlank()) " - ${p.address}" else ""
                 val head = "${i + 1}. ${p.name}$addr - ${"%.1f".format(dist)} km, ~$mins min drive\n"
                 sb.append(head)
-                items.append(head)
-                if (p.hours.isNotBlank()) {
-                    sb.append("   Hours: ${p.hours}\n")
-                    items.append("   Hours: ${p.hours}\n")
+                val detail = buildString {
+                    append("${"%.1f".format(dist)} km · ~$mins min drive")
+                    if (p.address.isNotBlank()) append(" · ${p.address}")
+                    if (p.hours.isNotBlank()) append("\nOpen: ${p.hours}")
+                    if (p.phone.isNotBlank()) append(" · ${p.phone}")
                 }
-                if (p.phone.isNotBlank()) {
-                    sb.append("   Phone: ${p.phone}\n")
-                    items.append("   Phone: ${p.phone}\n")
-                }
-                if (p.website.isNotBlank()) {
-                    sb.append("   Website: ${p.website}\n")
-                    items.append("   Website: ${p.website}\n")
-                }
+                val query = if (p.address.isNotBlank()) "${p.name}, ${p.address}" else "${p.name}, $city"
+                choices.add(SearchPopup.PlaceChoice(p.name, detail, query))
+                if (p.hours.isNotBlank()) sb.append("   Hours: ${p.hours}\n")
+                if (p.phone.isNotBlank()) sb.append("   Phone: ${p.phone}\n")
+                if (p.website.isNotBlank()) sb.append("   Website: ${p.website}\n")
             }
             sb.append("Open Maps to navigate.")
-            val nearest = sorted.first().first
-            val mapsLink = "https://www.google.com/maps/search/?api=1&query=${nearest.lat},${nearest.lon}"
-            showNearbyPopup(context, popupTitle, items.toString().trim(), mapsLink)
+            showNearbyPopup(context, popupTitle, choices)
             sb.toString().trim()
         }
 
-    // Show the top 3 results in the floating Maple pop-up card.
+    // Show the top 3 results in the floating Maple pop-up card as tappable rows.
+    // A tap opens Google Maps to the chosen place.
     // Hidden in stealth and silent modes to keep the screen clean.
+    private fun showNearbyPopup(context: Context, title: String, choices: List<SearchPopup.PlaceChoice>) {
+        if (WebAiBridge.isPopupHidden()) return
+        if (ConversationManager.isStealthModeOn(context)) return
+        SearchPopup.finishPlaces(context, title, choices)
+    }
+
     private fun showNearbyPopup(context: Context, title: String, body: String, mapsLink: String?) {
         if (WebAiBridge.isPopupHidden()) return
         if (ConversationManager.isStealthModeOn(context)) return

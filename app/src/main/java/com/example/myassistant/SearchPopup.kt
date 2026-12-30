@@ -27,6 +27,10 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlin.math.sin
 
 // Siri-style floating Maple panel for web search and price checks.
@@ -35,6 +39,11 @@ object SearchPopup {
     private const val AUTO_HIDE_RESULT_MS = 25_000L
     private const val AUTO_HIDE_SEARCH_MS = 150_000L
 
+    // One tappable place row. Tap opens Google Maps to that place.
+    data class PlaceChoice(val name: String, val detail: String, val query: String)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var appContext: Context? = null
     private var root: View? = null
@@ -42,6 +51,7 @@ object SearchPopup {
     private var titleView: TextView? = null
     private var queryView: TextView? = null
     private var bodyView: TextView? = null
+    private var choicesView: LinearLayout? = null
     private var spinner: ProgressBar? = null
     private var linkButton: TextView? = null
     private var currentLink: String? = null
@@ -97,6 +107,36 @@ object SearchPopup {
         }
     }
 
+    // Show up to 3 places as tappable rows. Tap opens Maps navigation to that place.
+    fun finishPlaces(context: Context, title: String, choices: List<PlaceChoice>) {
+        val ctx = context.applicationContext
+        mainHandler.post {
+            appContext = ctx
+            if (choices.isEmpty()) {
+                removeCard()
+                return@post
+            }
+            if (!canOverlay(ctx)) {
+                Toast.makeText(
+                    ctx,
+                    title + ": " + choices.joinToString(", ") { it.name },
+                    Toast.LENGTH_LONG
+                ).show()
+                return@post
+            }
+            show(
+                ctx,
+                title,
+                "Tap a place to open Maps",
+                "",
+                searching = false,
+                link = null,
+                autoHideMs = AUTO_HIDE_RESULT_MS,
+                choices = choices
+            )
+        }
+    }
+
     fun dismiss() {
         mainHandler.post { removeCard() }
     }
@@ -114,13 +154,16 @@ object SearchPopup {
         body: String,
         searching: Boolean,
         link: String?,
-        autoHideMs: Long
+        autoHideMs: Long,
+        choices: List<PlaceChoice>? = null
     ) {
         ensureCard(ctx)
         titleView?.text = title
         if (query != null) queryView?.text = query
         queryView?.visibility = if (queryView?.text.isNullOrBlank()) View.GONE else View.VISIBLE
         bodyView?.text = body
+        bodyView?.visibility = if (choices != null) View.GONE else View.VISIBLE
+        populateChoices(ctx, choices)
         spinner?.visibility = if (searching) View.VISIBLE else View.GONE
         orb?.setSearching(searching)
         currentLink = link
@@ -200,6 +243,14 @@ object SearchPopup {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(ctx, 8) }
         }
+        choicesView = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(ctx, 8) }
+        }
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -236,6 +287,7 @@ object SearchPopup {
         card.addView(brand)
         card.addView(head)
         card.addView(queryView)
+        card.addView(choicesView)
         card.addView(bodyView)
         card.addView(row)
 
@@ -272,6 +324,62 @@ object SearchPopup {
         }
     }
 
+    private fun populateChoices(ctx: Context, choices: List<PlaceChoice>?) {
+        val box = choicesView ?: return
+        box.removeAllViews()
+        if (choices == null) {
+            box.visibility = View.GONE
+            return
+        }
+        box.visibility = View.VISIBLE
+        choices.forEachIndexed { i, choice ->
+            val item = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), dp(ctx, 10))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#2A2C33"))
+                    cornerRadius = dp(ctx, 16).toFloat()
+                }
+                isClickable = true
+                contentDescription = "Choose ${choice.name}"
+                setOnClickListener { choosePlace(ctx, choice) }
+            }
+            val nameView = TextView(ctx).apply {
+                text = "${i + 1}. ${choice.name}"
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val detailView = TextView(ctx).apply {
+                text = choice.detail
+                setTextColor(Color.parseColor("#B8BECC"))
+                textSize = 12.5f
+                setLineSpacing(0f, 1.1f)
+            }
+            item.addView(nameView)
+            item.addView(detailView)
+            box.addView(
+                item,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { if (i > 0) topMargin = dp(ctx, 8) }
+            )
+        }
+    }
+
+    // Maple acts on the chosen place: open Maps navigation and say what it does.
+    private fun choosePlace(ctx: Context, choice: PlaceChoice) {
+        removeCard()
+        OfflineCommandEngine.speak(ctx, "Opening Maps to ${choice.name}.")
+        scope.launch {
+            val ok = AppIntents.navigateGoogleMaps(ctx, choice.query)
+            if (!ok) Toast.makeText(ctx, "Could not open Maps.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun actionButton(ctx: Context, label: String, textColor: Int, fillColor: Int): TextView =
         TextView(ctx).apply {
             text = label
@@ -295,6 +403,7 @@ object SearchPopup {
         titleView = null
         queryView = null
         bodyView = null
+        choicesView = null
         spinner = null
         linkButton = null
         currentLink = null
