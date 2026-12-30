@@ -11,7 +11,7 @@ object NearbyPlacesManager {
 
     private const val RADIUS_DEFAULT_M = 10000
     private const val RADIUS_FAR_M = 20000
-    private const val MAX_PLACES = 10
+    private const val MAX_PLACES = 3
 
     private data class Cat(
         val label: String,
@@ -157,7 +157,9 @@ object NearbyPlacesManager {
             }
 
             if (filtered.isEmpty()) {
-                return@withContext "No $label found within ${radius / 1000} km of $city."
+                val msg = "No $label found within ${radius / 1000} km of $city."
+                showNearbyPopup(context, "No ${displayName(label)} found", msg, null)
+                return@withContext msg
             }
 
             val sorted = filtered
@@ -167,23 +169,47 @@ object NearbyPlacesManager {
 
             val durations = fetchDurations(lat, lon, sorted.map { it.first })
 
-            val sb = StringBuilder()
-            if (isGeneric) {
-                sb.append("Nearest ${displayName(label)} to $city (within ${radius / 1000} km):\n")
+            val popupTitle = if (isGeneric) {
+                "Nearest ${displayName(label)} to $city"
             } else {
-                sb.append("$label places near $city (within ${radius / 1000} km):\n")
+                "${displayName(label)} near $city"
             }
+            val sb = StringBuilder()
+            val items = StringBuilder()
+            sb.append("$popupTitle (within ${radius / 1000} km):\n")
             sorted.forEachIndexed { i, (p, dist) ->
                 val mins = durations.getOrElse(i) { (dist / 25.0 * 60.0).roundToInt() }
                 val addr = if (p.address.isNotBlank()) " - ${p.address}" else ""
-                sb.append("${i + 1}. ${p.name}$addr - ${"%.1f".format(dist)} km, ~$mins min drive\n")
-                if (p.hours.isNotBlank()) sb.append("   Hours: ${p.hours}\n")
-                if (p.phone.isNotBlank()) sb.append("   Phone: ${p.phone}\n")
-                if (p.website.isNotBlank()) sb.append("   Website: ${p.website}\n")
+                val head = "${i + 1}. ${p.name}$addr - ${"%.1f".format(dist)} km, ~$mins min drive\n"
+                sb.append(head)
+                items.append(head)
+                if (p.hours.isNotBlank()) {
+                    sb.append("   Hours: ${p.hours}\n")
+                    items.append("   Hours: ${p.hours}\n")
+                }
+                if (p.phone.isNotBlank()) {
+                    sb.append("   Phone: ${p.phone}\n")
+                    items.append("   Phone: ${p.phone}\n")
+                }
+                if (p.website.isNotBlank()) {
+                    sb.append("   Website: ${p.website}\n")
+                    items.append("   Website: ${p.website}\n")
+                }
             }
             sb.append("Open Maps to navigate.")
+            val nearest = sorted.first().first
+            val mapsLink = "https://www.google.com/maps/search/?api=1&query=${nearest.lat},${nearest.lon}"
+            showNearbyPopup(context, popupTitle, items.toString().trim(), mapsLink)
             sb.toString().trim()
         }
+
+    // Show the top 3 results in the floating Maple pop-up card.
+    // Hidden in stealth and silent modes to keep the screen clean.
+    private fun showNearbyPopup(context: Context, title: String, body: String, mapsLink: String?) {
+        if (WebAiBridge.isPopupHidden()) return
+        if (ConversationManager.isStealthModeOn(context)) return
+        SearchPopup.finish(context, title, body, mapsLink)
+    }
 
     private data class Place(
         val name: String,

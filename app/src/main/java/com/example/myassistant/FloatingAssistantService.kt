@@ -3300,7 +3300,10 @@ class FloatingAssistantService : Service() {
                     setHudMode(HudMode.RESPONDING, label)
                 }
                 if (result.reply.isNotBlank()) {
-                    if (!behavior.hideMessagePreviews) showLiveCard(result.reply, status = false)
+                    // Nearby places use the floating pop-up card instead of the live card.
+                    val nearbyPopup = result.source == "food" && !WebAiBridge.isPopupHidden() &&
+                        !ConversationManager.isStealthModeOn(this@FloatingAssistantService)
+                    if (!behavior.hideMessagePreviews && !nearbyPopup) showLiveCard(result.reply, status = false)
                     OfflineCommandEngine.speak(this@FloatingAssistantService, result.reply)
                 }
                 mainHandler.postDelayed({

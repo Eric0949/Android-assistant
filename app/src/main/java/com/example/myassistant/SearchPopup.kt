@@ -192,7 +192,7 @@ object SearchPopup {
         bodyView = TextView(ctx).apply {
             setTextColor(Color.parseColor("#F1F3F7"))
             textSize = 14f
-            maxLines = 10
+            maxLines = 20
             ellipsize = TextUtils.TruncateAt.END
             setLineSpacing(0f, 1.15f)
             layoutParams = LinearLayout.LayoutParams(
