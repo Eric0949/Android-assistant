@@ -4321,13 +4321,26 @@ class FloatingAssistantService : Service() {
         releaseDuckFocus()
         syncMediaSessionWithPlayback()
         if (!isSleeping && !isDestroying && isRunning) {
+            // Exponential backoff on unexpected closes: 500 ms, 1 s, 2 s, 4 s, 8 s (capped).
             val restartDelayMs = if (unexpectedClose) {
-                (700L * consecutiveCloseCount.coerceAtLeast(1)).coerceAtMost(2500L)
+                (500L shl (consecutiveCloseCount.coerceIn(1, 5) - 1)).coerceAtMost(8000L)
             } else {
                 300L
             }
-            mainHandler.postDelayed({ listenForWakeWord() }, restartDelayMs)
+            scheduleWakeRetry(restartDelayMs)
         }
+    }
+
+    // Retries the wake listener with backoff and waits while the phone is offline.
+    private fun scheduleWakeRetry(delayMs: Long) {
+        mainHandler.postDelayed({
+            if (isSleeping || isDestroying || !isRunning || liveSessionActive) return@postDelayed
+            if (LlmClient.isOnline(this@FloatingAssistantService)) {
+                listenForWakeWord()
+            } else {
+                scheduleWakeRetry(8000L)
+            }
+        }, delayMs)
     }
 
     private fun initAudioTrack() {
@@ -4498,10 +4511,10 @@ class FloatingAssistantService : Service() {
                     if (speech) {
                         lastUserSpeechAt = now
                         wasSpeakingForLatency = true
-                        // Full-duplex barge-in: about 200 ms of speech while Maple speaks.
+                        // Full-duplex barge-in: about 150 ms of speech while Maple speaks.
                         if (modelSpeaking) {
                             if (bargeSpeechStart == 0L) bargeSpeechStart = now
-                            if (now - bargeSpeechStart >= 200L) {
+                            if (now - bargeSpeechStart >= 150L) {
                                 bargeSpeechStart = 0L
                                 bargeIn(client)
                             }
@@ -4513,8 +4526,12 @@ class FloatingAssistantService : Service() {
                         if (wasSpeakingForLatency) {
                             wasSpeakingForLatency = false
                             lastSpeechEndedAt = now
+                            // Tiny local tick the moment the user stops speaking.
+                            mainHandler.post { playWakeChime() }
                         }
                     }
+                    // Share this mic chunk so Voice Lock needs no second AudioRecord.
+                    VoiceProfileManager.pushLivePcm(buf, read)
                     // Emotional Resonance: local acoustic cues (loudness + pitch proxy).
                     EmotionalResonance.analyzeAudio(buf, read)
                     val canSend = !modelSpeaking && !client.isToolRunning() && client.isConnected() && isActive

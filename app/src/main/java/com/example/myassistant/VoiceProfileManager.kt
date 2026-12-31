@@ -16,6 +16,7 @@ import android.widget.Toast
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -225,7 +226,7 @@ object VoiceProfileManager {
         while (takes.size < ENROLL_TAKES && attempts < ENROLL_MAX_ATTEMPTS) {
             attempts++
             val sampleNumber = takes.size + 1
-            if (attempts > 1) Thread.sleep(500L)
+            if (attempts > 1) delay(500L)
             for (sec in 3 downTo 1) {
                 emit(
                     EnrollmentPhase.COUNTDOWN,
@@ -233,7 +234,7 @@ object VoiceProfileManager {
                     countdownSec = sec,
                     message = "Get ready for sample $sampleNumber of $ENROLL_TAKES"
                 )
-                Thread.sleep(450L)
+                delay(450L)
             }
             emit(
                 EnrollmentPhase.SPEAK,
@@ -258,20 +259,20 @@ object VoiceProfileManager {
             if (pcm == null) {
                 lastProblem = "Microphone busy or permission denied. Try enrolling again."
                 emit(EnrollmentPhase.RETRY, sampleNumber, message = lastProblem)
-                Thread.sleep(1100L)
+                delay(1100L)
                 continue
             }
             val features = extractVoiceFeatures(context, pcm)
             if (features == null) {
                 lastProblem = "Too quiet or no clear speech. Speak louder and retry."
                 emit(EnrollmentPhase.RETRY, sampleNumber, message = lastProblem)
-                Thread.sleep(1100L)
+                delay(1100L)
                 continue
             }
             if (!features.livenessOk) {
                 lastProblem = "Sample rejected (${features.livenessNote}). Speak live into the mic."
                 emit(EnrollmentPhase.RETRY, sampleNumber, message = lastProblem)
-                Thread.sleep(1100L)
+                delay(1100L)
                 continue
             }
             takes.add(features)
@@ -357,10 +358,13 @@ object VoiceProfileManager {
             }
         }
         // Capture two short takes if the first is too quiet, so the owner gets a fair retry.
-        var pcm = capturePcmSamples(context, durationMs = VERIFY_CAPTURE_MS, tag = "verify")
+        // Use the shared live mic ring buffer first; open the mic only when it is empty.
+        var pcm = snapshotLivePcm().takeIf { it.size >= SAMPLE_RATE / 2 }
+            ?.let { pcm16BytesToShorts(it) }
+            ?: capturePcmSamples(context, durationMs = VERIFY_CAPTURE_MS, tag = "verify")
         var live = pcm?.let { extractVoiceFeatures(context, it) }
         if (live == null) {
-            Thread.sleep(150L)
+            delay(150L)
             pcm = capturePcmSamples(context, durationMs = VERIFY_CAPTURE_MS, tag = "verify")
             live = pcm?.let { extractVoiceFeatures(context, it) }
         }
@@ -409,23 +413,13 @@ object VoiceProfileManager {
                 return VerificationResult(false, 0f, true, passReason)
             }
         }
-        if (pcmBytes.size < SAMPLE_RATE / 4) {
-            Log.w("MapleVoice", "verifyPcmSync: too few bytes (${pcmBytes.size})")
+        // Fall back to the shared live mic ring buffer when no turn PCM was passed.
+        val useBytes = if (pcmBytes.size < SAMPLE_RATE / 4) snapshotLivePcm() else pcmBytes
+        if (useBytes.size < SAMPLE_RATE / 4) {
+            Log.w("MapleVoice", "verifyPcmSync: too few bytes (${useBytes.size})")
             return VerificationResult(false, 0f, false, "Speech too quiet or noisy to verify.")
         }
-        val samples = pcm16BytesToShorts(pcmBytes)
-        // Log + dump a copy of the live-captured PCM for side-by-side comparison.
-        try {
-            val rms = rmsOfShorts(samples)
-            var peak = 0
-            for (s in samples) { val a = kotlin.math.abs(s.toInt()); if (a > peak) peak = a }
-            Log.d(
-                "MapleVoice",
-                "verifyPcmSync: bytes=${pcmBytes.size}, samples=${samples.size}, rms=$rms, peak=$peak, " +
-                    "source=VOICE_COMMUNICATION (live path)"
-            )
-            dumpPcmToFile(context, samples, "verify_live")
-        } catch (ignored: Exception) {}
+        val samples = pcm16BytesToShorts(useBytes)
         val maxSamples = SAMPLE_RATE * MAX_VERIFY_SECONDS
         val trimmed = if (samples.size > maxSamples) {
             samples.copyOfRange(samples.size - maxSamples, samples.size)
@@ -584,9 +578,6 @@ object VoiceProfileManager {
 
     // Audio capture & DSP
 
-    @Volatile
-    private var captureCounter = 0
-
     @SuppressLint("MissingPermission")
     private fun capturePcmSamples(
         context: Context,
@@ -682,7 +673,6 @@ object VoiceProfileManager {
                 "capture[$tag]: captured=${result.size} samples (${result.size * 1000 / SAMPLE_RATE}ms), " +
                     "rms=${rms}, peak=$peak, clipCount=$clipCount, offset=$offset"
             )
-            dumpPcmToFile(context, result, tag)
         } else {
             Log.w("MapleVoice", "capture[$tag]: no audio captured (offset=$offset)")
         }
@@ -691,67 +681,31 @@ object VoiceProfileManager {
         return result
     }
 
-    private fun dumpPcmToFile(context: Context, samples: ShortArray, tag: String) {
-        // Never keep voice recordings in release builds.
-        if (!BuildConfig.DEBUG) return
-        try {
-            val captureDir = java.io.File(context.cacheDir, "voice_captures")
-            captureDir.mkdirs()
-            val idx = synchronized(this) { ++captureCounter }
-            val name = "${tag}_${idx}.wav"
-            val file = java.io.File(captureDir, name)
-            writeWav(file, samples, SAMPLE_RATE)
-            // Keep a small rolling buffer only.
-            val all = captureDir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
-            if (all.size > 5) {
-                all.dropLast(5).forEach { runCatching { it.delete() } }
+    // Shared live mic ring: the live session pushes every mic chunk here, so
+    // Voice Lock never opens a second AudioRecord while the mic is in use.
+    private const val LIVE_RING_MAX_BYTES = SAMPLE_RATE * 2 * 3
+    private val liveRingLock = Any()
+    private var liveRing = ByteArray(0)
+
+    fun pushLivePcm(buf: ByteArray, length: Int) {
+        val len = length.coerceIn(0, buf.size)
+        if (len <= 0) return
+        synchronized(liveRingLock) {
+            val next = ByteArray(liveRing.size + len)
+            System.arraycopy(liveRing, 0, next, 0, liveRing.size)
+            System.arraycopy(buf, 0, next, liveRing.size, len)
+            if (next.size > LIVE_RING_MAX_BYTES) {
+                liveRing = next.copyOfRange(next.size - LIVE_RING_MAX_BYTES, next.size)
+            } else {
+                liveRing = next
             }
-            Log.d("MapleVoice", "capture[$tag]: saved ${file.absolutePath} (${samples.size} samples)")
-        } catch (e: Exception) {
-            Log.w("MapleVoice", "capture dump failed: ${e.message}")
         }
     }
 
-    private fun writeWav(file: java.io.File, samples: ShortArray, sampleRate: Int) {
-        val pcmBytes = samples.size * 2
-        val totalSize = 36 + pcmBytes
-        java.io.FileOutputStream(file).use { fos ->
-            val header = ByteArray(44)
-            // RIFF
-            header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
-            putInt(header, 4, totalSize)
-            header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
-            header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
-            putInt(header, 16, 16) // subchunk1 size
-            putShort(header, 20, 1) // audio format PCM
-            putShort(header, 22, 1) // channels
-            putInt(header, 24, sampleRate)
-            putInt(header, 28, sampleRate * 2) // byte rate
-            putShort(header, 32, 2) // block align
-            putShort(header, 34, 16) // bits per sample
-            header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
-            putInt(header, 40, pcmBytes)
-            fos.write(header)
-            val buf = ByteArray(samples.size * 2)
-            for (i in samples.indices) {
-                val v = samples[i].toInt()
-                buf[i * 2] = (v and 0xFF).toByte()
-                buf[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
-            }
-            fos.write(buf)
-        }
-    }
+    fun snapshotLivePcm(): ByteArray = synchronized(liveRingLock) { liveRing.copyOf() }
 
-    private fun putInt(b: ByteArray, off: Int, v: Int) {
-        b[off] = (v and 0xFF).toByte()
-        b[off + 1] = ((v shr 8) and 0xFF).toByte()
-        b[off + 2] = ((v shr 16) and 0xFF).toByte()
-        b[off + 3] = ((v shr 24) and 0xFF).toByte()
-    }
-
-    private fun putShort(b: ByteArray, off: Int, v: Int) {
-        b[off] = (v and 0xFF).toByte()
-        b[off + 1] = ((v shr 8) and 0xFF).toByte()
+    fun clearLivePcm() {
+        synchronized(liveRingLock) { liveRing = ByteArray(0) }
     }
 
     private fun pcm16BytesToShorts(bytes: ByteArray): ShortArray {

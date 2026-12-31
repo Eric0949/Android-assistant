@@ -44,7 +44,9 @@ class GeminiLiveClient(
         const val THINKING_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
         const val LEGACY_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         private const val THINKING_LEVEL = "LOW"
-        private const val MAX_WS_FRAME_BYTES = 16L * 1024L * 1024L
+        private const val MAX_WS_FRAME_BYTES = 4L * 1024L * 1024L
+        private const val LIVE_PREFS = "maple_live_prefs"
+        private const val KEY_LIVE_MODEL = "last_working_live_model"
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -180,13 +182,26 @@ class GeminiLiveClient(
         if (connected || cleanApiKey.isBlank()) return
         stealthTurn = stealth || ConversationManager.isStealthModeOn(context)
         scope.launch {
+            // Try the last model that worked first, then the known working model,
+            // so each session connects without wasted handshakes.
+            val cached = try {
+                context.applicationContext
+                    .getSharedPreferences(LIVE_PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_LIVE_MODEL, "")
+                    .orEmpty()
+                    .trim()
+            } catch (ignored: Exception) {
+                ""
+            }
             val candidates = listOf(
+                cached,
+                LEGACY_LIVE_MODEL,
                 modelId,
                 FALLBACK_LIVE_MODEL,
                 PRODUCTION_LIVE_MODEL,
-                THINKING_LIVE_MODEL,
-                LEGACY_LIVE_MODEL
+                THINKING_LIVE_MODEL
             )
+                .filter { it.isNotBlank() }
                 .map { raw ->
                     val m = raw.trim()
                     if (m.startsWith("models/")) m else "models/$m"
@@ -303,6 +318,14 @@ class GeminiLiveClient(
     private fun onSetupCompleted() {
         if (!connected) return
         Log.d("MapleDecision", "GeminiLive setupComplete model=$activeModelId minimal=$setupMinimal")
+        try {
+            context.applicationContext
+                .getSharedPreferences(LIVE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LIVE_MODEL, activeModelId)
+                .apply()
+        } catch (ignored: Exception) {
+        }
         onStatus("connected")
         AssistantAccessibilityService.instance?.captureScreenJpegBase64 { b64 ->
             if (b64 != null && connected && setupComplete) {
@@ -1177,6 +1200,11 @@ class GeminiLiveClient(
     private fun executeToolCalls(calls: JSONArray) {
         scope.launch {
             toolRunning = true
+            // Small local tick so the reply feels fast while the tool runs.
+            try {
+                ReflexChime.play(context, MapleHudModeStore.active(context))
+            } catch (ignored: Exception) {
+            }
             try {
                 val responses = JSONArray()
                 for (i in 0 until calls.length()) {
@@ -1279,6 +1307,11 @@ class GeminiLiveClient(
                 val r = inp.read(payload, off, payload.size - off)
                 if (r <= 0) break
                 off += r
+            }
+            if (off < payload.size) {
+                // Truncated frame: connection dropped mid-frame.
+                Log.d("MapleDecision", "GeminiLive truncated frame off=$off len=${payload.size}")
+                break
             }
             when (opcode) {
                 0x8 -> {
