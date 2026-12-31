@@ -3683,6 +3683,21 @@ class FloatingAssistantService : Service() {
         dispatchApprovedSession(initialClean, stealth)
     }
 
+    // Longer silence window while dictating notes or messages, so a pause
+    // does not cut the user off mid-sentence.
+    private fun chooseLiveSilenceMs(prompt: String): Int {
+        val p = prompt.lowercase()
+        val dictating = listOf(
+            "dictate", "take a note", "take note", "write a note", "make a note",
+            "draft a message", "write a message", "compose a message", "type this", "type out"
+        ).any { p.contains(it) }
+        return if (dictating) {
+            GeminiLiveClient.DICTATION_VAD_SILENCE_DURATION_MS
+        } else {
+            GeminiLiveClient.VAD_SILENCE_DURATION_MS
+        }
+    }
+
     // Internal prompts from the service (incoming message flows and mode switches)
     // are not user actions, so the safety gate does not block them.
     private fun isInternalTaskPrompt(prompt: String): Boolean {
@@ -3742,6 +3757,7 @@ class FloatingAssistantService : Service() {
             context = this,
             apiKey = apiKey,
             modelId = GeminiLiveClient.DEFAULT_LIVE_MODEL,
+            silenceDurationMs = chooseLiveSilenceMs(initialPrompt),
             onAudioPcm24k = { pcm ->
                 if (CommandCancel.isCancelled()) {
                     // User stopped the command: stay silent.
@@ -4497,7 +4513,9 @@ class FloatingAssistantService : Service() {
             // Fixed reusable capture buffer: one small chunk (20-40 ms) per read.
             val buf = ByteArray(MIC_CHUNK_BYTES)
             try {
+                VoiceProfileManager.clearLivePcm()
                 recorder.startRecording()
+                VoiceProfileManager.setLiveCaptureActive(true)
                 while (isActive && liveSessionActive && !isDestroying) {
                     if (!LlmClient.isOnline(this@FloatingAssistantService)) {
                         mainHandler.post { stopLiveSession() }
@@ -4549,6 +4567,7 @@ class FloatingAssistantService : Service() {
                 }
             } catch (ignored: Exception) {
             } finally {
+                VoiceProfileManager.setLiveCaptureActive(false)
                 try {
                     echoCanceler?.release()
                 } catch (ignored: Exception) {

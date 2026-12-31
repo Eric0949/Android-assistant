@@ -585,6 +585,16 @@ object VoiceProfileManager {
         tag: String = "verify",
         onElapsed: ((Int) -> Unit)? = null
     ): ShortArray? {
+        // One mic owner at a time: when the live session holds the mic, read the
+        // shared ring buffer instead of opening a second AudioRecord.
+        if (liveCaptureActive) {
+            val shared = snapshotLivePcm()
+            if (shared.isNotEmpty()) {
+                Log.d("MapleVoice", "capture[$tag]: using shared live mic buffer (${shared.size} bytes)")
+                return pcm16BytesToShorts(shared)
+            }
+            return null
+        }
         val targetSamples = (SAMPLE_RATE * durationMs) / 1000
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -686,6 +696,15 @@ object VoiceProfileManager {
     private const val LIVE_RING_MAX_BYTES = SAMPLE_RATE * 2 * 3
     private val liveRingLock = Any()
     private var liveRing = ByteArray(0)
+
+    @Volatile
+    private var liveCaptureActive = false
+
+    fun setLiveCaptureActive(active: Boolean) {
+        liveCaptureActive = active
+    }
+
+    fun isLiveCaptureActive(): Boolean = liveCaptureActive
 
     fun pushLivePcm(buf: ByteArray, length: Int) {
         val len = length.coerceIn(0, buf.size)

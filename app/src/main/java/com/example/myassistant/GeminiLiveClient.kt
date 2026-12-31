@@ -9,20 +9,24 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
-import java.security.SecureRandom
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class GeminiLiveClient(
     private val context: Context,
     private val apiKey: String,
     private val modelId: String = DEFAULT_LIVE_MODEL,
+    private val silenceDurationMs: Int = VAD_SILENCE_DURATION_MS,
     private val onAudioPcm24k: (ByteArray) -> Unit,
     private val onTurnComplete: () -> Unit,
     private val onTranscript: (String) -> Unit,
@@ -39,6 +43,7 @@ class GeminiLiveClient(
         const val VAD_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
         const val VAD_PREFIX_PADDING_MS = 100
         const val VAD_SILENCE_DURATION_MS = 800
+        const val DICTATION_VAD_SILENCE_DURATION_MS = 1150
         const val FALLBACK_LIVE_MODEL = "models/gemini-4-live"
         const val PRODUCTION_LIVE_MODEL = "models/gemini-live-1"
         const val THINKING_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
@@ -47,6 +52,11 @@ class GeminiLiveClient(
         private const val MAX_WS_FRAME_BYTES = 4L * 1024L * 1024L
         private const val LIVE_PREFS = "maple_live_prefs"
         private const val KEY_LIVE_MODEL = "last_working_live_model"
+        private val wsClient: OkHttpClient = OkHttpClient.Builder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .build()
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -100,8 +110,8 @@ class GeminiLiveClient(
 
     private val cleanApiKey: String = apiKey.trim()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var socket: SSLSocket? = null
-    private var output: OutputStream? = null
+    @Volatile
+    private var socket: WebSocket? = null
     private var screenJob: Job? = null
 
     @Volatile
@@ -144,10 +154,7 @@ class GeminiLiveClient(
     @Volatile
     private var stealthAccumulatorAt = 0L
     private var inputDecideJob: Job? = null
-    private val writeLock = Any()
     private val turnLock = Any()
-    private val random = SecureRandom()
-    private var pingJob: Job? = null
     private val pendingAudio = ByteArrayOutputStream()
     private val pendingText = StringBuilder()
     private val pendingToolCalls = ArrayList<JSONArray>()
@@ -231,84 +238,114 @@ class GeminiLiveClient(
         }
     }
 
-    // Returns "ok" (session ended by user), "closed" (closed after setup), or "retry:<reason>".
+    // Returns "ok" (ended by the app), "closed" (closed by the server after setup), or "retry:<reason>".
     private fun connectOnce(initialPrompt: String, stealth: Boolean, minimalSetup: Boolean): String {
         Log.d("MapleDecision", "GeminiLive connect model=$activeModelId stealth=$stealth minimal=$minimalSetup")
         lastCloseInfo = ""
         setupMinimal = minimalSetup
-        return try {
-            val ssl = SSLSocketFactory.getDefault().createSocket(API_HOST, 443) as SSLSocket
-            ssl.soTimeout = 0
-            socket = ssl
-            val out = ssl.outputStream
-            val inp = BufferedInputStream(ssl.inputStream)
-            output = out
-
-            val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-            val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-            val handshake = buildString {
-                append("GET $WS_PATH?key=$cleanApiKey HTTP/1.1\r\n")
-                append("Host: $API_HOST\r\n")
-                append("Upgrade: websocket\r\n")
-                append("Connection: Upgrade\r\n")
-                append("Sec-WebSocket-Key: $wsKey\r\n")
-                append("Sec-WebSocket-Version: 13\r\n\r\n")
+        val opened = CountDownLatch(1)
+        val ended = CountDownLatch(1)
+        val outcome = AtomicReference("")
+        fun settle(result: String) {
+            if (outcome.compareAndSet("", result)) ended.countDown()
+        }
+        val request = try {
+            Request.Builder().url("wss://$API_HOST$WS_PATH?key=$cleanApiKey").build()
+        } catch (e: Exception) {
+            return "retry:error: ${e.message ?: "bad url"}"
+        }
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                socket = webSocket
+                connected = true
+                setupComplete = false
+                interactionInProgress = false
+                cancelRequested = false
+                CommandCancel.reset()
+                activeInstance = this@GeminiLiveClient
+                AgentRouter.clearActiveRole()
+                lastFrameSig = ""
+                lastFrameLen = 0
+                frameInFlight = false
+                pauseFramesForAudio = false
+                pendingInitialPrompt = initialPrompt
+                pendingInitialStealth = stealth
+                synchronized(turnLock) {
+                    pendingAudio.reset()
+                    pendingText.setLength(0)
+                    pendingToolCalls.clear()
+                    inputDecideJob?.cancel()
+                    inputDecideJob = null
+                    inputTextBuffer.setLength(0)
+                    stealthAccumulatorAt = 0L
+                    turnDecided = false
+                    turnOwnerRejected = false
+                    ownerCheckInFlight = false
+                    turnGeneration++
+                }
+                opened.countDown()
+                // Send only the setup first. All audio, screen, text, and status wait for setupComplete.
+                sendTextFrame(buildSetupJson(minimalSetup).toString())
             }
-            out.write(handshake.toByteArray(Charsets.UTF_8))
-            out.flush()
 
-            val header = readHttpHeaders(inp)
-            if (!header.contains("101")) {
-                val statusLine = header.lineSequence().firstOrNull()?.trim().orEmpty()
-                Log.d("MapleDecision", "GeminiLive handshake rejected model=$activeModelId: $statusLine")
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleServerMessage(text)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleServerMessage(bytes.utf8())
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                lastCloseInfo = "close $code: $reason"
                 try {
-                    ssl.close()
+                    webSocket.close(1000, null)
                 } catch (ignored: Exception) {
                 }
-                socket = null
-                output = null
-                return "retry:Live handshake failed (${statusLine.ifBlank { "no 101 response" }})"
             }
 
-            connected = true
-            setupComplete = false
-            interactionInProgress = false
-            cancelRequested = false
-            CommandCancel.reset()
-            activeInstance = this@GeminiLiveClient
-            AgentRouter.clearActiveRole()
-            lastFrameSig = ""
-            lastFrameLen = 0
-            frameInFlight = false
-            pauseFramesForAudio = false
-            pendingInitialPrompt = initialPrompt
-            pendingInitialStealth = stealth
-            synchronized(turnLock) {
-                pendingAudio.reset()
-                pendingText.setLength(0)
-                pendingToolCalls.clear()
-                inputDecideJob?.cancel()
-                inputDecideJob = null
-                inputTextBuffer.setLength(0)
-                stealthAccumulatorAt = 0L
-                turnDecided = false
-                turnOwnerRejected = false
-                ownerCheckInFlight = false
-                turnGeneration++
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (lastCloseInfo.isBlank()) lastCloseInfo = "close $code: $reason"
+                val everOpened = opened.count == 0L
+                val wasConnected = connected
+                val gotSetup = setupComplete
+                if (wasConnected) disconnect()
+                when {
+                    everOpened && !wasConnected -> settle("ok")
+                    wasConnected && gotSetup -> settle("closed")
+                    else -> settle("retry:setup:Live handshake failed (${lastCloseInfo.ifBlank { "closed before setup" }})")
+                }
             }
-            // Send only the setup first. All audio, screen, text, and status wait for setupComplete.
-            sendTextFrame(buildSetupJson(minimalSetup).toString())
-            startPingLoop()
-            readLoop(inp)
-            val wasConnected = connected
-            val gotSetup = setupComplete
-            if (wasConnected) disconnect()
-            if (!wasConnected) return "ok"
-            if (!gotSetup) {
-                val why = lastCloseInfo.ifBlank { "no setupComplete from server" }
-                return "retry:setup:Live handshake failed ($why)"
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val code = response?.code
+                lastCloseInfo = if (code != null) "HTTP $code" else (t.message?.takeIf { it.isNotBlank() } ?: "disconnected")
+                Log.d("MapleDecision", "GeminiLive failure model=$activeModelId setupComplete=$setupComplete $lastCloseInfo")
+                val everOpened = opened.count == 0L
+                val wasConnected = connected
+                val gotSetup = setupComplete
+                if (wasConnected) disconnect()
+                when {
+                    everOpened && !wasConnected -> settle("ok")
+                    wasConnected && gotSetup -> settle("closed")
+                    wasConnected -> settle("retry:setup:Live handshake failed ($lastCloseInfo)")
+                    else -> settle("retry:error: $lastCloseInfo")
+                }
             }
-            return "closed"
+        }
+        return try {
+            val ws = wsClient.newWebSocket(request, listener)
+            // Wait for the handshake, then keep waiting until this session ends.
+            if (!opened.await(15, TimeUnit.SECONDS)) {
+                try {
+                    ws.cancel()
+                } catch (ignored: Exception) {
+                }
+                if (connected) disconnect()
+                return "retry:Live handshake failed (timeout)"
+            }
+            ended.await()
+            outcome.get()
         } catch (e: Exception) {
             disconnect()
             "retry:error: ${e.message ?: "disconnected"}"
@@ -388,14 +425,16 @@ class GeminiLiveClient(
         }
         screenJob?.cancel()
         screenJob = null
-        pingJob?.cancel()
-        pingJob = null
+        val ws = socket
+        socket = null
         try {
-            socket?.close()
+            ws?.close(1000, "bye")
         } catch (ignored: Exception) {
         }
-        socket = null
-        output = null
+        try {
+            ws?.cancel()
+        } catch (ignored: Exception) {
+        }
     }
 
     // Outbound media & text
@@ -752,7 +791,7 @@ class GeminiLiveClient(
                         .put("startOfSpeechSensitivity", VAD_START_SENSITIVITY)
                         .put("endOfSpeechSensitivity", VAD_END_SENSITIVITY)
                         .put("prefixPaddingMs", VAD_PREFIX_PADDING_MS)
-                        .put("silenceDurationMs", VAD_SILENCE_DURATION_MS)
+                        .put("silenceDurationMs", silenceDurationMs)
                 )
             )
         }
@@ -1252,162 +1291,11 @@ class GeminiLiveClient(
         }
     }
 
-    private fun readHttpHeaders(inp: InputStream): String {
-        val buf = ByteArrayOutputStream()
-        var state = 0
-        while (true) {
-            val b = inp.read()
-            if (b == -1) break
-            buf.write(b)
-            state = when {
-                b == '\r'.code && (state == 0 || state == 2) -> state + 1
-                b == '\n'.code && (state == 1 || state == 3) -> state + 1
-                else -> 0
-            }
-            if (state == 4) break
-        }
-        return buf.toString("UTF-8")
-    }
-
-    private fun readLoop(inp: InputStream) {
-        var fragOpcode = -1
-        var frag = ByteArrayOutputStream()
-        while (connected) {
-            val b0 = inp.read()
-            val b1 = inp.read()
-            if (b0 == -1 || b1 == -1) break
-            val fin = (b0 and 0x80) != 0
-            val opcode = b0 and 0x0F
-            var len = (b1 and 0x7F).toLong()
-            if (len == 126L) {
-                val h1 = inp.read()
-                val h2 = inp.read()
-                if (h1 == -1 || h2 == -1) break
-                len = (((h1 and 0xFF) shl 8) or (h2 and 0xFF)).toLong()
-            } else if (len == 127L) {
-                len = 0L
-                var eof = false
-                repeat(8) {
-                    val b = inp.read()
-                    if (b == -1) {
-                        eof = true
-                    } else {
-                        len = (len shl 8) or (b and 0xFF).toLong()
-                    }
-                }
-                if (eof) break
-            }
-            if (len < 0L || len > MAX_WS_FRAME_BYTES) {
-                Log.d("MapleDecision", "GeminiLive frame too large or invalid: $len")
-                break
-            }
-            val payload = ByteArray(len.toInt())
-            var off = 0
-            while (off < payload.size) {
-                val r = inp.read(payload, off, payload.size - off)
-                if (r <= 0) break
-                off += r
-            }
-            if (off < payload.size) {
-                // Truncated frame: connection dropped mid-frame.
-                Log.d("MapleDecision", "GeminiLive truncated frame off=$off len=${payload.size}")
-                break
-            }
-            when (opcode) {
-                0x8 -> {
-                    val code = if (payload.size >= 2) {
-                        ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
-                    } else -1
-                    val reason = if (off > 2) String(payload, 2, off - 2, Charsets.UTF_8) else ""
-                    lastCloseInfo = if (code > 0) "close $code: $reason" else reason
-                    Log.d("MapleDecision", "GeminiLive closed model=$activeModelId setupComplete=$setupComplete $lastCloseInfo")
-                    break
-                }
-                0x9 -> sendControlFrame(0xA, payload)
-                0xA -> Unit
-                0x1, 0x2 -> {
-                    if (fin) {
-                        handleServerMessage(String(payload, 0, off, Charsets.UTF_8))
-                    } else {
-                        fragOpcode = opcode
-                        frag = ByteArrayOutputStream()
-                        frag.write(payload, 0, off)
-                    }
-                }
-                0x0 -> {
-                    if (fragOpcode != -1) {
-                        frag.write(payload, 0, off)
-                        if (fin) {
-                            val full = frag.toByteArray()
-                            fragOpcode = -1
-                            handleServerMessage(String(full, 0, full.size, Charsets.UTF_8))
-                        }
-                    }
-                }
-            }
-        }
-        pingJob?.cancel()
-        pingJob = null
-    }
-
-    private fun startPingLoop() {
-        pingJob?.cancel()
-        pingJob = scope.launch {
-            while (connected) {
-                delay(20000L)
-                if (!connected) break
-                sendControlFrame(0x9, ByteArray(0))
-            }
-        }
-    }
-
-    private fun sendControlFrame(opcode: Int, payload: ByteArray) {
-        val out = output ?: return
-        val mask = ByteArray(4)
-        random.nextBytes(mask)
-        val frame = ByteArray(2 + 4 + payload.size)
-        frame[0] = (0x80 or (opcode and 0x0F)).toByte()
-        frame[1] = (0x80 or (payload.size and 0x7F)).toByte()
-        for (i in 0 until 4) frame[2 + i] = mask[i]
-        for (i in payload.indices) frame[6 + i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
-        synchronized(writeLock) {
-            try {
-                out.write(frame)
-                out.flush()
-            } catch (ignored: Exception) {
-                disconnect()
-            }
-        }
-    }
-
     private fun sendTextFrame(text: String) {
-        val out = output ?: return
-        val data = text.toByteArray(Charsets.UTF_8)
-        val mask = ByteArray(4).also { random.nextBytes(it) }
-        val frame = ByteArrayOutputStream()
-        frame.write(0x81)
-        when {
-            data.size <= 125 -> frame.write(0x80 or data.size)
-            data.size <= 65535 -> {
-                frame.write(0x80 or 126)
-                frame.write((data.size shr 8) and 0xFF)
-                frame.write(data.size and 0xFF)
-            }
-            else -> {
-                frame.write(0x80 or 127)
-                val l = data.size.toLong()
-                for (shift in 56 downTo 0 step 8) frame.write(((l shr shift) and 0xFF).toInt())
-            }
-        }
-        frame.write(mask)
-        for (i in data.indices) frame.write(data[i].toInt() xor mask[i % 4].toInt())
-        synchronized(writeLock) {
-            try {
-                out.write(frame.toByteArray())
-                out.flush()
-            } catch (ignored: Exception) {
-                disconnect()
-            }
+        val ws = socket ?: return
+        try {
+            ws.send(text)
+        } catch (ignored: Exception) {
         }
     }
 }
