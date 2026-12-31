@@ -173,6 +173,10 @@ object ConversationManager {
         } else if (MapleHudModeStore.active(context) == MapleHudMode.STEALTH) {
             MapleHudModeStore.setActive(context, MapleHudMode.STANDARD)
         }
+        try {
+            ActionHistoryStore.log(context, "Mode", if (enabled) "Stealth ON" else "Stealth OFF")
+        } catch (ignored: Exception) {
+        }
     }
 
     fun extractTrainedWakeWord(spoken: String): String? {

@@ -188,6 +188,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showUiAgentDialog by mutableStateOf(false)
     private var showApiDialog by mutableStateOf(false)
     private var showSafetyDialog by mutableStateOf(false)
+    private var showPrivacyRulesDialog by mutableStateOf(false)
+    private var showActionHistoryDialog by mutableStateOf(false)
+    private var showChecklistDialog by mutableStateOf(false)
     private var showWakeDialog by mutableStateOf(false)
     private var showAppsDialog by mutableStateOf(false)
     private var showMemoryDialog by mutableStateOf(false)
@@ -734,6 +737,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 showAppsDialog = true
                             },
                             onOpenSafety = { showControlsSheet = false; showSafetyDialog = true },
+                            onOpenPrivacyRules = {
+                                installedAppsList = AppIntents.listInstalledApps(this@MainActivity)
+                                showControlsSheet = false
+                                showPrivacyRulesDialog = true
+                            },
+                            onOpenActionHistory = { showControlsSheet = false; showActionHistoryDialog = true },
+                            onOpenChecklist = { showControlsSheet = false; showChecklistDialog = true },
                             onOpenAccessibility = {
                                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                             },
@@ -843,6 +853,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     if (showUiAgentDialog) UiAgentDialog { showUiAgentDialog = false }
                     if (showApiDialog) ApiSettingsDialog { showApiDialog = false }
                     if (showSafetyDialog) SafetyKeywordsDialog { showSafetyDialog = false }
+                    if (showPrivacyRulesDialog) {
+                        AppPrivacyRulesDialog(installedAppsList) { showPrivacyRulesDialog = false }
+                    }
+                    if (showActionHistoryDialog) {
+                        ActionHistoryDialog { showActionHistoryDialog = false }
+                    }
+                    if (showChecklistDialog) {
+                        InspectionChecklistDialog { showChecklistDialog = false }
+                    }
                     if (showWakeDialog) {
                         WakeWordDialog(
                             currentWord = currentWakeWord,
@@ -2224,6 +2243,9 @@ private fun ControlsDialog(
     onOpenMemory: () -> Unit,
     onOpenApps: () -> Unit,
     onOpenSafety: () -> Unit,
+    onOpenPrivacyRules: () -> Unit,
+    onOpenActionHistory: () -> Unit,
+    onOpenChecklist: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenBattery: () -> Unit,
@@ -2292,6 +2314,15 @@ private fun ControlsDialog(
                 OutlinedButton(onClick = onOpenSafety, modifier = Modifier.fillMaxWidth()) {
                     Text("Protected Action Keywords")
                 }
+                OutlinedButton(onClick = onOpenPrivacyRules, modifier = Modifier.fillMaxWidth()) {
+                    Text("Per-App Privacy Rules")
+                }
+                OutlinedButton(onClick = onOpenActionHistory, modifier = Modifier.fillMaxWidth()) {
+                    Text("Action History & Undo")
+                }
+                OutlinedButton(onClick = onOpenChecklist, modifier = Modifier.fillMaxWidth()) {
+                    Text("Inspection Checklist")
+                }
                 OutlinedButton(onClick = onOpenAccessibility, modifier = Modifier.fillMaxWidth()) {
                     Text("Accessibility Screen Control")
                 }
@@ -2303,6 +2334,174 @@ private fun ControlsDialog(
                 }
                 TextButton(onClick = onClearChat, modifier = Modifier.fillMaxWidth()) {
                     Text("Clear Chat History")
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
+@Composable
+private fun AppPrivacyRulesDialog(
+    apps: List<Pair<String, String>>,
+    onDismiss: () -> Unit
+) {
+    val ctx = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var rules by remember { mutableStateOf(AppPrivacyRules.getAll(ctx)) }
+    val filtered = remember(query, apps) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) apps.take(80)
+        else apps.filter { it.first.lowercase().contains(q) || it.second.lowercase().contains(q) }.take(80)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Per-App Privacy Rules") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Tap a rule to change it. ALLOW = normal rules. ASK = confirm every action. NEVER = block screenshots and actions.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search app") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Column(
+                    modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    filtered.forEach { (label, pkg) ->
+                        val rule = rules[pkg] ?: AppPrivacyRules.RULE_ALLOW
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(label, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    pkg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(onClick = {
+                                val next = when (rule) {
+                                    AppPrivacyRules.RULE_ALLOW -> AppPrivacyRules.RULE_ASK
+                                    AppPrivacyRules.RULE_ASK -> AppPrivacyRules.RULE_NEVER
+                                    else -> AppPrivacyRules.RULE_ALLOW
+                                }
+                                AppPrivacyRules.setRule(ctx, pkg, next)
+                                rules = AppPrivacyRules.getAll(ctx)
+                            }) { Text(rule) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
+@Composable
+private fun ActionHistoryDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var entries by remember { mutableStateOf(ActionHistoryStore.search(ctx, "")) }
+    var notice by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Action History & Undo") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = {
+                        query = it
+                        entries = ActionHistoryStore.search(ctx, it)
+                    },
+                    label = { Text("Search history") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (notice.isNotBlank()) {
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+                Column(
+                    modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (entries.isEmpty()) {
+                        Text("No actions yet.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    entries.forEach { entry ->
+                        Text(ActionHistoryStore.formatLine(entry), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        notice = UndoStack.undoLast(ctx) ?: "Nothing to undo."
+                        entries = ActionHistoryStore.search(ctx, query)
+                    }) { Text("Undo last") }
+                    OutlinedButton(onClick = {
+                        ActionHistoryStore.clear(ctx)
+                        entries = emptyList()
+                        notice = "History cleared."
+                    }) { Text("Clear") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
+@Composable
+private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var items by remember { mutableStateOf(InspectionChecklist.items(ctx)) }
+    var notice by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Inspection Checklist") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Say: item 3, loose guardrail near stairs, high risk. Snap a photo after to attach it. Say: finish checklist, to make the PDF.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (notice.isNotBlank()) {
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+                Column(
+                    modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (items.isEmpty()) {
+                        Text("No checklist items yet.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    items.forEach { item ->
+                        val photo = if (item.photoPath.isNullOrBlank()) "" else " (photo)"
+                        Text(
+                            "${item.index}. [${item.severity}] ${item.finding}$photo",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        val (_, msg) = InspectionChecklist.exportPdf(ctx)
+                        notice = msg
+                        items = InspectionChecklist.items(ctx)
+                    }) { Text("Make PDF") }
+                    OutlinedButton(onClick = {
+                        InspectionChecklist.clear(ctx)
+                        items = emptyList()
+                        notice = "Checklist cleared."
+                    }) { Text("Clear") }
                 }
             }
         },

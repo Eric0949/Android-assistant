@@ -1087,6 +1087,9 @@ class FloatingAssistantService : Service() {
     private var hudOverlayView: UltronTopHudView? = null
     private var hudLayoutParams: WindowManager.LayoutParams? = null
     private var liveCardView: View? = null
+    private var draftCardView: View? = null
+    private var draftCardBody: TextView? = null
+    private var draftCardLabel: TextView? = null
     private var liveCardParams: WindowManager.LayoutParams? = null
     private var liveCardTitle: TextView? = null
     private var liveCardBody: TextView? = null
@@ -1276,6 +1279,11 @@ class FloatingAssistantService : Service() {
                     showLiveCard(text)
                     if (!AIAvatar.silentMode) AIAvatar.speak(text, this@FloatingAssistantService)
                 }
+            }
+        }
+        ToolExecutor.draftPreviewListener = { draft ->
+            mainHandler.post {
+                if (draft == null) hideDraftPreviewCard() else showDraftPreviewCard(draft)
             }
         }
         setupHeadsetMediaSession()
@@ -1601,6 +1609,14 @@ class FloatingAssistantService : Service() {
         liveCardParams = null
         liveCardTitle = null
         liveCardBody = null
+        ToolExecutor.draftPreviewListener = null
+        try {
+            draftCardView?.let { windowManager.removeView(it) }
+        } catch (ignored: Exception) {
+        }
+        draftCardView = null
+        draftCardBody = null
+        draftCardLabel = null
         unregisterBriefingReceivers()
         CameraVisionActivity.resultListener = null
         bubbleTapRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -3194,6 +3210,8 @@ class FloatingAssistantService : Service() {
                         reply = res.reply,
                         photoBytes = jpegBytes
                     )
+                    // Attach the next field snap to the open checklist item.
+                    InspectionChecklist.attachPhoto(this@FloatingAssistantService, jpegBytes)
                 } catch (ignored: Exception) {
                 }
             }
@@ -4024,6 +4042,191 @@ class FloatingAssistantService : Service() {
         liveCardParams = params
         liveCardTitle = title
         liveCardBody = body
+        return outer
+    }
+
+    // --- Draft preview card: show the message and quick tone chips before sending ---
+
+    private fun showDraftPreviewCard(draft: String) {
+        if (draft.isBlank() || isDestroying || isStandby || isSleeping) return
+        if (liveClient?.isStealthTurn() == true) {
+            hideDraftPreviewCard()
+            return
+        }
+        if (MaplePersonaStore.getActiveModeBehavior().hideMessagePreviews) {
+            hideDraftPreviewCard()
+            return
+        }
+        val card = ensureDraftCardView() ?: return
+        draftCardLabel?.text = "SEND THIS MESSAGE?"
+        draftCardBody?.text = draft
+        card.animate().cancel()
+        if (card.visibility != View.VISIBLE) {
+            card.alpha = 0f
+            card.visibility = View.VISIBLE
+        }
+        card.animate().alpha(1f).setDuration(180L).start()
+    }
+
+    private fun hideDraftPreviewCard() {
+        val card = draftCardView ?: return
+        card.animate().cancel()
+        card.visibility = View.GONE
+    }
+
+    private fun sendDraftFromCard() {
+        val draft = ToolExecutor.pendingChatDraft ?: return
+        hideDraftPreviewCard()
+        val svc = AssistantAccessibilityService.instance
+        if (svc == null || !ToolExecutor.pendingDraftMatchesForeground(svc)) {
+            ToolExecutor.clearPendingChatDraft()
+            showLiveCard("The draft was for another screen. I did not send it.")
+            return
+        }
+        serviceScope.launch {
+            ToolExecutor.clearPendingChatDraft()
+            val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart(draft) }
+            if (sent) {
+                ActionSafetyGate.markMessageSent()
+                mainHandler.post { showLiveCard("Sent reply.") }
+            } else {
+                mainHandler.post { showLiveCard("The message did not go out. Tap Send manually.") }
+            }
+        }
+    }
+
+    private fun applyDraftTone(mode: String) {
+        val current = ToolExecutor.pendingChatDraft ?: return
+        val changed = when (mode) {
+            "shorter" -> DraftPreviewHelper.shorter(current)
+            "polite" -> DraftPreviewHelper.morePolite(current)
+            "taglish" -> DraftPreviewHelper.taglish(current)
+            else -> current
+        }
+        if (changed.isBlank() || changed == current) return
+        ToolExecutor.updatePendingDraftText(changed)
+        val svc = AssistantAccessibilityService.instance ?: return
+        serviceScope.launch {
+            withContext(Dispatchers.Main) {
+                try {
+                    svc.focusChatInputBox()
+                    svc.typeTextFluidly(changed)
+                } catch (ignored: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun ensureDraftCardView(): View? {
+        draftCardView?.let { return it }
+        val svc = this@FloatingAssistantService
+        val outer = FrameLayout(svc).apply {
+            setPadding(dpToPx(14f), 0, dpToPx(14f), 0)
+            visibility = View.GONE
+            alpha = 0f
+        }
+        val container = LinearLayout(svc).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(18f), dpToPx(14f), dpToPx(18f), dpToPx(14f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPx(26f).toFloat()
+                setColor(Color.parseColor("#F21C1C1E"))
+                setStroke(dpToPx(1f), Color.parseColor("#44FFFFFF"))
+            }
+            elevation = dpToPx(12f).toFloat()
+        }
+        val label = TextView(svc).apply {
+            text = "SEND THIS MESSAGE?"
+            setTextColor(Color.parseColor("#98989F"))
+            textSize = 11f
+            letterSpacing = 0.12f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        val body = TextView(svc).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setLineSpacing(0f, 1.15f)
+            maxLines = 6
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        fun chip(text: String, onClick: () -> Unit): TextView = TextView(svc).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setPadding(dpToPx(12f), dpToPx(7f), dpToPx(12f), dpToPx(7f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPx(16f).toFloat()
+                setColor(Color.parseColor("#2C2C2E"))
+                setStroke(dpToPx(1f), Color.parseColor("#55FFFFFF"))
+            }
+            setOnClickListener { onClick() }
+        }
+        val chipRow = LinearLayout(svc).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dpToPx(10f), 0, 0)
+        }
+        chipRow.addView(chip("Send") { sendDraftFromCard() })
+        chipRow.addView(chip("Shorter") { applyDraftTone("shorter") })
+        chipRow.addView(chip("Polite") { applyDraftTone("polite") })
+        chipRow.addView(chip("Taglish") { applyDraftTone("taglish") })
+        chipRow.addView(chip("Cancel") {
+            ToolExecutor.clearPendingChatDraft()
+            hideDraftPreviewCard()
+        })
+        val chipScroll = android.widget.HorizontalScrollView(svc).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipRow)
+        }
+        container.addView(label)
+        container.addView(
+            body,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpToPx(6f) }
+        )
+        container.addView(
+            chipScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        outer.addView(
+            container,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dpToPx(118f)
+        }
+        try {
+            windowManager.addView(outer, params)
+        } catch (ignored: Exception) {
+            return null
+        }
+        draftCardView = outer
+        draftCardLabel = label
+        draftCardBody = body
         return outer
     }
 

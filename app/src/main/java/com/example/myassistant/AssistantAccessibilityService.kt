@@ -687,7 +687,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         }
         // Never capture a banking, e-wallet, or password screen.
         val fgPkg = lastForegroundPackage.ifEmpty { currentForegroundPackage() }
-        if (FastDecisionRouter.shouldSuppressScreenShare(fgPkg)) {
+        if (FastDecisionRouter.shouldSuppressScreenShare(fgPkg, this)) {
             Log.d("MapleScreenRead", "screenshot blocked for protected app: $fgPkg")
             onResult(null)
             return

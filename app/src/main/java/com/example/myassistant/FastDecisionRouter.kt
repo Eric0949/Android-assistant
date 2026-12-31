@@ -59,7 +59,9 @@ object FastDecisionRouter {
         "close app", "close this app", "exit app", "isara", "recall ", "forget ",
         "save note", "my notes", "what do you remember", "scan this link",
         "is this a scam", "check this link", "safety report", "export report",
-        "daily report", "anong oras", "anong araw"
+        "daily report", "anong oras", "anong araw",
+        "item ", "checklist", "finish inspection", "finish checklist",
+        "add checklist", "clear checklist", "export checklist"
     )
 
     private val OFFLINE_EXACT = setOf(
@@ -119,8 +121,10 @@ object FastDecisionRouter {
         return clean.length >= minLength
     }
 
-    fun shouldSuppressScreenShare(foregroundPackage: String?): Boolean =
-        ActionSafetyGate.isBlockedApp(foregroundPackage)
+    fun shouldSuppressScreenShare(foregroundPackage: String?, context: Context? = null): Boolean {
+        if (ActionSafetyGate.isBlockedApp(foregroundPackage)) return true
+        return context != null && AppPrivacyRules.isScreenshotBlocked(context, foregroundPackage)
+    }
 
     private fun isOfflineCommand(clean: String): Boolean {
         if (clean in OFFLINE_EXACT) return true

@@ -22,11 +22,25 @@ object ToolExecutor {
     @Volatile
     var pendingChatDraftWindowId: Int = -1
 
+    // Called with the draft text when a preview card should show, or null to hide it.
+    @Volatile
+    var draftPreviewListener: ((String?) -> Unit)? = null
+
     fun clearPendingChatDraft() {
         pendingChatDraft = null
         pendingChatDraftAtMs = 0L
         pendingChatDraftPackage = ""
         pendingChatDraftWindowId = -1
+        draftPreviewListener?.invoke(null)
+    }
+
+    // Replaces the draft text after a tone change, keeping the same target screen.
+    fun updatePendingDraftText(newText: String) {
+        val clean = newText.trim()
+        if (clean.isEmpty() || pendingChatDraft == null) return
+        pendingChatDraft = clean
+        pendingChatDraftAtMs = System.currentTimeMillis()
+        draftPreviewListener?.invoke(clean)
     }
 
     private fun rememberPendingDraft(svc: AssistantAccessibilityService, replyText: String, nowMs: Long) {
@@ -39,6 +53,7 @@ object ToolExecutor {
         } catch (ignored: Exception) {
             -1
         }
+        draftPreviewListener?.invoke(replyText)
     }
 
     // The saved draft can only be sent on the same app screen where it was typed.
@@ -82,6 +97,10 @@ object ToolExecutor {
             CommandCancel.endTool()
         }
         val dur = System.currentTimeMillis() - start
+        try {
+            ActionHistoryStore.log(context, "Tool: $name", "${argsJson.take(120)} -> ${result.take(160)}")
+        } catch (ignored: Exception) {
+        }
         Log.d("MapleTiming", "executeTool $name done in ${dur}ms result=${result.take(300)}")
         Log.d("MapleDecision", "decision: tool=$name args=${argsJson.take(300)} -> ${result.take(300)}")
         synchronized(recentDecisions) {

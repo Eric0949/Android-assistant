@@ -18,7 +18,15 @@ object LocalCommandEngine {
             lower == "undo last action" || lower == "revert" || lower == "wait revert" ||
             lower == "wait, revert"
         ) {
-            return UndoStack.undoLast(context) ?: "Nothing to undo."
+            val msg = UndoStack.undoLast(context) ?: "Nothing to undo."
+            ActionHistoryStore.log(context, "Undo", msg)
+            return msg
+        }
+
+        // Voice-to-inspection checklist commands.
+        InspectionChecklist.handleCommand(context, q)?.let { reply ->
+            ActionHistoryStore.log(context, "Inspection checklist", reply.take(120))
+            return reply
         }
 
         // Volume percent command (records old value for Undo).
@@ -31,6 +39,7 @@ object LocalCommandEngine {
                 val target = (max * pct + 50) / 100
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, target.coerceIn(0, max), 0)
                 UndoStack.push(context, UndoStack.Kind.VOLUME, oldPct.toString(), "volume to $oldPct%")
+                ActionHistoryStore.log(context, "Volume", "set to $pct%")
                 return "Volume set to $pct percent."
             }
         }
@@ -59,6 +68,7 @@ object LocalCommandEngine {
                     if (flashOn) "off" else "on",
                     if (flashOn) "flashlight on" else "flashlight off"
                 )
+                ActionHistoryStore.log(context, "Flashlight", if (flashOn) "on" else "off")
                 if (flashOn) "Flashlight is on." else "Flashlight is off."
             } catch (e: Exception) {
                 "Flashlight needs camera permission. Open Maple once to grant it."
@@ -82,7 +92,9 @@ object LocalCommandEngine {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         context.startActivity(intent)
-                        "Alarm set for $hour:${if (minute < 10) "0$minute" else minute.toString()}."
+                        val timeText = "$hour:${if (minute < 10) "0$minute" else minute.toString()}"
+                        ActionHistoryStore.log(context, "Alarm", "set for $timeText")
+                        "Alarm set for $timeText."
                     } catch (e: Exception) {
                         "Could not set the alarm."
                     }
@@ -98,6 +110,7 @@ object LocalCommandEngine {
                 val seconds = if (isMin) amount * 60 else amount
                 val id = ReflexTimer.setTimer(context, seconds, "$amount $unit")
                 UndoStack.push(context, UndoStack.Kind.TIMER, id, "timer $amount $unit")
+                ActionHistoryStore.log(context, "Timer", "set for $amount $unit")
                 return "Timer set for $amount ${if (amount == 1) unit else unit + "s"}."
             }
 
@@ -188,6 +201,7 @@ object LocalCommandEngine {
                 if (item != null) {
                     UndoStack.push(context, UndoStack.Kind.NOTE, "${item.id}|$fact", "saved note")
                 }
+                ActionHistoryStore.log(context, "Memory", "saved note: ${fact.take(120)}")
                 return "Got it, I'll remember that."
             }
         }

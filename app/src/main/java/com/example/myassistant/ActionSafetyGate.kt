@@ -154,6 +154,16 @@ object ActionSafetyGate {
             )
         }
 
+        val appRule = AppPrivacyRules.getRule(context, targetPackage)
+        if (appRule == AppPrivacyRules.RULE_NEVER) {
+            return GateDecision(
+                level = RiskLevel.HARD_CONFIRM,
+                requiresPrompt = true,
+                reason = "This app is set to Never screenshot in your privacy rules.",
+                summary = summary
+            )
+        }
+
         firstMatch(lower, HARD_KEYWORDS)?.let { hit ->
             return GateDecision(
                 level = RiskLevel.HARD_CONFIRM,
@@ -174,7 +184,8 @@ object ActionSafetyGate {
             }
             return GateDecision(
                 level = RiskLevel.CONFIRM,
-                requiresPrompt = isOptionalConfirmEnabled(context),
+                requiresPrompt = isOptionalConfirmEnabled(context) ||
+                    appRule == AppPrivacyRules.RULE_ASK,
                 reason = "This action affects other people or closes an app (\"$hit\").",
                 summary = summary
             )
@@ -182,8 +193,12 @@ object ActionSafetyGate {
 
         return GateDecision(
             level = RiskLevel.SAFE,
-            requiresPrompt = false,
-            reason = "Read-only or device-only action.",
+            requiresPrompt = appRule == AppPrivacyRules.RULE_ASK,
+            reason = if (appRule == AppPrivacyRules.RULE_ASK) {
+                "Your privacy rule asks before actions in this app."
+            } else {
+                "Read-only or device-only action."
+            },
             summary = summary
         )
     }
