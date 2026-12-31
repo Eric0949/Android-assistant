@@ -1,5 +1,6 @@
 package com.example.myassistant
 
+import android.annotation.SuppressLint
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -249,6 +250,7 @@ object NearbyPlacesManager {
         return fine || coarse
     }
 
+    @SuppressLint("MissingPermission")
     private suspend fun deviceLocation(context: Context): Pair<Double, Double>? {
         if (!hasLocationPermission(context)) return null
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
@@ -281,6 +283,7 @@ object NearbyPlacesManager {
         return chosen.latitude to chosen.longitude
     }
 
+    @SuppressLint("MissingPermission")
     private suspend fun currentFix(lm: LocationManager, providers: List<String>): Location? {
         if (providers.isEmpty()) return null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
