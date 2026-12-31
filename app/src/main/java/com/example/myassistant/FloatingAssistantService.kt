@@ -69,6 +69,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -283,6 +284,9 @@ class FloatingAssistantService : Service() {
 
         fun setAudioLevel(level: Float) {
             liveAudioLevel = level.coerceIn(0f, 1f)
+            if (liveAudioLevel > 0.02f || mode == HudMode.RESPONDING || mode == HudMode.THINKING) {
+                postInvalidateOnAnimation()
+            }
         }
 
         // Reload wave settings after a voice command or side-channel intent.
@@ -518,6 +522,10 @@ class FloatingAssistantService : Service() {
             canvas.drawCircle(cx, cy, radius * 0.62f, coreGlowPaint)
         }
 
+        private fun shouldAnimateNextFrame(responding: Boolean, thinking: Boolean): Boolean =
+            responding || thinking || liveAudioLevel > 0.02f || smoothedAudioLevel > 0.02f ||
+                EmotionalResonance.isAmberPulsing()
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (mode == HudMode.HIDDEN) return
@@ -565,7 +573,7 @@ class FloatingAssistantService : Service() {
                     thinking -> 0.11f
                     else -> 0.07f
                 }
-                postInvalidateOnAnimation()
+                if (shouldAnimateNextFrame(responding, thinking)) postInvalidateOnAnimation()
                 return
             }
             // Full-screen Live HUD: backdrop, mode wave, optional avatar, and status label.
@@ -622,7 +630,7 @@ class FloatingAssistantService : Service() {
                 thinking -> 0.10f
                 else -> 0.06f
             }
-            postInvalidateOnAnimation()
+            if (shouldAnimateNextFrame(responding, thinking)) postInvalidateOnAnimation()
         }
 
         private fun drawGhostBadge(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
@@ -884,7 +892,7 @@ class FloatingAssistantService : Service() {
                     thinking -> 0.11f
                     else -> 0.07f
                 }
-                postInvalidateOnAnimation()
+                if (shouldAnimateNextFrame(responding, thinking)) postInvalidateOnAnimation()
                 return
             }
 
@@ -928,7 +936,7 @@ class FloatingAssistantService : Service() {
                     thinking -> 0.10f
                     else -> 0.06f
                 }
-                postInvalidateOnAnimation()
+                if (shouldAnimateNextFrame(responding, thinking)) postInvalidateOnAnimation()
                 return
             }
 
@@ -1071,7 +1079,7 @@ class FloatingAssistantService : Service() {
             pitch = 0.24f + Math.sin((yaw * 0.55f).toDouble()).toFloat() * 0.14f
             ringAngle = (ringAngle + if (responding) 2.2f else 0.95f) % 360f
             pulsePhase += if (responding) 0.15f else 0.06f
-            postInvalidateOnAnimation()
+            if (shouldAnimateNextFrame(responding, thinking)) postInvalidateOnAnimation()
         }
     }
 
@@ -1179,7 +1187,7 @@ class FloatingAssistantService : Service() {
                     refreshGhostPrediction()
                 }
             }
-            mainHandler.postDelayed(this, 350L)
+            mainHandler.postDelayed(this, 900L)
         }
     }
 
@@ -1342,7 +1350,7 @@ class FloatingAssistantService : Service() {
                 ).show()
             }
             ACTION_ANALYZE_PHOTO -> {
-                if (isSleeping) return START_NOT_STICKY
+                if (isSleeping) return START_STICKY
                 val rawQuestion = VoiceGlossary.apply(
                     this,
                     intent.getStringExtra(EXTRA_PHOTO_QUESTION).orEmpty().trim()
@@ -1397,14 +1405,14 @@ class FloatingAssistantService : Service() {
                 return START_STICKY
             }
             ACTION_EXPORT_SAFETY_REPORT -> {
-                if (MaplePower.isStopped(this)) return START_NOT_STICKY
+                if (MaplePower.isStopped(this)) return START_STICKY
                 val dateKey = intent.getStringExtra(EXTRA_DATE_KEY).orEmpty().trim()
                     .ifBlank { SafetyReportManager.todayKey() }
                 handleSafetyReportCommand(dateKey)
                 return START_STICKY
             }
             ACTION_SCAN_TEXT -> {
-                if (MaplePower.isStopped(this)) return START_NOT_STICKY
+                if (MaplePower.isStopped(this)) return START_STICKY
                 handleScamScanCommand(intent.getStringExtra(EXTRA_SCAN_TEXT).orEmpty())
                 return START_STICKY
             }
@@ -1455,13 +1463,13 @@ class FloatingAssistantService : Service() {
                 return START_STICKY
             }
             ACTION_INCOMING_MESSAGE -> {
-                if (MaplePower.isStopped(this)) return START_NOT_STICKY
+                if (MaplePower.isStopped(this)) return START_STICKY
                 val sender = intent.getStringExtra(EXTRA_SENDER).orEmpty().trim()
                 val msg = intent.getStringExtra(EXTRA_MESSAGE).orEmpty().trim()
                 val appName = intent.getStringExtra(EXTRA_APP_NAME).orEmpty().trim().ifEmpty { "Messenger" }
-                if (sender.isBlank() || msg.isBlank()) return START_NOT_STICKY
+                if (sender.isBlank() || msg.isBlank()) return START_STICKY
                 // OTP / promo spam filter runs before any mode speaks or hides a message.
-                if (ContextBriefingManager.isOtpOrPromo(sender, msg)) return START_NOT_STICKY
+                if (ContextBriefingManager.isOtpOrPromo(sender, msg)) return START_STICKY
                 val mode = currentLookMode()
                 // Scam Shield warning from the notification listener. No link is ever opened.
                 val scamLevel = intent.getStringExtra(EXTRA_SCAM_LEVEL).orEmpty()
@@ -1498,7 +1506,7 @@ class FloatingAssistantService : Service() {
                     if (vip && liveSessionActive) {
                         liveClient?.sendClientText("VIP $appName message from $sender: $msg. Announce it quietly in one short sentence.")
                     }
-                    return START_NOT_STICKY
+                    return START_STICKY
                 }
                 if (mode == MapleHudMode.STEALTH) {
                     ContextBriefingManager.cacheMessage(this, appName, sender, msg)
@@ -1513,15 +1521,15 @@ class FloatingAssistantService : Service() {
                     if (vip && liveSessionActive) {
                         liveClient?.sendClientText("VIP $appName message from $sender: $msg. Announce it discreetly in one short sentence.")
                     }
-                    return START_NOT_STICKY
+                    return START_STICKY
                 }
-                if (isSleeping || isStandby) return START_NOT_STICKY
-                if (!LlmClient.isOnline(this)) return START_NOT_STICKY
+                if (isSleeping || isStandby) return START_STICKY
+                if (!LlmClient.isOnline(this)) return START_STICKY
                 ContextBriefingManager.cacheMessage(this, appName, sender, msg)
                 if (mode == MapleHudMode.AUTOPILOT && !ContextBriefingManager.shouldAnnounceInAutopilot(this, sender)) {
                     // Non-VIP sender in Autopilot: keep it in the context cache only.
                     Toast.makeText(this, "Message saved", Toast.LENGTH_SHORT).show()
-                    return START_NOT_STICKY
+                    return START_STICKY
                 }
                 val autoReplyOn = StyleMemoryStore.isAutoReplyEnabled(this)
                 if (autoReplyOn) {
@@ -3804,28 +3812,43 @@ class FloatingAssistantService : Service() {
                         }
                         return@post
                     }
-                    // Pending chat draft: send it when the user confirms, drop it on cancel.
+                    // Pending chat draft: send it only on the same screen, after the
+                    // speaker check, when the user confirms. Drop it on cancel.
                     val pendingDraft = ToolExecutor.pendingChatDraft
                     if (pendingDraft != null) {
                         when (FastDecisionRouter.parseConfirmation(text)) {
                             FastDecisionRouter.YesNo.YES -> {
                                 val draft = ToolExecutor.pendingChatDraft
-                                ToolExecutor.clearPendingChatDraft()
+                                    ?: return@post
                                 val svc = AssistantAccessibilityService.instance
-                                if (svc != null) {
-                                    serviceScope.launch {
-                                        val sent = svc.tapSendButtonSmart(draft)
-                                        if (!sent) {
-                                            mainHandler.post {
-                                                if (!ConversationManager.isStealthModeOn(this@FloatingAssistantService)) {
-                                                    showLiveCard("The message did not go out. Tap Send manually.")
-                                                }
-                                            }
-                                        }
-                                    }
+                                val quiet = ConversationManager.isStealthModeOn(this@FloatingAssistantService)
+                                if (svc == null || !ToolExecutor.pendingDraftMatchesForeground(svc)) {
+                                    ToolExecutor.clearPendingChatDraft()
+                                    if (!quiet) showLiveCard("The draft was for another screen. I did not send it.")
+                                    maybeNudgeEmotion()
+                                    return@post
                                 }
-                                if (!ConversationManager.isStealthModeOn(this@FloatingAssistantService)) {
-                                    showLiveCard("Sent reply.")
+                                val pcm = synchronized(turnPcmLock) {
+                                    val bytes = turnPcm.toByteArray()
+                                    turnPcm.reset()
+                                    bytes
+                                }
+                                serviceScope.launch {
+                                    val voiceOk = if (VoiceProfileManager.isVoiceLockEnabled(this@FloatingAssistantService) && pcm.isNotEmpty()) {
+                                        VoiceProfileManager.verifyPcmSync(this@FloatingAssistantService, pcm, text).verified
+                                    } else true
+                                    if (!voiceOk) {
+                                        if (!quiet) mainHandler.post { showLiveCard("Voice check failed. The draft was not sent.") }
+                                        return@launch
+                                    }
+                                    ToolExecutor.clearPendingChatDraft()
+                                    val sent = withContext(Dispatchers.Main) { svc.tapSendButtonSmart(draft) }
+                                    if (sent) {
+                                        ActionSafetyGate.markMessageSent()
+                                        if (!quiet) mainHandler.post { showLiveCard("Sent reply.") }
+                                    } else if (!quiet) {
+                                        mainHandler.post { showLiveCard("The message did not go out. Tap Send manually.") }
+                                    }
                                 }
                                 maybeNudgeEmotion()
                                 return@post
@@ -4032,7 +4055,15 @@ class FloatingAssistantService : Service() {
         warmTimeoutTask = null
         playbackGeneration++
         playbackQueue.clear()
+        val outThread = playbackThread
         playbackThread = null
+        if (outThread != null && outThread !== Thread.currentThread()) {
+            outThread.interrupt()
+            try {
+                outThread.join(300L)
+            } catch (ignored: InterruptedException) {
+            }
+        }
         releaseAudioTrack()
         if (btScoRouted) routeBluetoothMic(false)
         releaseDuckFocus()
@@ -4048,6 +4079,15 @@ class FloatingAssistantService : Service() {
     }
 
     private fun initAudioTrack() {
+        val oldThread = playbackThread
+        if (oldThread != null && oldThread !== Thread.currentThread()) {
+            oldThread.interrupt()
+            try {
+                oldThread.join(300L)
+            } catch (ignored: InterruptedException) {
+            }
+        }
+        playbackThread = null
         releaseAudioTrack()
         val minBuf = AudioTrack.getMinBufferSize(
             SPK_RATE,
@@ -4224,7 +4264,7 @@ class FloatingAssistantService : Service() {
                         }
                     }
                     // Emotional Resonance: local acoustic cues (loudness + pitch proxy).
-                    EmotionalResonance.analyzeAudio(buf)
+                    EmotionalResonance.analyzeAudio(buf, read)
                     val canSend = !modelSpeaking && !client.isToolRunning() && client.isConnected() && isActive
                     if (canSend) {
                         client.sendPcm16kChunk(buf, read)

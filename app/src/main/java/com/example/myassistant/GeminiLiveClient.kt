@@ -38,12 +38,13 @@ class GeminiLiveClient(
         const val VAD_START_SENSITIVITY = "START_SENSITIVITY_HIGH"
         const val VAD_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
         const val VAD_PREFIX_PADDING_MS = 100
-        const val VAD_SILENCE_DURATION_MS = 300
+        const val VAD_SILENCE_DURATION_MS = 800
         const val FALLBACK_LIVE_MODEL = "models/gemini-4-live"
         const val PRODUCTION_LIVE_MODEL = "models/gemini-live-1"
         const val THINKING_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
         const val LEGACY_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         private const val THINKING_LEVEL = "LOW"
+        private const val MAX_WS_FRAME_BYTES = 16L * 1024L * 1024L
         private val API_HOST = "generativelanguage" + ".googleapis.com"
         private const val WS_PATH =
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -773,8 +774,8 @@ class GeminiLiveClient(
                 ?.optString("text")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { transcript ->
-                    if (Autopilot.handleGateSpeech(context, transcript, takeTurnPcm)) return
-                    if (handleCancelSpeech(transcript)) return
+                    if (Autopilot.handleGateSpeech(context, transcript, takeTurnPcm)) return@let
+                    if (handleCancelSpeech(transcript)) return@let
                     // Ignore extra speech while a tool is running, so a long search does not get cut off.
                     if (toolRunning) return@let
                     // In stealth mode the wake word can be split across transcript chunks.
@@ -1094,10 +1095,8 @@ class GeminiLiveClient(
 
     // Decides when the buffered speech starts with the wake word (or is a stealth toggle).
     private fun tryStealthTurnDecision(transcript: String) {
-        val hasPendingCalls = synchronized(turnLock) { pendingToolCalls.isNotEmpty() }
-        // Allow an empty transcript only when there are pending tool calls to
-        // execute; the model already validated the command in that case.
-        if (transcript.isEmpty() && !hasPendingCalls) return
+        // Never execute tool calls without a spoken transcript.
+        if (transcript.isEmpty()) return
         if (synchronized(turnLock) { turnDecided }) return
         val wake = ConversationManager.getWakeWord(context)
         if (ConversationManager.isStealthOffCommand(transcript, wake)) {
@@ -1122,8 +1121,7 @@ class GeminiLiveClient(
             ConversationManager.isStealthCommand(transcript, wake) ||
                 ConversationManager.isStealthOffCommand(transcript, wake)
         )
-        // Trust pending tool calls even without a transcript (model validated).
-        val wakeOk = transcript.isEmpty() || !stealthTurn || stealthAllowed ||
+        val wakeOk = !stealthTurn || stealthAllowed ||
             ConversationManager.hasLeadingWakeWord(transcript, wake)
         if (!wakeOk) {
             // The settled speech has no leading wake word. Drop it, so the next
@@ -1137,17 +1135,15 @@ class GeminiLiveClient(
         }
         // Wait for the command part before deciding; a bare wake word alone is
         // not a command and may be followed by more speech in the next turn.
-        val stripped = if (transcript.isEmpty()) null else ConversationManager.stripLeadingWakeWord(transcript, wake)
-        val hasCommand = transcript.isEmpty() || !stripped.isNullOrBlank()
-        if (!stealthAllowed && !hasCommand && transcript.isNotEmpty()) {
+        val stripped = ConversationManager.stripLeadingWakeWord(transcript, wake)
+        val hasCommand = !stripped.isNullOrBlank()
+        if (!stealthAllowed && !hasCommand) {
             synchronized(turnLock) { ownerCheckInFlight = false }
             return
         }
-        if (VoiceProfileManager.isVoiceLockEnabled(context) && transcript.isNotEmpty()) {
+        if (VoiceProfileManager.isVoiceLockEnabled(context)) {
             val pcm = takeTurnPcm()
             if (pcm.isEmpty()) {
-                // No captured audio for this turn: trust the wake-word path that
-                // already verified the speaker and do not drop the command.
                 finishTurnDecision(transcript, true, gen)
             } else {
                 val result = VoiceProfileManager.verifyPcmSync(context, pcm, transcript)
@@ -1184,10 +1180,19 @@ class GeminiLiveClient(
             try {
                 val responses = JSONArray()
                 for (i in 0 until calls.length()) {
-                    if (CommandCancel.isCancelled()) break
                     val c = calls.getJSONObject(i)
                     val id = c.optString("id")
-                    val name = c.getString("name")
+                    val name = c.optString("name")
+                    if (CommandCancel.isCancelled()) {
+                        // Reply for every call ID so the Live turn does not stall.
+                        responses.put(
+                            JSONObject()
+                                .put("id", id)
+                                .put("name", name)
+                                .put("response", JSONObject().put("result", "Cancelled by the user. The command was stopped."))
+                        )
+                        continue
+                    }
                     val args = c.optJSONObject("args")?.toString() ?: "{}"
                     val toolStart = System.currentTimeMillis()
                     Log.d("MapleDecision", "executing tool $name args=${args.take(300)}")
@@ -1247,10 +1252,26 @@ class GeminiLiveClient(
             val opcode = b0 and 0x0F
             var len = (b1 and 0x7F).toLong()
             if (len == 126L) {
-                len = (((inp.read() and 0xFF) shl 8) or (inp.read() and 0xFF)).toLong()
+                val h1 = inp.read()
+                val h2 = inp.read()
+                if (h1 == -1 || h2 == -1) break
+                len = (((h1 and 0xFF) shl 8) or (h2 and 0xFF)).toLong()
             } else if (len == 127L) {
                 len = 0L
-                repeat(8) { len = (len shl 8) or (inp.read() and 0xFF).toLong() }
+                var eof = false
+                repeat(8) {
+                    val b = inp.read()
+                    if (b == -1) {
+                        eof = true
+                    } else {
+                        len = (len shl 8) or (b and 0xFF).toLong()
+                    }
+                }
+                if (eof) break
+            }
+            if (len < 0L || len > MAX_WS_FRAME_BYTES) {
+                Log.d("MapleDecision", "GeminiLive frame too large or invalid: $len")
+                break
             }
             val payload = ByteArray(len.toInt())
             var off = 0

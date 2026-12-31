@@ -221,6 +221,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var enrolledPitchHz by mutableFloatStateOf(0f)
     private var voiceProfileNames by mutableStateOf(emptyList<String>())
 
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                capturePhotoLauncher.launch(null)
+            } else {
+                appendAssistantMessage("Camera permission is required to take a photo.")
+            }
+        }
+
     private val capturePhotoLauncher =
         registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp ->
             if (bmp != null) {
@@ -305,6 +314,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
         val perms = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CAMERA,
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
         )
@@ -568,7 +578,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                         text = { Text("Camera") },
                                         onClick = {
                                             showAttachMenu = false
-                                            capturePhotoLauncher.launch(null)
+                                            if (ContextCompat.checkSelfPermission(
+                                                    this@MainActivity,
+                                                    Manifest.permission.CAMERA
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                            ) {
+                                                capturePhotoLauncher.launch(null)
+                                            } else {
+                                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                            }
                                         }
                                     )
                                     DropdownMenuItem(
@@ -933,7 +951,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         return editVerbs.containsMatchIn(lower) && !analyzeVerbs.containsMatchIn(lower)
     }
 
-    private fun submitUserPrompt(rawText: String) {
+    private fun submitUserPrompt(rawText: String, skipSafetyGate: Boolean = false) {
         val text = rawText.trim()
         if (text.isEmpty() || isGenerating) return
         val wakeWord = ConversationManager.getWakeWord(this)
@@ -977,6 +995,47 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             if (!stealth) appendAssistantMessage("Opening Maple.")
             AppIntents.openMapleInterface(this)
             return
+        }
+        // Typed prompts go through the same hard-coded safety gate as voice.
+        if (!skipSafetyGate) {
+            val route = FastDecisionRouter.classifyRoute(
+                context = this,
+                rawPrompt = command,
+                hasPendingPhoto = PhotoAnalyzer.hasPendingPhoto(this),
+                isOnline = LlmClient.isOnline(this)
+            )
+            when (route) {
+                FastDecisionRouter.Route.EMERGENCY_STOP -> {
+                    ActionSafetyGate.triggerEmergencyStop()
+                    appendAssistantMessage("Stopped.", silent = stealth)
+                    return
+                }
+                FastDecisionRouter.Route.CONFIRM_YES -> {
+                    if (ActionSafetyGate.confirmPending()) return
+                }
+                FastDecisionRouter.Route.CONFIRM_NO -> {
+                    if (ActionSafetyGate.cancelPending()) {
+                        appendAssistantMessage("Cancelled.", silent = stealth)
+                        return
+                    }
+                }
+                else -> {
+                    val decision = ActionSafetyGate.assessAction(this, command)
+                    if (decision.requiresPrompt) {
+                        ActionSafetyGate.requestConfirmation(
+                            decision = decision,
+                            onConfirmed = {
+                                runOnUiThread { submitUserPrompt(command, skipSafetyGate = true) }
+                            }
+                        )
+                        appendAssistantMessage(
+                            ActionSafetyGate.getPendingPromptText(),
+                            silent = stealth
+                        )
+                        return
+                    }
+                }
+            }
         }
         ChatUiBridge.updateStatus("Executing command...")
         isGenerating = true
@@ -1267,6 +1326,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         WebAiBridge.registerHostActivity(null)
+        if (!FloatingAssistantService.isRunning) WebAiBridge.destroyWebViews()
         speechRecognizer?.destroy()
         speechRecognizer = null
         tts.shutdown()

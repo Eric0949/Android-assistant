@@ -50,23 +50,52 @@ object MediaTools {
     @Volatile
     private var audioPlayer: MediaPlayer? = null
 
-    fun playAudio(path: String) {
+    fun stopAudio() {
         Handler(Looper.getMainLooper()).post {
+            val p = audioPlayer
+            audioPlayer = null
             try {
-                audioPlayer?.release()
-                val p = MediaPlayer()
+                p?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                p?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun playAudio(path: String) {
+        stopAudio()
+        Handler(Looper.getMainLooper()).post {
+            var p: MediaPlayer? = null
+            try {
+                p = MediaPlayer()
                 p.setDataSource(path)
-                p.setOnCompletionListener {
+                p.setOnCompletionListener { mp ->
+                    if (audioPlayer === mp) audioPlayer = null
                     try {
-                        it.release()
+                        mp.release()
                     } catch (_: Exception) {
                     }
-                    if (audioPlayer === it) audioPlayer = null
+                }
+                p.setOnErrorListener { mp, _, _ ->
+                    if (audioPlayer === mp) audioPlayer = null
+                    try {
+                        mp.release()
+                    } catch (_: Exception) {
+                    }
+                    true
                 }
                 p.prepare()
                 p.start()
                 audioPlayer = p
             } catch (_: Exception) {
+                if (audioPlayer === p) audioPlayer = null
+                try {
+                    p?.release()
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -116,16 +145,23 @@ object MediaTools {
             val bufferSize = 1024 * 1024
             val buffer = java.nio.ByteBuffer.allocate(bufferSize)
             val info = MediaCodec.BufferInfo()
+            val pastEndTracks = HashSet<Int>()
             while (true) {
                 val trackIndex = extractor.sampleTrackIndex
                 if (trackIndex < 0) break
                 val sampleTime = extractor.sampleTime
-                if (sampleTime > endUs) break
+                if (sampleTime > endUs) {
+                    pastEndTracks.add(trackIndex)
+                    if (trackMap.keys.all { it in pastEndTracks }) break
+                    extractor.advance()
+                    continue
+                }
                 buffer.clear()
                 val size = extractor.readSampleData(buffer, 0)
                 if (size < 0) break
                 val outTrack = trackMap[trackIndex]
-                if (outTrack != null && sampleTime >= 0L) {
+                // Skip the pre-roll samples before the cut point so timestamps never repeat.
+                if (outTrack != null && sampleTime >= startUs) {
                     info.offset = 0
                     info.size = size
                     info.presentationTimeUs = (sampleTime - startUs).coerceAtLeast(0L)
@@ -392,13 +428,9 @@ object MediaTools {
         val discovered = findModels(key) { lower, methods ->
             lower.contains("lyria") && methods.contains("predict")
         }
-        if (discovered.isEmpty()) {
-            // Try known Lyria names anyway, in case the list call is limited.
-            val fallback = listOf("lyria-3-clip", "lyria-2-clip", "lyria-002")
-            val result = tryLyriaModels(context, key, prompt, kind, fallback)
-            if (result.first != null) return result
-        }
-        val candidates = (discovered + listOf("lyria-3-clip", "lyria-2-clip", "lyria-002")).distinct()
+        val fallback = listOf("lyria-3-clip", "lyria-2-clip", "lyria-002")
+        // Try known Lyria names only once when discovery returns nothing.
+        val candidates = if (discovered.isEmpty()) fallback else (discovered + fallback).distinct()
         val result = tryLyriaModels(context, key, prompt, kind, candidates)
         if (result.first != null) return result
         return null to "Music and sound generation is not available on this API key. Voiceover works. Details: ${result.second}"

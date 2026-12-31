@@ -27,7 +27,9 @@ object ScamShield {
             "work|rest|cam|monster|sbs|cfd|cyou|bond|lol|store|co)(?:\\.[a-z]{2})?(?:/[^\\s<>\"']*)?"
     )
 
-    private val RAW_IP_REGEX = Regex("\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?(?:/\\S*)?")
+    private val RAW_IP_REGEX = Regex(
+        "\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?::\\d+)?(?:/\\S*)?"
+    )
     private val PUNYCODE_REGEX = Regex("(?i)\\bxn--[a-z0-9-]+")
 
     private val SUSPICIOUS_TLDS = listOf(
@@ -50,7 +52,8 @@ object ScamShield {
         "chinabank.ph", "rcbc.com", "pnb.com.ph", "eastwestbanker.com",
         "gotyme.com.ph", "seabank.ph", "cimbbank.com.ph", "tonikbank.ph",
         "diskar-tech.com", "lbc.com.ph", "jtexpress.ph", "shopee.ph", "shopee.com",
-        "lazada.com.ph", "lazada.com"
+        "lazada.com.ph", "lazada.com", "tiktok.com", "spx.ph", "flashexpress.ph",
+        "ninjavan.co", "2go.com.ph"
     )
 
     private val FINANCE_WORDS = listOf(
@@ -141,9 +144,10 @@ object ScamShield {
                 score += 2
                 reasons.add("Suspicious domain ending (.${host.substringAfterLast('.')})")
             }
+            val labels = host.split('.').map { it.replace("-", "") }.filter { it.isNotEmpty() }
             val namedBrand = BRANDS.firstOrNull { brand ->
                 val key = brand.replace(" ", "").replace("&", "")
-                host.replace("-", "").contains(key)
+                labels.any { label -> label == key || label.startsWith(key) }
             }
             if (namedBrand != null && OFFICIAL_DOMAINS.none { host == it || host.endsWith(".$it") }) {
                 score += 4

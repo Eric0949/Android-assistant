@@ -68,8 +68,11 @@ object LocalCommandEngine {
         // Alarm command (opens the system alarm clock with the time filled in).
         Regex("(?i)^(?:set )?(?:an? )?alarm (?:for |at )?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?$")
             .find(q)?.let { m ->
-                val hour = m.groupValues[1].toIntOrNull() ?: -1
+                var hour = m.groupValues[1].toIntOrNull() ?: -1
                 val minute = m.groupValues[2].toIntOrNull() ?: 0
+                val amPm = m.groupValues[3].lowercase()
+                if (amPm == "pm" && hour in 1..11) hour += 12
+                if (amPm == "am" && hour == 12) hour = 0
                 if (hour in 0..23 && minute in 0..59) {
                     return try {
                         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
@@ -183,7 +186,7 @@ object LocalCommandEngine {
                 MemoryStore.addFact(context, fact)
                 val item = LongTermMemoryStore.upsert(context, "preferences", fact)
                 if (item != null) {
-                    UndoStack.push(context, UndoStack.Kind.NOTE, item.id, "saved note")
+                    UndoStack.push(context, UndoStack.Kind.NOTE, "${item.id}|$fact", "saved note")
                 }
                 return "Got it, I'll remember that."
             }

@@ -7,7 +7,9 @@ import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Looper
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -281,6 +283,25 @@ object NearbyPlacesManager {
 
     private suspend fun currentFix(lm: LocationManager, providers: List<String>): Location? {
         if (providers.isEmpty()) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return withTimeoutOrNull(4500L) {
+                for (provider in providers) {
+                    val loc = suspendCancellableCoroutine<Location?> { cont ->
+                        val signal = CancellationSignal()
+                        cont.invokeOnCancellation { signal.cancel() }
+                        try {
+                            lm.getCurrentLocation(provider, signal, { it.run() }) { location ->
+                                if (cont.isActive) cont.resume(location)
+                            }
+                        } catch (_: Exception) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                    if (loc != null) return@withTimeoutOrNull loc
+                }
+                null
+            }
+        }
         return withTimeoutOrNull(4500L) {
             suspendCancellableCoroutine<Location?> { cont ->
                 var done = false
@@ -367,7 +388,10 @@ object NearbyPlacesManager {
             for (f in filters) {
                 // f like "amenity=pharmacy" or "shop=motorcycle" or "name~motorcycle|motorbike" or "shop~kw"
                 val (tag, op, value) = parseFilter(f)
-                val tagExpr = if (op == "~") "[$tag~\"$value\",i]" else "[$tag=\"$value\"]"
+                val safeValue = if (op == "~") {
+                    value.replace(Regex("([\\\\^$.*+?()\\[\\]{}|/])"), "\\\\$1")
+                } else value
+                val tagExpr = if (op == "~") "[$tag~\"$safeValue\",i]" else "[$tag=\"$safeValue\"]"
                 union.append("      node$tagExpr(around:$radius,$lat,$lon);\n")
                 union.append("      way$tagExpr(around:$radius,$lat,$lon);\n")
             }
@@ -432,11 +456,14 @@ $union
                     readTimeout = 20000
                     setRequestProperty("User-Agent", "Maple/1.0")
                 }
-                val code = conn.responseCode
-                val body = if (code in 200..299) {
-                    conn.inputStream.bufferedReader().use { it.readText() }
-                } else ""
-                conn.disconnect()
+                val body = try {
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        conn.inputStream.bufferedReader().use { it.readText() }
+                    } else ""
+                } finally {
+                    conn.disconnect()
+                }
                 if (body.isNotBlank()) return body
             } catch (ignored: Exception) {
             }

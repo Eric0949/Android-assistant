@@ -284,6 +284,46 @@ object WebAiBridge {
 
     // --- WebView Lifecycle ---
 
+    // Only the configured site and Gemini may use the avatar JS bridge.
+    private fun isAvatarAllowedHost(host: String, allowedHost: String): Boolean {
+        if (host.isBlank()) return false
+        if (host == "gemini.google.com") return true
+        return allowedHost.isNotBlank() && (host == allowedHost || host.endsWith(".$allowedHost"))
+    }
+
+    private fun hostOf(url: String?): String {
+        if (url.isNullOrBlank()) return ""
+        return try {
+            Uri.parse(url).host?.lowercase().orEmpty()
+        } catch (ignored: Exception) {
+            ""
+        }
+    }
+
+    // Destroy the hidden WebViews and free native memory.
+    fun destroyWebViews() {
+        val wv = sharedWebView
+        val shop = sharedShopWebView
+        sharedWebView = null
+        sharedShopWebView = null
+        shopPageReady = false
+        pageReady = false
+        lastLoadedConfigUrl = ""
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try {
+                wv?.removeJavascriptInterface("MapleAvatarNative")
+                (wv?.parent as? ViewGroup)?.removeView(wv)
+                wv?.destroy()
+            } catch (ignored: Exception) {
+            }
+            try {
+                (shop?.parent as? ViewGroup)?.removeView(shop)
+                shop?.destroy()
+            } catch (ignored: Exception) {
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     fun getOrCreateWebView(context: Context): WebView {
         val appCtx = context.applicationContext
@@ -298,24 +338,24 @@ object WebAiBridge {
             return existing
         }
 
+        val allowedHost = hostOf(target)
+        var avatarBridgeAttached = false
         val wv = WebView(appCtx).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
-            settings.allowFileAccess = true
-            settings.allowContentAccess = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.javaScriptCanOpenWindowsAutomatically = true
             settings.loadsImagesAutomatically = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mediaPlaybackRequiresUserGesture = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.userAgentString = MOBILE_CHROME_UA
 
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(this, true)
-
-            AIAvatar.attachToWebView(this)
 
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -337,6 +377,13 @@ object WebAiBridge {
                 ) {
                     pageReady = false
                     lastLoadError = ""
+                    if (!isAvatarAllowedHost(hostOf(url), allowedHost) && avatarBridgeAttached) {
+                        try {
+                            view?.removeJavascriptInterface("MapleAvatarNative")
+                        } catch (ignored: Exception) {
+                        }
+                        avatarBridgeAttached = false
+                    }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -347,7 +394,11 @@ object WebAiBridge {
                         } catch (ignored: Exception) {
                         }
                     }
-                    if (view != null) {
+                    if (view != null && isAvatarAllowedHost(hostOf(url), allowedHost)) {
+                        if (!avatarBridgeAttached) {
+                            AIAvatar.attachToWebView(view)
+                            avatarBridgeAttached = true
+                        }
                         AIAvatar.injectJsWrapper(view)
                     }
                 }
@@ -897,8 +948,10 @@ object WebAiBridge {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.cacheMode = WebSettings.LOAD_DEFAULT
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.userAgentString = MOBILE_CHROME_UA
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)

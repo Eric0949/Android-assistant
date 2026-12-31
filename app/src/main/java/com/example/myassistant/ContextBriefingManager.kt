@@ -41,10 +41,10 @@ object ContextBriefingManager {
     private val spamRegex = Regex(
         "(?i)\\b(" +
             "otp|one[- ]time (password|pin|code)|verification code|verify code|security code|" +
-            "login code|confirmation code|your code is|code is|magic code|may code|" +
-            "promo(?:tion)?|promo code|voucher|coupon|discount|flash deal|flash sale|" +
+            "login code|confirmation code|magic code|" +
+            "promo code|voucher code|coupon code|flash sale|" +
             "limited offer|special offer|cashback|unsubscribe|you won|congrats you|" +
-            "claim your|free gift|load promo|sale ends|buy now|order now" +
+            "claim your|free gift|load promo|sale ends" +
             ")\\b"
     )
 
@@ -319,8 +319,11 @@ object ContextBriefingManager {
                     readTimeout = 10000
                     setRequestProperty("User-Agent", "Maple/1.0")
                 }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                conn.disconnect()
+                val body = try {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } finally {
+                    conn.disconnect()
+                }
                 val root = JSONObject(body)
                 val cur = root.optJSONObject("current") ?: JSONObject()
                 val daily = root.optJSONObject("daily") ?: JSONObject()

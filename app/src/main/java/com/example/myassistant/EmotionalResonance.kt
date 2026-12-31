@@ -15,6 +15,11 @@ object EmotionalResonance {
     private var textTired = false
 
     @Volatile
+    private var textTiredUntil = 0L
+
+    private const val TIRED_RESET_MS = 30 * 60 * 1000L
+
+    @Volatile
     private var amberPulseUntil = 0L
 
     private val lock = Any()
@@ -39,14 +44,15 @@ object EmotionalResonance {
     }
 
     // Simple local acoustic cues: loudness (RMS) and pitch proxy (zero-crossing rate and variance).
-    fun analyzeAudio(pcm: ByteArray) {
-        if (pcm.size < 4) return
+    fun analyzeAudio(pcm: ByteArray, length: Int = pcm.size) {
+        val size = length.coerceIn(0, pcm.size)
+        if (size < 4) return
         var sumSq = 0.0
         var count = 0
         var zeroCrossings = 0
         var prev = 0.0
         var i = 0
-        while (i + 1 < pcm.size) {
+        while (i + 1 < size) {
             val lo = pcm[i].toInt() and 0xFF
             val hi = pcm[i + 1].toInt()
             val sample = ((hi shl 8) or lo).toShort() / 32768.0
@@ -86,13 +92,19 @@ object EmotionalResonance {
     fun analyzeText(text: String) {
         val t = text.trim()
         if (t.isEmpty()) return
-        mood = when {
-            rushedWords.containsMatchIn(t) -> Mood.RUSHED
-            tiredWords.containsMatchIn(t) || isLateNight() -> {
-                textTired = true
-                Mood.TIRED
-            }
-            else -> Mood.CALM
+        val now = System.currentTimeMillis()
+        if (rushedWords.containsMatchIn(t)) {
+            textTired = false
+            textTiredUntil = 0L
+            mood = Mood.RUSHED
+        } else if (tiredWords.containsMatchIn(t) || isLateNight()) {
+            textTired = true
+            textTiredUntil = now + TIRED_RESET_MS
+            mood = Mood.TIRED
+        } else {
+            textTired = false
+            textTiredUntil = 0L
+            mood = Mood.CALM
         }
     }
 
@@ -106,7 +118,10 @@ object EmotionalResonance {
 
     fun isAmberPulsing(): Boolean = System.currentTimeMillis() < amberPulseUntil
 
-    fun isTired(): Boolean = textTired || mood == Mood.TIRED
+    fun isTired(): Boolean {
+        if (System.currentTimeMillis() >= textTiredUntil) textTired = false
+        return textTired || mood == Mood.TIRED
+    }
 
     // Auto-dim the HUD when the user sounds late-night tired.
     fun isDimmed(): Boolean = isTired()

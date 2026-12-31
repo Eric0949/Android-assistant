@@ -101,6 +101,8 @@ object AIAvatar {
     private var pendingSpeech: String? = null
     private var appContext: Context? = null
     private var lipSyncRunnable: Runnable? = null
+    private val pendingUtterances = java.util.Collections.synchronizedSet(HashSet<String>())
+    private var utteranceSeq = 0L
 
     fun init(context: Context) {
         if (appContext != null) return
@@ -117,20 +119,12 @@ object AIAvatar {
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        ttsSpeaking = false
-                        stopLipSyncLoop()
-                        setVisemes(0f, 0f, 0f)
-                        setAudioLevel(0f)
-                        setState("idle")
+                        finishUtterance(utteranceId)
                     }
 
                     @Deprecated("Deprecated")
                     override fun onError(utteranceId: String?) {
-                        ttsSpeaking = false
-                        stopLipSyncLoop()
-                        setVisemes(0f, 0f, 0f)
-                        setAudioLevel(0f)
-                        setState("idle")
+                        finishUtterance(utteranceId)
                     }
                 })
                 val queued = pendingSpeech
@@ -251,11 +245,32 @@ object AIAvatar {
             val params = Bundle()
             ttsSpeaking = true
             val queueMode = if (enqueue) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
-            tts?.speak(clean, queueMode, params, "maple_avatar_tts")
+            val utteranceId = if (enqueue) {
+                "maple_avatar_tts_${++utteranceSeq}"
+            } else {
+                pendingUtterances.clear()
+                "maple_avatar_tts_${++utteranceSeq}"
+            }
+            pendingUtterances.add(utteranceId)
+            val speakResult = tts?.speak(clean, queueMode, params, utteranceId)
+            if (speakResult == TextToSpeech.ERROR) {
+                pendingUtterances.remove(utteranceId)
+            }
         } else {
             // TTS is not ready yet: speak this line as soon as it is ready.
             pendingSpeech = clean
         }
+    }
+
+    private fun finishUtterance(utteranceId: String?) {
+        if (utteranceId != null) pendingUtterances.remove(utteranceId)
+        // Keep lip-sync and voice state while more queued lines are waiting.
+        if (!pendingUtterances.isEmpty()) return
+        ttsSpeaking = false
+        stopLipSyncLoop()
+        setVisemes(0f, 0f, 0f)
+        setAudioLevel(0f)
+        setState("idle")
     }
 
     fun resolvedVisemes(phase: Float, respondingFallback: Boolean): AvatarVisemes {

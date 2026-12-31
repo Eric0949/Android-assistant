@@ -692,14 +692,20 @@ object VoiceProfileManager {
     }
 
     private fun dumpPcmToFile(context: Context, samples: ShortArray, tag: String) {
+        // Never keep voice recordings in release builds.
+        if (!BuildConfig.DEBUG) return
         try {
-            val dir = context.getExternalFilesDir(null) ?: context.filesDir
-            val captureDir = java.io.File(dir, "voice_captures")
+            val captureDir = java.io.File(context.cacheDir, "voice_captures")
             captureDir.mkdirs()
             val idx = synchronized(this) { ++captureCounter }
             val name = "${tag}_${idx}.wav"
             val file = java.io.File(captureDir, name)
             writeWav(file, samples, SAMPLE_RATE)
+            // Keep a small rolling buffer only.
+            val all = captureDir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
+            if (all.size > 5) {
+                all.dropLast(5).forEach { runCatching { it.delete() } }
+            }
             Log.d("MapleVoice", "capture[$tag]: saved ${file.absolutePath} (${samples.size} samples)")
         } catch (e: Exception) {
             Log.w("MapleVoice", "capture dump failed: ${e.message}")

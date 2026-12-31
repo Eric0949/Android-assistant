@@ -12,6 +12,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Collections
 
 // Client
 
@@ -58,9 +59,8 @@ class LlmClient(
             if (key.isBlank()) continue
             val cleanModel = normalizeModel(epModel)
             val result = if (epUrl.contains("googleapis", ignoreCase = true) || epUrl.isBlank()) {
-                val agentResult = runAgentWithTools(context, key, cleanModel, userText, screenContext, agentRole, onToolCall)
-                if (agentResult.first) agentResult
-                else runGroundedSearch(context, userText, screenContext, includeHistory = true, extraSystem = AgentRouter.systemExtra(agentRole))
+                // Do not turn a failed device action into a web answer.
+                runAgentWithTools(context, key, cleanModel, userText, screenContext, agentRole, onToolCall)
             } else {
                 callOpenAiCompatible(context, epUrl, key, cleanModel, userText, screenContext, agentRole)
             }
@@ -131,20 +131,16 @@ class LlmClient(
         private val GEMINI_HOST = "generativelanguage" + ".googleapis.com"
         val DEFAULT_BASE_URL = "https://$GEMINI_HOST/v1beta/openai"
         const val DEFAULT_MODEL = "gemini-2.5-flash-lite"
-        private val FALLBACK_MODELS = listOf("gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+        private val FALLBACK_MODELS = listOf("gemini-2.5-flash-lite", "gemini-2.5-flash")
         private const val MAX_AGENT_TOOL_ROUNDS = 6
 
         // Use gemini-2.5-flash-lite again for fast replies. Keep newer names for fallback.
         fun normalizeModel(raw: String): String {
             val name = raw.trim().removePrefix("models/")
-            return when (name.lowercase()) {
-                "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite" -> "gemini-2.5-flash-lite"
-                "gemini-2.5-pro", "gemini-3.8-flash" -> "gemini-3.8-flash"
-                else -> name.ifBlank { DEFAULT_MODEL }
-            }
+            return name.ifBlank { DEFAULT_MODEL }
         }
 
-        private val chatHistory = ArrayList<Pair<String, String>>()
+        private val chatHistory = Collections.synchronizedList(ArrayList<Pair<String, String>>())
 
         @Volatile
         private var cachedWorkingModel: String? = null
@@ -152,21 +148,24 @@ class LlmClient(
         // History & prefs
 
         fun clearHistory() {
-            chatHistory.clear()
+            synchronized(chatHistory) { chatHistory.clear() }
         }
 
         fun recentThreadText(maxEntries: Int = 4): String {
-            if (chatHistory.isEmpty()) return ""
-            return chatHistory.takeLast(maxEntries * 2).joinToString("\n") { (role, msg) ->
+            val snapshot = synchronized(chatHistory) { chatHistory.takeLast(maxEntries * 2) }
+            if (snapshot.isEmpty()) return ""
+            return snapshot.joinToString("\n") { (role, msg) ->
                 val who = if (role == "user") "User" else "Maple"
                 "$who: ${msg.take(500)}"
             }
         }
 
         private fun recordHistory(userText: String, reply: String) {
-            chatHistory.add("user" to userText)
-            chatHistory.add("model" to reply)
-            while (chatHistory.size > 12) chatHistory.removeAt(0)
+            synchronized(chatHistory) {
+                chatHistory.add("user" to userText)
+                chatHistory.add("model" to reply)
+                while (chatHistory.size > 12) chatHistory.removeAt(0)
+            }
         }
 
         fun isOnline(context: Context): Boolean {
@@ -295,7 +294,7 @@ class LlmClient(
             val declarations = ToolSchema.declarations(AgentRouter.exposedTools(role) - "assign_agent")
             val tools = JSONArray().put(JSONObject().put("functionDeclarations", declarations))
             val systemText = buildAgentSystemPrompt(context, role, screenContext, userText)
-            val history = chatHistory.takeLast(6)
+            val history = synchronized(chatHistory) { chatHistory.takeLast(6) }
             val tried = HashSet<String>()
             var lastErr = "Agent request failed."
 
@@ -518,7 +517,8 @@ class LlmClient(
                 for (withSearchTool in listOf(true, false)) {
                     val contents = JSONArray()
                     if (includeHistory) {
-                        for ((role, msg) in chatHistory.takeLast(6)) {
+                        val historySnapshot = synchronized(chatHistory) { chatHistory.takeLast(6) }
+                        for ((role, msg) in historySnapshot) {
                             contents.put(
                                 JSONObject()
                                     .put("role", if (role == "user") "user" else "model")
@@ -565,8 +565,9 @@ class LlmClient(
         // HTTP & parsing helpers
 
         private fun postJsonStatic(url: String, payload: String, authHeader: String?): Pair<Int, String> {
+            var conn: HttpURLConnection? = null
             return try {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     setRequestProperty("Content-Type", "application/json")
                     if (!authHeader.isNullOrBlank()) {
@@ -583,6 +584,11 @@ class LlmClient(
                 code to raw
             } catch (e: Exception) {
                 0 to (e.message ?: "network error")
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (ignored: Exception) {
+                }
             }
         }
 

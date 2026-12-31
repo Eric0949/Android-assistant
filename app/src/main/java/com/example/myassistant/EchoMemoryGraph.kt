@@ -122,13 +122,17 @@ object EchoMemoryGraph {
         if (clean.length < 2) return false
         val old = LongTermMemoryStore.getAll(context).firstOrNull { it.id == memoryId } ?: return false
         val wasPinned = pinnedIds(context).contains(memoryId)
-        LongTermMemoryStore.removeById(context, memoryId)
+        // Save the new node first so the old one is never lost on failure.
         val updated = LongTermMemoryStore.upsert(context, old.category, clean, old.keywords, old.subject)
-        if (wasPinned && updated != null) {
-            unpin(context, memoryId)
+            ?: return false
+        if (updated.id != memoryId) {
+            LongTermMemoryStore.removeById(context, memoryId)
+        }
+        if (wasPinned) {
+            if (updated.id != memoryId) unpin(context, memoryId)
             pin(context, updated.id)
         }
-        return updated != null
+        return true
     }
 
     // Editable: add a new note to the graph.

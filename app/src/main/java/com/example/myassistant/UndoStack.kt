@@ -87,11 +87,25 @@ object UndoStack {
                 Kind.TORCH.name -> {
                     val on = data == "on"
                     val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
-                    val id = cm.cameraIdList.firstOrNull() ?: return false
+                    val id = cm.cameraIdList.firstOrNull { camId ->
+                        try {
+                            cm.getCameraCharacteristics(camId)
+                                .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        } catch (ignored: Exception) {
+                            false
+                        }
+                    } ?: return false
                     cm.setTorchMode(id, on)
                     true
                 }
-                Kind.NOTE.name -> LongTermMemoryStore.removeById(context, data)
+                Kind.NOTE.name -> {
+                    val removedLong = LongTermMemoryStore.removeById(context, data)
+                    val parts = data.split("|")
+                    if (parts.size >= 2) {
+                        MemoryStore.removeFact(context, parts[1])
+                    }
+                    removedLong
+                }
                 else -> false
             }
         } catch (ignored: Exception) {

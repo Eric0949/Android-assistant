@@ -20,6 +20,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AssistantAccessibilityService : AccessibilityService() {
 
@@ -33,14 +35,15 @@ class AssistantAccessibilityService : AccessibilityService() {
         var lastScreenshotHeight: Int = 0
         @Volatile
         var cancelCurrentAction = false
-        private val recentUserActions = mutableListOf<String>()
+        private val recentUserActions = Collections.synchronizedList(mutableListOf<String>())
         @Volatile
         private var lastChatPushAt = 0L
         @Volatile
         private var lastChatDigest = ""
 
-        fun getLearnedActionsSummary(): String =
+        fun getLearnedActionsSummary(): String = synchronized(recentUserActions) {
             if (recentUserActions.isEmpty()) "None yet" else recentUserActions.joinToString(" -> ")
+        }
     }
 
     // Service lifecycle
@@ -121,9 +124,11 @@ class AssistantAccessibilityService : AccessibilityService() {
             }
             else -> null
         }
-        if (entry != null && recentUserActions.lastOrNull() != entry) {
-            recentUserActions.add(entry)
-            while (recentUserActions.size > 15) recentUserActions.removeAt(0)
+        if (entry != null) synchronized(recentUserActions) {
+            if (recentUserActions.lastOrNull() != entry) {
+                recentUserActions.add(entry)
+                while (recentUserActions.size > 15) recentUserActions.removeAt(0)
+            }
         }
     }
 
@@ -680,12 +685,18 @@ class AssistantAccessibilityService : AccessibilityService() {
             onResult(null)
             return
         }
+        // Never capture a banking, e-wallet, or password screen.
+        val fgPkg = lastForegroundPackage.ifEmpty { currentForegroundPackage() }
+        if (FastDecisionRouter.shouldSuppressScreenShare(fgPkg)) {
+            Log.d("MapleScreenRead", "screenshot blocked for protected app: $fgPkg")
+            onResult(null)
+            return
+        }
         val handler = Handler(Looper.getMainLooper())
-        var completed = false
+        val completed = AtomicBoolean(false)
         var timeoutRunnable: Runnable? = null
         val deliver: (String?) -> Unit = { res ->
-            if (!completed) {
-                completed = true
+            if (completed.compareAndSet(false, true)) {
                 timeoutRunnable?.let { handler.removeCallbacks(it) }
                 onResult(res)
             }
@@ -713,13 +724,15 @@ class AssistantAccessibilityService : AccessibilityService() {
                                 val targetH = (soft.height * scale).toInt().coerceAtLeast(1)
                                 lastScreenshotWidth = targetW
                                 lastScreenshotHeight = targetH
+                                val origW = soft.width
+                                val origH = soft.height
                                 val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
                                 soft.recycle()
                                 val out = ByteArrayOutputStream()
                                 scaled.compress(Bitmap.CompressFormat.JPEG, 50, out)
                                 scaled.recycle()
                                 val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                                Log.d("MapleScreenRead", "screenshot captured: original=${soft.width}x${soft.height} (pre-scale) scaled=${targetW}x${targetH} jpegBytes=${out.size()} b64Len=${b64.length} durationMs=${System.currentTimeMillis()-captureStart}")
+                                Log.d("MapleScreenRead", "screenshot captured: original=${origW}x${origH} (pre-scale) scaled=${targetW}x${targetH} jpegBytes=${out.size()} b64Len=${b64.length} durationMs=${System.currentTimeMillis()-captureStart}")
                                 deliver(b64)
                             } catch (ignored: Exception) {
                                 Log.d("MapleScreenRead", "screenshot capture exception: ${ignored.message}")
@@ -844,7 +857,7 @@ class AssistantAccessibilityService : AccessibilityService() {
         val out = linkedSetOf<String>()
         val rect = android.graphics.Rect()
         val (liveW, liveH) = getLiveScreenSize()
-        fun traverse(node: android.accessibilityservice.AccessibilityService? = null, n: android.view.accessibility.AccessibilityNodeInfo?) {
+        fun traverse(n: android.view.accessibility.AccessibilityNodeInfo?) {
             if (n == null) return
             val label = n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
@@ -855,9 +868,9 @@ class AssistantAccessibilityService : AccessibilityService() {
                 val cls = n.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotEmpty() } ?: "Clickable"
                 out.add("$cls at bounds ($rect)")
             }
-            for (i in 0 until n.childCount) traverse(null, n.getChild(i))
+            for (i in 0 until n.childCount) traverse(n.getChild(i))
         }
-        for (r in roots) traverse(null, r)
+        for (r in roots) traverse(r)
         Log.d("MapleScreenRead", "readScreenText result lines=${out.size}")
         return out.joinToString("\n")
     }

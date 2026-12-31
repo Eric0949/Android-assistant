@@ -48,8 +48,8 @@ object MemoryVault {
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            db.execSQL("DROP TABLE IF EXISTS $TABLE")
-            onCreate(db)
+            // Additive migrations only. Never drop saved memories.
+            if (oldVersion < 1) onCreate(db)
         }
     }
 

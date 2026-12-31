@@ -105,7 +105,7 @@ object VoiceGlossary {
             val pattern = Regex(
                 "(?i)(?<![A-Za-z0-9])" + Regex.escape(from) + "(?![A-Za-z0-9])"
             )
-            out = pattern.replace(out, to)
+            out = pattern.replace(out, Regex.escapeReplacement(to))
         }
         return out
     }
