@@ -61,3 +61,25 @@ jobs:
           name: MyAndroidAssistant-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 7
+
+  cleanup:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete old artifacts, keep newest 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$REPO/actions/artifacts?per_page=100" \
+            | jq -s '[.[].artifacts[]] | sort_by(.created_at) | reverse | .[3:] | .[].id' -r > old_ids.txt
+          count=$(grep -c . old_ids.txt || true)
+          echo "Deleting $count old artifacts"
+          while read -r id; do
+            [ -n "$id" ] || continue
+            echo "Deleting artifact $id"
+            gh api -X DELETE "repos/$REPO/actions/artifacts/$id" || echo "Could not delete $id"
+          done < old_ids.txt
