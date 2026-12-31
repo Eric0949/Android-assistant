@@ -1304,6 +1304,7 @@ class FloatingAssistantService : Service() {
                     refreshNotification()
                     mainHandler.postDelayed({ listenForWakeWord() }, 250L)
                 } else if (isStandby) {
+                    AutoModeChoreographer.noteManualMode(this)
                     exitStandbyMode(startLiveNow = false)
                 } else {
                     enterStandbyMode()
@@ -2661,14 +2662,17 @@ class FloatingAssistantService : Service() {
         continuousConversation = false
         returnToStandbyAfterTurn = false
         saveStandbyState(true)
-        if (liveSessionActive) {
+        val wasLive = liveSessionActive
+        if (wasLive) {
+            // stopLiveSession starts the wake listener when it ends.
             stopLiveSession(unexpectedClose = false)
         }
         MaplePower.setStopped(this, false)
         AIAvatar.setState("idle")
         setHudMode(HudMode.HIDDEN)
         refreshNotification()
-        mainHandler.post { listenForWakeWord() }
+        // Two listen starts in a row make the recognizer busy and drop the wake word.
+        if (!wasLive) mainHandler.post { listenForWakeWord() }
         } catch (e: Exception) {
             android.util.Log.e("MapleVoice", "enterStandbyMode failed: ${e.message}", e)
             isStandby = false
@@ -2999,8 +3003,15 @@ class FloatingAssistantService : Service() {
                 listenForWakeWord()
                 return
             }
+            // Silent mode asks the user to say only the wake word. That leaves no
+            // speech for a fresh mic capture, so skip the extra capture on a bare
+            // wake word and let the live turn check the voice on the command audio.
+            val wakeRemainder = (ConversationManager.stripLeadingWakeWord(wakeHit, wake)
+                ?: ConversationManager.stripWakeWord(wakeHit, wake)).trim()
+            val bareWake = wakeRemainder.isEmpty()
+            val verifyAtWake = !bareWake || LocalAiBridge.isEnabled(this)
             serviceScope.launch {
-                val isOwner = if (isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
+                val isOwner = if (!verifyAtWake || isVoiceLockBypassed()) true else VoiceProfileManager.verifySpeakerMatchesOwner(
                     this@FloatingAssistantService,
                     spokenTranscript = wakeHit
                 )
@@ -3013,6 +3024,8 @@ class FloatingAssistantService : Service() {
                     mainHandler.postDelayed({ listenForWakeWord() }, 2000L)
                     return@launch
                 }
+                // A hand wake from Silent mode pauses automatic mode switches.
+                AutoModeChoreographer.noteManualMode(this@FloatingAssistantService)
                 val standbyModeCmd = detectVoiceModeCommand(wakeHit)
                 if (standbyModeCmd != null) {
                     if (standbyModeCmd == VoiceModeCommand.SILENT) {
@@ -4396,6 +4409,7 @@ class FloatingAssistantService : Service() {
                 exitSleepMode(startLiveNow = true)
             }
             isStandby -> {
+                AutoModeChoreographer.noteManualMode(this)
                 returnToStandbyAfterTurn = false
                 exitStandbyMode(startLiveNow = true)
             }
