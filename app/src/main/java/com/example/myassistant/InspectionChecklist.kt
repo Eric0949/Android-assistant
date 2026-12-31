@@ -19,7 +19,11 @@ object InspectionChecklist {
         val index: Int,
         val finding: String,
         val severity: String,
-        val photoPath: String?
+        val photoPath: String?,
+        val category: String = SafetyEnvReference.CATEGORY_SAFETY,
+        val regulation: String = "",
+        val impact: String = "",
+        val correctiveAction: String = ""
     )
 
     private const val PREFS = "maple_inspection_checklist"
@@ -28,7 +32,14 @@ object InspectionChecklist {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun items(context: Context): List<Item> {
+    fun items(context: Context, category: String = ""): List<Item> {
+        val all = itemsRaw(context)
+        val clean = category.trim().uppercase()
+        if (clean.isBlank() || clean == "ALL") return all
+        return all.filter { it.category.equals(clean, ignoreCase = true) }
+    }
+
+    private fun itemsRaw(context: Context): List<Item> {
         return try {
             val raw = prefs(context).getString(KEY_ITEMS, null) ?: return emptyList()
             val arr = JSONArray(raw)
@@ -42,7 +53,12 @@ object InspectionChecklist {
                         index = obj.optInt("i", out.size + 1),
                         finding = finding,
                         severity = obj.optString("s", SafetyReportManager.SEVERITY_MEDIUM),
-                        photoPath = obj.optString("p").takeIf { it.isNotBlank() }
+                        photoPath = obj.optString("p").takeIf { it.isNotBlank() },
+                        category = obj.optString("c", SafetyEnvReference.CATEGORY_SAFETY)
+                            .ifBlank { SafetyEnvReference.CATEGORY_SAFETY },
+                        regulation = obj.optString("r").orEmpty(),
+                        impact = obj.optString("imp").orEmpty(),
+                        correctiveAction = obj.optString("ca").orEmpty()
                     )
                 )
             }
@@ -62,6 +78,10 @@ object InspectionChecklist {
                         .put("f", item.finding)
                         .put("s", item.severity)
                         .put("p", item.photoPath.orEmpty())
+                        .put("c", item.category)
+                        .put("r", item.regulation)
+                        .put("imp", item.impact)
+                        .put("ca", item.correctiveAction)
                 )
             }
             prefs(context).edit().putString(KEY_ITEMS, arr.toString()).apply()
@@ -81,16 +101,59 @@ object InspectionChecklist {
     }
 
     @Synchronized
-    fun add(context: Context, index: Int?, finding: String, severity: String = ""): Item {
-        val list = items(context).toMutableList()
+    fun add(
+        context: Context,
+        index: Int?,
+        finding: String,
+        severity: String = "",
+        category: String = "",
+        regulation: String = "",
+        impact: String = "",
+        correctiveAction: String = ""
+    ): Item {
+        val list = itemsRaw(context).toMutableList()
         val nextIndex = index ?: ((list.maxOfOrNull { it.index } ?: 0) + 1)
-        val sev = severity.ifBlank { detectSeverity(finding) }
-        val item = Item(nextIndex, finding.trim().take(300), sev, null)
+        val auto = SafetyEnvAnalyzer.analyze(finding).primary
+        val cleanFinding = finding.trim().take(500)
+        val sev = severity.ifBlank { auto?.severity ?: detectSeverity(finding) }
+        val cat = category.ifBlank { auto?.category ?: SafetyEnvReference.CATEGORY_SAFETY }
+        val item = Item(
+            index = nextIndex,
+            finding = cleanFinding,
+            severity = sev,
+            photoPath = null,
+            category = cat,
+            regulation = regulation.ifBlank { auto?.regulation.orEmpty() },
+            impact = impact.ifBlank { auto?.impact.orEmpty() },
+            correctiveAction = correctiveAction.ifBlank { auto?.correctiveAction.orEmpty() }
+        )
         val existing = list.indexOfFirst { it.index == nextIndex }
-        if (existing >= 0) list[existing] = item else list.add(item)
+        if (existing >= 0) list[existing] = list[existing].copy(
+            finding = item.finding,
+            severity = item.severity,
+            category = item.category,
+            regulation = item.regulation,
+            impact = item.impact,
+            correctiveAction = item.correctiveAction
+        ) else list.add(item)
         list.sortBy { it.index }
         save(context, list)
         return item
+    }
+
+    // Adds a detected safety/environmental finding to the checklist.
+    @Synchronized
+    fun addFromAnalysis(context: Context, finding: SafetyEnvAnalyzer.EnvFinding): Item {
+        return add(
+            context = context,
+            index = null,
+            finding = finding.finding,
+            severity = finding.severity,
+            category = finding.category,
+            regulation = finding.regulation,
+            impact = finding.impact,
+            correctiveAction = finding.correctiveAction
+        )
     }
 
     // Attach the next photo to the newest checklist item that has no photo yet.
@@ -110,13 +173,16 @@ object InspectionChecklist {
         prefs(context).edit().remove(KEY_ITEMS).apply()
     }
 
-    fun summarize(context: Context): String {
-        val list = items(context)
-        if (list.isEmpty()) return "The inspection checklist is empty. Say item 1, loose guardrail near stairs, high risk."
-        val sb = StringBuilder("Inspection checklist (${list.size} items):\n")
+    fun summarize(context: Context, category: String = ""): String {
+        val list = items(context, category)
+        val label = if (category.isBlank() || category.equals("ALL", true)) "" else " [$category]"
+        if (list.isEmpty()) return "The inspection checklist$label is empty. Say item 1, loose guardrail near stairs, high risk."
+        val sb = StringBuilder("Safety & Env inspection checklist$label (${list.size} items):\n")
         for (item in list) {
             val photo = if (item.photoPath.isNullOrBlank()) "no photo" else "photo attached"
-            sb.append("${item.index}. ${item.finding} - ${item.severity} ($photo)\n")
+            sb.append("${item.index}. [${item.category}/${item.severity}] ${item.finding}")
+            if (item.regulation.isNotBlank()) sb.append(" - ${item.regulation}")
+            sb.append(" ($photo)\n")
         }
         sb.append("Say finish checklist to make the PDF report.")
         return sb.toString().trim()
@@ -140,6 +206,14 @@ object InspectionChecklist {
         ) {
             return summarize(context)
         }
+        val filterCat = when {
+            lower.contains("environmental") || lower.contains(" env") -> SafetyEnvReference.CATEGORY_ENVIRONMENTAL
+            lower.contains("safety findings") || lower.contains("safety checklist") -> SafetyEnvReference.CATEGORY_SAFETY
+            else -> ""
+        }
+        if (filterCat.isNotBlank() && (lower.contains("checklist") || lower.contains("findings"))) {
+            return summarize(context, filterCat)
+        }
         if (lower.contains("export") || lower.contains("finish") ||
             lower.contains("report") || lower.contains("pdf")
         ) {
@@ -149,23 +223,55 @@ object InspectionChecklist {
         if (lower.startsWith("add checklist ")) {
             val text = q.substring("add checklist ".length).trim()
             if (text.isEmpty()) return "Say the finding after add checklist."
-            val item = add(context, null, text)
-            return "Checklist item ${item.index} saved: ${item.finding} (${item.severity})."
+            val reply = SafetyEnvAnalyzer.recordFinding(context, text, source = "checklist")
+            return reply
         }
         Regex("(?i)^(?:checklist\\s+)?item\\s*(\\d+)?[\\s,:.-]+(.+)$").find(q)?.let { m ->
             val num = m.groupValues[1].toIntOrNull()
             val text = m.groupValues[2].trim()
             if (text.isNotEmpty()) {
                 val item = add(context, num, text)
-                return "Checklist item ${item.index} saved: ${item.finding} (${item.severity})."
+                return "Checklist item ${item.index} saved: ${item.finding} (${item.severity}). " +
+                    (if (item.category == SafetyEnvReference.CATEGORY_ENVIRONMENTAL) "Category: ENVIRONMENTAL. " else "Category: SAFETY. ") +
+                    (if (item.regulation.isNotBlank()) "Regulation: ${item.regulation}. " else "")
             }
         }
         return null
     }
 
+    // Exports checklist findings as CSV, optionally filtered by category.
+    fun exportCsv(context: Context, category: String = ""): Pair<File?, String> {
+        val cleanCat = category.trim().uppercase()
+        val list = items(context, cleanCat)
+        if (list.isEmpty()) return null to "The inspection checklist is empty."
+        return try {
+            val date = SafetyReportManager.todayKey()
+            val suffix = if (cleanCat.isBlank() || cleanCat == "ALL") "" else "_${cleanCat.lowercase()}"
+            val file = File(SafetyReportManager.reportsDir(context), "inspection_checklist_${date}${suffix}.csv")
+            val sb = StringBuilder()
+            sb.append("Index,Category,Severity,Finding,Regulation,Hazard/Impact,Corrective Action,Photo Path\n")
+            fun q(v: String?): String = "\"" + v.orEmpty().replace("\"", "\"\"") + "\""
+            for (item in list) {
+                sb.append(item.index).append(',')
+                    .append(q(item.category)).append(',')
+                    .append(q(item.severity)).append(',')
+                    .append(q(item.finding)).append(',')
+                    .append(q(item.regulation)).append(',')
+                    .append(q(item.impact)).append(',')
+                    .append(q(item.correctiveAction)).append(',')
+                    .append(q(item.photoPath)).append('\n')
+            }
+            file.writeText(sb.toString(), Charsets.UTF_8)
+            file to "Checklist CSV saved: ${file.name} (${list.size} items)."
+        } catch (ignored: Exception) {
+            null to "Could not save the checklist CSV."
+        }
+    }
+
     // Builds a simple A4 PDF of all checklist items with their photos.
-    fun exportPdf(context: Context): Pair<File?, String> {
-        val list = items(context)
+    fun exportPdf(context: Context, category: String = ""): Pair<File?, String> {
+        val cleanCat = category.trim().uppercase()
+        val list = items(context, cleanCat)
         if (list.isEmpty()) return null to "The inspection checklist is empty."
         return try {
             val doc = PdfDocument()
@@ -229,7 +335,9 @@ object InspectionChecklist {
                     y = margin
                 }
 
-                canvas.drawText("MAPLE INSPECTION CHECKLIST", margin, y + 18f, titlePaint)
+                val title = if (cleanCat.isBlank() || cleanCat == "ALL") "MAPLE SAFETY & ENV INSPECTION CHECKLIST"
+                else "MAPLE $cleanCat INSPECTION CHECKLIST"
+                canvas.drawText(title, margin, y + 18f, titlePaint)
                 y += 34f
                 val date = SafetyReportManager.todayKey()
                 val location = SafetyReportManager.DEFAULT_LOCATION
@@ -239,11 +347,17 @@ object InspectionChecklist {
                 y += 16f
 
                 for (item in list) {
-                    val findingLines = wrap(item.finding, bodyPaint, contentW - 8f)
+                    val detail = buildString {
+                        append(item.finding)
+                        if (item.regulation.isNotBlank()) append("\nRegulation: ${item.regulation}")
+                        if (item.impact.isNotBlank()) append("\nHazard/Impact: ${item.impact}")
+                        if (item.correctiveAction.isNotBlank()) append("\nCorrective Action: ${item.correctiveAction}")
+                    }
+                    val findingLines = wrap(detail, bodyPaint, contentW - 8f)
                     val hasPhoto = !item.photoPath.isNullOrBlank() && File(item.photoPath).isFile
                     val textH = 16f + findingLines.size * 15f + if (hasPhoto) 140f else 0f
                     if (y + textH + 14f > pageH - margin) newPage()
-                    canvas.drawText("${item.index}. ${item.severity}", margin, y, labelPaint)
+                    canvas.drawText("${item.index}. [${item.category}] ${item.severity}", margin, y, labelPaint)
                     y += 15f
                     for (line in findingLines) {
                         canvas.drawText(line, margin + 8f, y, bodyPaint)
@@ -276,7 +390,8 @@ object InspectionChecklist {
                 }
                 canvas.drawText("Generated by Maple - Inspector: ______________", margin, pageH - 20f, headPaint)
                 doc.finishPage(page)
-                val file = File(SafetyReportManager.reportsDir(context), "inspection_checklist_$date.pdf")
+                val suffix = if (cleanCat.isBlank() || cleanCat == "ALL") "" else "_${cleanCat.lowercase()}"
+                val file = File(SafetyReportManager.reportsDir(context), "inspection_checklist_${date}${suffix}.pdf")
                 FileOutputStream(file).use { out -> doc.writeTo(out) }
                 file to "Checklist PDF saved: ${file.name} (${list.size} items)."
             } finally {

@@ -1351,6 +1351,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             val wantsMedia = RichMediaHelper.isImageGenerationPrompt(command) ||
                 RichMediaHelper.isVideoGenerationPrompt(command)
             if (!wantsMedia && currentPhoto == null) {
+                // Built-in SO1-SO4 / PCO guide, SAFETY and ENVIRONMENTAL finding detection + one-tap save.
+                val safetyEnvReply = SafetyEnvAnalyzer.handleCommand(this@MainActivity, command)
+                if (safetyEnvReply != null) {
+                    isGenerating = false
+                    ChatUiBridge.updateStatus("")
+                    appendAssistantMessage(safetyEnvReply, silent = stealth)
+                    return@launch
+                }
                 val reflexReply = DualBrainRouter.tryReflex(this@MainActivity, command)
                 if (reflexReply != null) {
                     isGenerating = false
@@ -2797,7 +2805,7 @@ private fun ControlsDialog(
                     Text("Action History & Undo")
                 }
                 OutlinedButton(onClick = onOpenChecklist, modifier = Modifier.fillMaxWidth()) {
-                    Text("Inspection Checklist")
+                    Text("Safety & Env Checklist (SO / PCO)")
                 }
                 OutlinedButton(onClick = onOpenBills, modifier = Modifier.fillMaxWidth()) {
                     Text("Bills & Due Dates")
@@ -3013,41 +3021,122 @@ private fun BillsDialog(onDismiss: () -> Unit) {
 @Composable
 private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    var categoryFilter by remember { mutableStateOf("ALL") }
     var items by remember { mutableStateOf(InspectionChecklist.items(ctx)) }
+    var input by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf("") }
+    var showGuide by remember { mutableStateOf(false) }
+    fun refresh() {
+        items = InspectionChecklist.items(ctx, categoryFilter)
+    }
+    if (showGuide) {
+        AlertDialog(
+            onDismissRequest = { showGuide = false },
+            title = { Text("SO & PCO Reference Guide") },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())
+                ) {
+                    Text(SafetyEnvReference.guideText(), style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { showGuide = false }) { Text("Close") } }
+        )
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Inspection Checklist") },
+        title = { Text("Safety & Env Checklist") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Say: item 3, loose guardrail near stairs, high risk. Snap a photo after to attach it. Say: finish checklist, to make the PDF.",
+                    "SO1-SO4 (DOLE RA 11058 / OSHS) and PCO (DENR-EMB DAO 2014-02). Type or say a finding; Maple detects SAFETY or ENVIRONMENTAL, severity, regulation, impact, and corrective action, then saves it in one tap.",
                     style = MaterialTheme.typography.bodySmall
                 )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    label = { Text("Finding (e.g. no helmet; oil spill near drain)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 2
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = {
+                            val q = input.trim()
+                            if (q.isBlank()) {
+                                notice = "Type a safety or environmental finding first."
+                            } else {
+                                val reply = SafetyEnvAnalyzer.recordFinding(ctx, q, source = "tab")
+                                notice = reply.take(500)
+                                input = ""
+                                refresh()
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Analyze & Save") }
+                    OutlinedButton(onClick = { showGuide = true }) { Text("SO & PCO Guide") }
+                }
+                // Category filter chips: All / Safety / Environmental.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "ALL" to "All",
+                        SafetyEnvReference.CATEGORY_SAFETY to "Safety",
+                        SafetyEnvReference.CATEGORY_ENVIRONMENTAL to "Environmental"
+                    ).forEach { (key, label) ->
+                        val selected = categoryFilter == key
+                        if (selected) {
+                            Button(onClick = { categoryFilter = key; refresh() }) { Text(label) }
+                        } else {
+                            OutlinedButton(onClick = { categoryFilter = key; refresh() }) { Text(label) }
+                        }
+                    }
+                }
                 if (notice.isNotBlank()) {
                     Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
                 Column(
-                    modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    modifier = Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     if (items.isEmpty()) {
-                        Text("No checklist items yet.", style = MaterialTheme.typography.bodySmall)
+                        Text("No findings for this category yet.", style = MaterialTheme.typography.bodySmall)
                     }
                     items.forEach { item ->
                         val photo = if (item.photoPath.isNullOrBlank()) "" else " (photo)"
                         Text(
-                            "${item.index}. [${item.severity}] ${item.finding}$photo",
+                            "${item.index}. [${item.category} / ${item.severity}] ${item.finding}$photo",
                             style = MaterialTheme.typography.bodySmall
                         )
+                        if (item.regulation.isNotBlank()) {
+                            Text("Law: ${item.regulation}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (item.impact.isNotBlank()) {
+                            Text("Impact: ${item.impact}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (item.correctiveAction.isNotBlank()) {
+                            Text("Fix: ${item.correctiveAction}", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(onClick = {
-                        val (_, msg) = InspectionChecklist.exportPdf(ctx)
+                        val cat = if (categoryFilter == "ALL") "" else categoryFilter
+                        val (_, msg) = InspectionChecklist.exportPdf(ctx, cat)
                         notice = msg
-                        items = InspectionChecklist.items(ctx)
+                        refresh()
                     }) { Text("Make PDF") }
+                    OutlinedButton(onClick = {
+                        val cat = if (categoryFilter == "ALL") "" else categoryFilter
+                        val (_, msg) = InspectionChecklist.exportCsv(ctx, cat)
+                        notice = msg
+                        refresh()
+                    }) { Text("Export CSV") }
+                    OutlinedButton(onClick = {
+                        val cat = if (categoryFilter == "ALL") "" else categoryFilter
+                        val file = SafetyReportManager.exportDailyPdf(ctx, SafetyReportManager.todayKey(), cat)
+                        notice = if (file != null) "Report PDF saved: ${file.name}" else "Could not save report PDF."
+                        refresh()
+                    }) { Text("Report PDF") }
                     OutlinedButton(onClick = {
                         InspectionChecklist.clear(ctx)
                         items = emptyList()

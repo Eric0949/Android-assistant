@@ -2428,9 +2428,35 @@ class FloatingAssistantService : Service() {
             runMission(steps, "Macro: $name")
             return true
         }
+        // Built-in SO1-SO4 and PCO reference guide (job descriptions, reports, laws).
+        SafetyEnvReference.referenceAnswer(clean)?.let { msg ->
+            mainHandler.post {
+                if (!stealth) {
+                    showLiveCard(msg)
+                    if (!AIAvatar.silentMode) AIAvatar.speak(msg, this@FloatingAssistantService)
+                }
+                if (!liveSessionActive && !isStandby && !isSleeping) {
+                    mainHandler.postDelayed({ listenForWakeWord() }, 1200L)
+                }
+            }
+            return true
+        }
         // Safety report voice triggers (PDF export + share).
         if (SafetyReportManager.isReportCommand(clean)) {
             handleSafetyReportCommand(SafetyReportManager.todayKey())
+            return true
+        }
+        // SAFETY and ENVIRONMENTAL finding detection + one-tap save (text, voice, checklist).
+        SafetyEnvAnalyzer.handleCommand(this, clean)?.let { msg ->
+            mainHandler.post {
+                if (!stealth) {
+                    showLiveCard(msg)
+                    if (!AIAvatar.silentMode) AIAvatar.speak(msg, this@FloatingAssistantService)
+                }
+                if (!liveSessionActive && !isStandby && !isSleeping) {
+                    mainHandler.postDelayed({ listenForWakeWord() }, 1400L)
+                }
+            }
             return true
         }
         // Screen-Eye context reader and PH Scam Shield voice checks.

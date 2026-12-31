@@ -35,7 +35,7 @@ object SafetyReportManager {
     const val STATUS_RESOLVED = "RESOLVED"
 
     private const val DB_NAME = "maple_safety.db"
-    private const val DB_VERSION = 1
+    private const val DB_VERSION = 2
     private const val TABLE = "safety_reports"
     private const val FOLDER = "safety_reports"
     private const val THUMB_MAX_DIM = 480
@@ -56,14 +56,18 @@ object SafetyReportManager {
         val status: String,
         val afterPhotoPath: String?,
         val closeoutNote: String?,
-        val rawReply: String
+        val rawReply: String,
+        val category: String = SafetyEnvReference.CATEGORY_SAFETY,
+        val regulation: String = ""
     )
 
     data class ParsedFinding(
         val finding: String,
         val severity: String,
         val risk: String,
-        val correctiveAction: String
+        val correctiveAction: String,
+        val category: String = SafetyEnvReference.CATEGORY_SAFETY,
+        val regulation: String = ""
     )
 
     private class SafetyDb(context: Context) : SQLiteOpenHelper(
@@ -85,7 +89,9 @@ object SafetyReportManager {
                     "status TEXT NOT NULL, " +
                     "after_photo_path TEXT, " +
                     "closeout_note TEXT, " +
-                    "raw_reply TEXT NOT NULL DEFAULT '')"
+                    "raw_reply TEXT NOT NULL DEFAULT '', " +
+                    "category TEXT NOT NULL DEFAULT 'SAFETY', " +
+                    "regulation TEXT NOT NULL DEFAULT '')"
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_safety_ts ON $TABLE(timestamp)")
         }
@@ -93,6 +99,10 @@ object SafetyReportManager {
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             // Additive migrations only. Never drop saved safety reports.
             if (oldVersion < 1) onCreate(db)
+            if (oldVersion < 2) {
+                try { db.execSQL("ALTER TABLE $TABLE ADD COLUMN category TEXT NOT NULL DEFAULT 'SAFETY'") } catch (ignored: Exception) {}
+                try { db.execSQL("ALTER TABLE $TABLE ADD COLUMN regulation TEXT NOT NULL DEFAULT ''") } catch (ignored: Exception) {}
+            }
         }
     }
 
@@ -125,6 +135,14 @@ object SafetyReportManager {
         }
     }
 
+    fun normalizeCategory(raw: String): String {
+        val upper = raw.uppercase()
+        return when {
+            upper.contains("ENV") || upper.contains("POLLUTION") || upper.contains("DENR") -> SafetyEnvReference.CATEGORY_ENVIRONMENTAL
+            else -> SafetyEnvReference.CATEGORY_SAFETY
+        }
+    }
+
     fun normalizeSeverity(raw: String): String {
         val upper = raw.uppercase()
         return when {
@@ -144,6 +162,8 @@ object SafetyReportManager {
         var severity = ""
         var risk = ""
         var corrective = ""
+        var category = ""
+        var regulation = ""
         var leftover = StringBuilder()
 
         fun capture(rest: String) {
@@ -159,8 +179,14 @@ object SafetyReportManager {
                     finding = clean.substringAfter(':').trim()
                 lower.startsWith("severity") && clean.contains(':') ->
                     severity = normalizeSeverity(clean.substringAfter(':'))
-                lower.startsWith("risk") && clean.contains(':') ->
+                (lower.startsWith("hazard/impact") || lower.startsWith("impact") ||
+                    lower.startsWith("risk")) && clean.contains(':') ->
                     risk = clean.substringAfter(':').trim()
+                (lower.startsWith("regulation") || lower.startsWith("law reference") ||
+                    lower.startsWith("rules")) && clean.contains(':') ->
+                    regulation = clean.substringAfter(':').trim()
+                lower.startsWith("category") && clean.contains(':') ->
+                    category = normalizeCategory(clean.substringAfter(':'))
                 (lower.startsWith("corrective action") || lower.startsWith("corrective") ||
                     lower.startsWith("action")) && clean.contains(':') ->
                     corrective = clean.substringAfter(':').trim()
@@ -189,7 +215,14 @@ object SafetyReportManager {
         if (finding.isBlank()) finding = "Unspecified finding"
         if (risk.isBlank()) risk = "Not stated."
         if (corrective.isBlank()) corrective = "Not stated."
-        return ParsedFinding(finding, severity, risk, corrective)
+        if (category.isBlank()) {
+            val combined = "$raw $finding".lowercase()
+            category = if (SafetyEnvAnalyzer.looksLikeFinding(combined) &&
+                (combined.contains("environmental") || combined.contains("waste") || combined.contains("spill") ||
+                    combined.contains("effluent") || combined.contains("emission") || combined.contains("denr"))
+            ) SafetyEnvReference.CATEGORY_ENVIRONMENTAL else SafetyEnvReference.CATEGORY_SAFETY
+        }
+        return ParsedFinding(finding, severity, risk, corrective, category, regulation)
     }
 
     // Extracts a concise closeout statement from a before/after reply.
@@ -280,6 +313,8 @@ object SafetyReportManager {
                 putNull("after_photo_path")
                 putNull("closeout_note")
                 put("raw_reply", raw.take(2000))
+                put("category", parsed.category)
+                put("regulation", parsed.regulation)
             }
             val id = database.insert(TABLE, null, values)
             if (id <= 0L) null else getById(context, id)
@@ -326,7 +361,9 @@ object SafetyReportManager {
             status = optStr("status").orEmpty().ifBlank { STATUS_OPEN },
             afterPhotoPath = optStr("after_photo_path"),
             closeoutNote = optStr("closeout_note"),
-            rawReply = if (rawIdx >= 0) c.getString(rawIdx).orEmpty() else ""
+            rawReply = if (rawIdx >= 0) c.getString(rawIdx).orEmpty() else "",
+            category = normalizeCategory(optStr("category").orEmpty()),
+            regulation = optStr("regulation").orEmpty()
         )
     }
 
@@ -359,6 +396,21 @@ object SafetyReportManager {
         } catch (ignored: Exception) {
             emptyList()
         }
+    }
+
+    fun listByCategory(context: Context, category: String, dateKey: String = ""): List<SafetyFinding> {
+        val clean = category.trim().uppercase()
+        val base = if (dateKey.isBlank()) listAll(context) else listByDate(context, dateKey)
+        if (clean.isBlank() || clean == "ALL") return base
+        return base.filter { it.category.equals(clean, ignoreCase = true) }
+    }
+
+    fun categoryCounts(context: Context, dateKey: String = ""): Map<String, Int> {
+        val base = if (dateKey.isBlank()) listAll(context) else listByDate(context, dateKey)
+        return mapOf(
+            SafetyEnvReference.CATEGORY_SAFETY to base.count { it.category == SafetyEnvReference.CATEGORY_SAFETY },
+            SafetyEnvReference.CATEGORY_ENVIRONMENTAL to base.count { it.category == SafetyEnvReference.CATEGORY_ENVIRONMENTAL }
+        )
     }
 
     // Marks one finding as RESOLVED with its after photo and closeout statement.
@@ -394,8 +446,12 @@ object SafetyReportManager {
         return markFindingResolved(context, findingId, path, closeoutReply)
     }
 
-    fun buildSummary(context: Context, dateKey: String = todayKey()): String {
-        val list = listByDate(context, dateKey)
+    fun buildSummary(context: Context, dateKey: String = todayKey(), category: String = ""): String {
+        val cleanCat = category.trim().uppercase()
+        val list = listByDate(context, dateKey).let { all ->
+            if (cleanCat.isBlank() || cleanCat == "ALL") all
+            else all.filter { it.category.equals(cleanCat, ignoreCase = true) }
+        }
         val total = list.size
         val open = list.count { it.status != STATUS_RESOLVED }
         val resolved = total - open
@@ -403,18 +459,27 @@ object SafetyReportManager {
         val high = list.count { it.severity == SEVERITY_HIGH }
         val med = list.count { it.severity == SEVERITY_MEDIUM }
         val low = list.count { it.severity == SEVERITY_LOW }
-        return "Safety log for $dateKey: $total finding${if (total == 1) "" else "s"}, " +
-            "$open open, $resolved resolved. Critical $crit, High $high, Medium $med, Low $low."
+        val safetyCount = list.count { it.category == SafetyEnvReference.CATEGORY_SAFETY }
+        val envCount = list.count { it.category == SafetyEnvReference.CATEGORY_ENVIRONMENTAL }
+        val label = if (cleanCat.isBlank() || cleanCat == "ALL") "Safety & Env log" else "$cleanCat log"
+        return "$label for $dateKey: $total finding${if (total == 1) "" else "s"}, " +
+            "$open open, $resolved resolved. Critical $crit, High $high, Medium $med, Low $low. " +
+            "Safety $safetyCount, Environmental $envCount."
     }
 
     // --- Export: CSV ---
 
-    fun exportCsv(context: Context, dateKey: String = todayKey()): File? {
-        val list = listByDate(context, dateKey)
+    fun exportCsv(context: Context, dateKey: String = todayKey(), category: String = ""): File? {
+        val cleanCat = category.trim().uppercase()
+        val list = listByDate(context, dateKey).let { all ->
+            if (cleanCat.isBlank() || cleanCat == "ALL") all
+            else all.filter { it.category.equals(cleanCat, ignoreCase = true) }
+        }
         return try {
-            val file = File(reportsDir(context), "safety_report_$dateKey.csv")
+            val suffix = if (cleanCat.isBlank() || cleanCat == "ALL") "" else "_${cleanCat.lowercase()}"
+            val file = File(reportsDir(context), "safety_report_${dateKey}${suffix}.csv")
             val sb = StringBuilder()
-            sb.append("ID,Timestamp,Date,Location,Latitude,Longitude,Finding,Severity,Risk,")
+            sb.append("ID,Timestamp,Date,Location,Latitude,Longitude,Category,Regulation,Finding,Severity,Risk,")
                 .append("Corrective Action,Status,Closeout Note,Photo Path,After Photo Path\n")
             val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = MANILA }
             fun q(value: String?): String {
@@ -429,6 +494,8 @@ object SafetyReportManager {
                     .append(q(f.locationLabel)).append(',')
                     .append(f.lat?.toString().orEmpty()).append(',')
                     .append(f.lon?.toString().orEmpty()).append(',')
+                    .append(q(f.category)).append(',')
+                    .append(q(f.regulation)).append(',')
                     .append(q(f.finding)).append(',')
                     .append(q(f.severity)).append(',')
                     .append(q(f.risk)).append(',')
@@ -447,8 +514,12 @@ object SafetyReportManager {
 
     // --- Export: multi-page A4 PDF report ---
 
-    fun exportDailyPdf(context: Context, dateKey: String = todayKey()): File? {
-        val list = listByDate(context, dateKey)
+    fun exportDailyPdf(context: Context, dateKey: String = todayKey(), category: String = ""): File? {
+        val cleanCat = category.trim().uppercase()
+        val list = listByDate(context, dateKey).let { all ->
+            if (cleanCat.isBlank() || cleanCat == "ALL") all
+            else all.filter { it.category.equals(cleanCat, ignoreCase = true) }
+        }
         return try {
             val doc = PdfDocument()
             try {
@@ -579,7 +650,9 @@ object SafetyReportManager {
             }
 
             // Header block.
-            canvas.drawText("MAPLE SAFETY INSPECTION REPORT", margin, y + 18f, titlePaint)
+            val reportTitle = if (cleanCat.isBlank() || cleanCat == "ALL") "MAPLE SAFETY & ENV INSPECTION REPORT"
+            else "MAPLE $cleanCat INSPECTION REPORT"
+            canvas.drawText(reportTitle, margin, y + 18f, titlePaint)
             y += 30f
             val total = list.size
             val open = list.count { it.status != STATUS_RESOLVED }
@@ -629,6 +702,7 @@ object SafetyReportManager {
                 val hasAfter = f.status == STATUS_RESOLVED &&
                     !f.afterPhotoPath.isNullOrBlank() && File(f.afterPhotoPath!!).isFile
                 val textBlockH = 16f +
+                    13f + wrap("${f.category}  ${f.regulation}", bodyPaint, innerW).size * 13f + 6f +
                     13f + wrap(f.finding, bodyPaint, innerW).size * 13f + 6f +
                     13f + wrap(f.risk, bodyPaint, innerW).size * 13f + 6f +
                     13f + wrap(f.correctiveAction, bodyPaint, innerW).size * 13f + 6f +
@@ -651,8 +725,9 @@ object SafetyReportManager {
                 canvas.drawText(badgeText, pageW - margin - 10f - badgeW / 2f, y - 1f, badgePaint)
                 y += 16f
 
+                drawLabeled("CATEGORY / REGULATION", "${f.category} - ${f.regulation}", innerX, innerW, bodyPaint)
                 drawLabeled("FINDING", f.finding, innerX, innerW, bodyPaint)
-                drawLabeled("RISK", f.risk, innerX, innerW, bodyPaint)
+                drawLabeled("HAZARD / IMPACT", f.risk, innerX, innerW, bodyPaint)
                 drawLabeled("CORRECTIVE ACTION", f.correctiveAction, innerX, innerW, bodyPaint)
                 if (!f.closeoutNote.isNullOrBlank()) {
                     drawLabeled("CLOSEOUT", f.closeoutNote!!, innerX, innerW, bodyPaint)
@@ -677,7 +752,8 @@ object SafetyReportManager {
             // Footer with page number on the final page too.
             drawFooter()
             doc.finishPage(page)
-            val file = File(reportsDir(context), "safety_report_$dateKey.pdf")
+            val suffixPdf = if (cleanCat.isBlank() || cleanCat == "ALL") "" else "_${cleanCat.lowercase()}"
+            val file = File(reportsDir(context), "safety_report_${dateKey}${suffixPdf}.pdf")
             FileOutputStream(file).use { out -> doc.writeTo(out) }
             file
             } finally {
@@ -717,7 +793,9 @@ object SafetyReportManager {
             "export the report", "export safety report", "export report",
             "safety log summary", "safety report", "safety log", "inspection report",
             "i-save sa report", "i-export ang report", "gawan mo ng report",
-            "report ng safety", "safety report ko", "export csv", "safety csv"
+            "report ng safety", "safety report ko", "export csv", "safety csv",
+            "environmental report", "safety and environmental report", "safety and env report",
+            "env report", "export findings", "export environmental findings", "export safety findings"
         )
         return phrases.any { t.contains(it) }
     }
@@ -728,17 +806,26 @@ object SafetyReportManager {
         if (!isReportCommand(query)) return null
         val lower = query.lowercase()
         val dateKey = todayKey()
-
+        val category = when {
+            lower.contains("environmental") || lower.contains("env ") || lower.contains("env report") ||
+                lower.contains("pco report") -> SafetyEnvReference.CATEGORY_ENVIRONMENTAL
+            lower.contains("safety") && !lower.contains("safety and env") && !lower.contains("safety and environmental") &&
+                !lower.contains("environmental") -> {
+                if (lower.contains("environmental") || lower.contains("env")) SafetyEnvReference.CATEGORY_ENVIRONMENTAL
+                else ""
+            }
+            else -> ""
+        }
         if (lower.contains("summary") && !lower.contains("export") && !lower.contains("pdf")) {
-            return buildSummary(context, dateKey)
+            return buildSummary(context, dateKey, category)
         }
         if (lower.contains("csv")) {
-            val file = exportCsv(context, dateKey)
-            val summary = buildSummary(context, dateKey)
+            val file = exportCsv(context, dateKey, category)
+            val summary = buildSummary(context, dateKey, category)
             return if (file != null) "$summary CSV saved: ${file.name}" else "I could not save the CSV report."
         }
-        val file = exportDailyPdf(context, dateKey)
-        val summary = buildSummary(context, dateKey)
+        val file = exportDailyPdf(context, dateKey, category)
+        val summary = buildSummary(context, dateKey, category)
         return if (file != null) "$summary PDF saved: ${file.name}" else "I could not save the PDF report."
     }
 }

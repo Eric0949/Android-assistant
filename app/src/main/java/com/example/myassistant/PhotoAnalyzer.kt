@@ -37,6 +37,12 @@ object PhotoAnalyzer {
         "ladder", "fall risk", "electrical", "exposed wire", "fire risk",
         "extinguisher", "blocked exit", "spill", "trip hazard", "housekeeping",
         "osh", "osha", "dole", "risk assessment", "near miss", "violation",
+        // Environmental / DENR-EMB cues (PCO scope).
+        "environmental", "environment", "env finding", "pollution", "polusyon",
+        "wastewater", "effluent", "emission", "smoke", "usok", "hazardous waste",
+        "hazwaste", "oil spill", "chemical spill", "spill", "leak", "estero",
+        "drainage", "discharge", "segregation", "basura", "marumi", "denr",
+        "dao 2014", "pco", "pollution control",
         // Tagalog / Taglish safety cues.
         "delikado", "mapanganib", "panganib", "aksidente", "ligtas",
         "safe ba", "safe ba ito", "may unsafe", "check mo kung may unsafe",
@@ -72,14 +78,17 @@ object PhotoAnalyzer {
         val q = userQuestion.trim()
         if (isSafetyQuestion(q)) {
             return """
-                You are a workplace and field safety inspector. Inspect the attached photo and answer this question: "$q"
+                You are a Philippine workplace safety (DOLE RA 11058 / OSHS) and environmental (DENR-EMB DAO 2014-02) inspector. Inspect the attached photo and answer this question: "$q"
                 Reply in this exact short format, easy to read aloud:
-                Finding: <visible unsafe condition or unsafe act>
+                Category: <SAFETY or ENVIRONMENTAL>
+                Finding: <visible unsafe condition, unsafe act, or environmental issue>
                 Severity: <CRITICAL, HIGH, MEDIUM, or LOW>
-                Risk: <what could happen: injury, fire, shock, fall, and so on>
-                Corrective Action: <immediate practical fix and required PPE or control>
+                Regulation: <specific Philippine law or standard, e.g. RA 11058 / DOLE DO 198-18 / OSHS Rule 1080, or RA 6969 / RA 9275 / RA 8749 / RA 9003 / DENR-EMB DAO 2014-02>
+                Hazard/Impact: <what could happen: injury, fire, shock, fall, pollution, health risk>
+                Corrective Action: <immediate practical fix and required PPE, control, or containment>
                 Rules:
-                - Report only hazards that are clearly visible in the photo. Do not invent issues.
+                - Report only hazards or environmental issues clearly visible in the photo. Do not invent issues.
+                - Use ENVIRONMENTAL for waste, spill, wastewater, smoke, odor, or permit issues; SAFETY for worker hazards.
                 - If the photo is blurry or dark, or shows no clear hazard, say so honestly.
                 - Keep each line short and concise. Use plain English.
             """.trimIndent()
@@ -466,7 +475,16 @@ object PhotoAnalyzer {
         } catch (ignored: Exception) {
             false
         }
+        val cleanQuestion = question.trim().ifBlank { "What is the safety finding in this photo?" }
         if (!onlineAvailable) {
+            if (safety) {
+                return@withContext AnalysisResult(
+                    true,
+                    SafetyEnvAnalyzer.offlinePhotoFallback(context, cleanQuestion),
+                    true,
+                    false
+                )
+            }
             return@withContext AnalysisResult(
                 false,
                 "You are offline. Connect to the internet, then ask again.",
@@ -475,6 +493,14 @@ object PhotoAnalyzer {
             )
         }
         if (!webEnabled) {
+            if (safety) {
+                return@withContext AnalysisResult(
+                    true,
+                    SafetyEnvAnalyzer.offlinePhotoFallback(context, cleanQuestion),
+                    true,
+                    false
+                )
+            }
             return@withContext AnalysisResult(
                 false,
                 "Web AI is turned off. Turn it on in Settings > Web AI URL Bridge, then ask again.",
@@ -482,10 +508,9 @@ object PhotoAnalyzer {
                 false
             )
         }
-        val cleanQuestion = question.trim().ifBlank { "What is the safety finding in this photo?" }
         android.util.Log.d("MapleScreenRead", "PhotoAnalyzer screenshot sent: jpegBytes=${jpegBytes.size} prompt=${buildAnalysisPrompt(cleanQuestion).take(200)}")
         val prompt = buildAnalysisPrompt(cleanQuestion)
-        onStatusUpdate(if (safety) "Inspecting safety..." else "Inspecting photo...")
+        onStatusUpdate(if (safety) "Inspecting safety and environment..." else "Inspecting photo...")
         val result = LocalAiBridge.ask(
             context = context,
             userPrompt = prompt,
@@ -495,7 +520,20 @@ object PhotoAnalyzer {
         )
         val usedWeb = result.source == "web_ai_bridge"
         val ok = usedWeb && result.reply.isNotBlank()
-        AnalysisResult(ok, result.reply, safety, usedWeb)
+        if (ok) {
+            val enriched = if (safety) SafetyEnvAnalyzer.enrichReply(result.reply, cleanQuestion) else result.reply
+            return@withContext AnalysisResult(true, enriched, safety, true)
+        }
+        // Web AI failed or gave no reply: fall back to the offline safety/environmental rule engine.
+        if (safety) {
+            return@withContext AnalysisResult(
+                true,
+                SafetyEnvAnalyzer.offlinePhotoFallback(context, cleanQuestion),
+                true,
+                false
+            )
+        }
+        AnalysisResult(false, result.reply, safety, usedWeb)
     }
 
     // Before vs. After closeout compare: composites both photos into one labeled JPEG,
