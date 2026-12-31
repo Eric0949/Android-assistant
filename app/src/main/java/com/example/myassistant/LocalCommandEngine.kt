@@ -29,6 +29,33 @@ object LocalCommandEngine {
             return reply
         }
 
+        // Bill due-date tracker commands.
+        BillTracker.handleCommand(context, q)?.let { reply ->
+            ActionHistoryStore.log(context, "Bills", reply.take(120))
+            return reply
+        }
+
+        // Offline question queue commands.
+        OfflineQuestionQueue.handleCommand(context, q)?.let { reply ->
+            return reply
+        }
+
+        // Smart battery / temperature quiet mode toggle.
+        if (lower == "quiet mode on" || lower == "battery quiet mode on" ||
+            lower == "auto quiet mode on" || lower == "smart quiet mode on"
+        ) {
+            BatteryQuietMode.setEnabled(context, true)
+            ActionHistoryStore.log(context, "Quiet mode", "enabled")
+            return "Battery quiet mode is on."
+        }
+        if (lower == "quiet mode off" || lower == "battery quiet mode off" ||
+            lower == "auto quiet mode off" || lower == "smart quiet mode off"
+        ) {
+            BatteryQuietMode.setEnabled(context, false)
+            ActionHistoryStore.log(context, "Quiet mode", "disabled")
+            return "Battery quiet mode is off."
+        }
+
         // Volume percent command (records old value for Undo).
         Regex("(?i)^(?:set |change |turn )?volume (?:to )?(\\d{1,3})%?$").find(q)?.let { m ->
             val pct = m.groupValues[1].toInt().coerceIn(0, 100)

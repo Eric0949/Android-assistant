@@ -1107,6 +1107,10 @@ class FloatingAssistantService : Service() {
     private var lastMorningBriefingCheckAt = 0L
     private var lastGhostPollAt = 0L
     private var lastAutoModeCheckAt = 0L
+    private var lastQuietCheckAt = 0L
+    private var lastQueueFlushAt = 0L
+    private var lastBillCheckAt = 0L
+    private var lastQuietReason = ""
     private var lastEmotionNudgeAt = 0L
     private var lastBubbleTapAt = 0L
     private var bubbleTapRunnable: Runnable? = null
@@ -1185,6 +1189,18 @@ class FloatingAssistantService : Service() {
                     lastAutoModeCheckAt = now
                     maybeAutoMode()
                 }
+                if (now - lastQuietCheckAt >= 15000L) {
+                    lastQuietCheckAt = now
+                    maybeQuietMode()
+                }
+                if (now - lastQueueFlushAt >= 15000L) {
+                    lastQueueFlushAt = now
+                    maybeAnswerQueuedQuestion()
+                }
+                if (now - lastBillCheckAt >= 300000L) {
+                    lastBillCheckAt = now
+                    maybeBillReminder()
+                }
                 if (!liveSessionActive && !isSleeping && !isStandby && now - lastGhostPollAt >= 4500L) {
                     lastGhostPollAt = now
                     refreshGhostPrediction()
@@ -1192,6 +1208,39 @@ class FloatingAssistantService : Service() {
             }
             mainHandler.postDelayed(this, 900L)
         }
+    }
+
+    // Smart battery / temperature quiet mode: goes to Silent mode once per cause.
+    private fun maybeQuietMode() {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        val reason = BatteryQuietMode.quietReason(this)
+        if (reason == null) {
+            lastQuietReason = ""
+            return
+        }
+        if (reason == lastQuietReason || isStandby || isSleeping) return
+        lastQuietReason = reason
+        ActionHistoryStore.log(this, "Quiet mode", reason)
+        Toast.makeText(this, "Quiet mode: $reason", Toast.LENGTH_SHORT).show()
+        enterStandbyMode()
+    }
+
+    // Answers saved offline questions when the connection is back.
+    private fun maybeAnswerQueuedQuestion() {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        if (liveSessionActive || isSleeping || isStandby || modelSpeaking) return
+        if (!LlmClient.isOnline(this)) return
+        val next = OfflineQuestionQueue.popNext(this) ?: return
+        runLocalAiTurn(next)
+    }
+
+    private fun maybeBillReminder() {
+        if (isStandby || isSleeping) return
+        val mode = currentLookMode()
+        if (mode == MapleHudMode.STEALTH || mode == MapleHudMode.SILENT) return
+        val text = BillTracker.dueReminder(this) ?: return
+        ActionHistoryStore.log(this, "Bill reminder", text.take(120))
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
     }
 
     // --- Lifecycle ---

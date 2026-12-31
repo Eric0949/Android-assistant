@@ -174,6 +174,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private val messages = ChatUiBridge.messages
     private var promptInput by mutableStateOf("")
+    private var clipboardText by mutableStateOf("")
+    private var lastDismissedClipboard by mutableStateOf("")
     private var isGenerating by mutableStateOf(false)
     private var isListening by mutableStateOf(false)
     private var speakReplies by mutableStateOf(false)
@@ -191,6 +193,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var showPrivacyRulesDialog by mutableStateOf(false)
     private var showActionHistoryDialog by mutableStateOf(false)
     private var showChecklistDialog by mutableStateOf(false)
+    private var showBillsDialog by mutableStateOf(false)
     private var showWakeDialog by mutableStateOf(false)
     private var showAppsDialog by mutableStateOf(false)
     private var showMemoryDialog by mutableStateOf(false)
@@ -221,6 +224,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var voiceLockEnabled by mutableStateOf(false)
     private var autoReplyEnabled by mutableStateOf(false)
     private var autopilotEnabled by mutableStateOf(false)
+    private var quietModeEnabled by mutableStateOf(true)
     private var enrolledPitchHz by mutableFloatStateOf(0f)
     private var voiceProfileNames by mutableStateOf(emptyList<String>())
 
@@ -312,6 +316,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         voiceLockEnabled = VoiceProfileManager.isVoiceLockEnabled(this)
         autoReplyEnabled = StyleMemoryStore.isAutoReplyEnabled(this)
         autopilotEnabled = Autopilot.isEnabled(this)
+        quietModeEnabled = BatteryQuietMode.isEnabled(this)
         enrolledPitchHz = VoiceProfileManager.getEnrolledPitch(this)
         voiceProfileNames = VoiceProfileManager.listVoiceProfiles(this).map { it.name }
 
@@ -556,6 +561,41 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
+                        if (clipboardText.isNotBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(themeColors.surfaceVariant)
+                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Copied: " + clipboardText.replace("\n", " ").take(60),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = themeColors.onSurface,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = {
+                                    promptInput = clipboardText
+                                    clipboardText = ""
+                                }) { Text("Paste") }
+                                if (clipboardText.contains("http", true) ||
+                                    clipboardText.contains("www.", true)
+                                ) {
+                                    TextButton(onClick = {
+                                        val clip = clipboardText
+                                        clipboardText = ""
+                                        submitUserPrompt("scan this link $clip")
+                                    }) { Text("Check link") }
+                                }
+                                TextButton(onClick = {
+                                    lastDismissedClipboard = clipboardText
+                                    clipboardText = ""
+                                }) { Text("Dismiss") }
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -710,6 +750,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 Autopilot.setEnabled(this@MainActivity, next)
                                 autopilotEnabled = next
                             },
+                            quietModeEnabled = quietModeEnabled,
+                            onToggleQuietMode = {
+                                val next = !quietModeEnabled
+                                BatteryQuietMode.setEnabled(this@MainActivity, next)
+                                quietModeEnabled = next
+                            },
+                            onOpenBills = { showControlsSheet = false; showBillsDialog = true },
                             onCycleLocale = {
                                 val next = when (currentLocale) {
                                     "en-PH" -> "fil-PH"
@@ -862,6 +909,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     if (showChecklistDialog) {
                         InspectionChecklistDialog { showChecklistDialog = false }
                     }
+                    if (showBillsDialog) {
+                        BillsDialog { showBillsDialog = false }
+                    }
                     if (showWakeDialog) {
                         WakeWordDialog(
                             currentWord = currentWakeWord,
@@ -920,6 +970,27 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshClipboardPreview()
+    }
+
+    private fun refreshClipboardPreview() {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            val clip = cm?.primaryClip
+            if (clip != null && clip.itemCount > 0) {
+                val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() && text.length <= 400 &&
+                    text != lastDismissedClipboard && text != promptInput.trim()
+                ) {
+                    clipboardText = text
+                }
+            }
+        } catch (ignored: Exception) {
         }
     }
 
@@ -2225,6 +2296,9 @@ private fun ControlsDialog(
     voiceLockEnabled: Boolean,
     autoReplyEnabled: Boolean,
     autopilotEnabled: Boolean,
+    quietModeEnabled: Boolean,
+    onToggleQuietMode: () -> Unit,
+    onOpenBills: () -> Unit,
     enrolledPitchHz: Float,
     voiceProfileNames: List<String>,
     appCount: Int,
@@ -2322,6 +2396,12 @@ private fun ControlsDialog(
                 }
                 OutlinedButton(onClick = onOpenChecklist, modifier = Modifier.fillMaxWidth()) {
                     Text("Inspection Checklist")
+                }
+                OutlinedButton(onClick = onOpenBills, modifier = Modifier.fillMaxWidth()) {
+                    Text("Bills & Due Dates")
+                }
+                OutlinedButton(onClick = onToggleQuietMode, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (quietModeEnabled) "Battery Quiet Mode: ON" else "Battery Quiet Mode: OFF")
                 }
                 OutlinedButton(onClick = onOpenAccessibility, modifier = Modifier.fillMaxWidth()) {
                     Text("Accessibility Screen Control")
@@ -2452,6 +2532,75 @@ private fun ActionHistoryDialog(onDismiss: () -> Unit) {
                         entries = emptyList()
                         notice = "History cleared."
                     }) { Text("Clear") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+    )
+}
+
+@Composable
+private fun BillsDialog(onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var bills by remember { mutableStateOf(BillTracker.bills(ctx)) }
+    var notice by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Bills & Due Dates") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Say: add bill electric 1500 due 2027-01-05. Or say: paid bill electric. Maple reminds you on the due date.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (notice.isNotBlank()) {
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+                Column(
+                    modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (bills.isEmpty()) {
+                        Text("No bills saved yet.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    bills.forEach { bill ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            val amount = if (bill.amount.isBlank()) "" else " ${bill.amount}"
+                            val status = if (bill.paid) "paid" else bill.dueDate
+                            Text(
+                                "${bill.name}$amount - $status",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (!bill.paid) {
+                                TextButton(onClick = {
+                                    BillTracker.markPaid(ctx, bill.name)
+                                    bills = BillTracker.bills(ctx)
+                                    notice = "${bill.name} marked as paid."
+                                }) { Text("Paid") }
+                            }
+                            TextButton(onClick = {
+                                BillTracker.remove(ctx, bill.name)
+                                bills = BillTracker.bills(ctx)
+                                notice = "Deleted ${bill.name}."
+                            }) { Text("Delete") }
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        BillTracker.clear(ctx)
+                        bills = emptyList()
+                        notice = "All bills cleared."
+                    }) { Text("Clear all") }
+                    OutlinedButton(onClick = {
+                        bills = BillTracker.bills(ctx)
+                        notice = ""
+                    }) { Text("Refresh") }
                 }
             }
         },

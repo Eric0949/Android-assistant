@@ -61,7 +61,11 @@ object FastDecisionRouter {
         "is this a scam", "check this link", "safety report", "export report",
         "daily report", "anong oras", "anong araw",
         "item ", "checklist", "finish inspection", "finish checklist",
-        "add checklist", "clear checklist", "export checklist"
+        "add checklist", "clear checklist", "export checklist",
+        "add bill ", "new bill ", "bills", "due bills", "list bills", "my bills",
+        "paid bill ", "mark bill ", "delete bill ", "remove bill ", "clear bills",
+        "queued questions", "pending questions", "offline questions", "clear queued",
+        "quiet mode ", "battery quiet mode", "auto quiet mode", "smart quiet mode"
     )
 
     private val OFFLINE_EXACT = setOf(

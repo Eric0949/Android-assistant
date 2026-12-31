@@ -176,6 +176,17 @@ object LocalAiBridge {
             }
         }
 
+        if (!online) {
+            val queued = OfflineQuestionQueue.enqueue(context, clean)
+            if (queued) {
+                return AskResult(
+                    true,
+                    "I am offline. I saved your question: ${clean.take(90)}. I will answer it when online. " +
+                        "Local commands still work: ${OfflineCommandEngine.offlineHelpMessage()}",
+                    source = "offline_queue"
+                )
+            }
+        }
         val message = if (!online) {
             "I am offline. I can still do local commands: ${OfflineCommandEngine.offlineHelpMessage()}"
         } else {
