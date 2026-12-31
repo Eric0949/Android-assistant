@@ -28,8 +28,18 @@ object ScamShield {
     )
 
     private val RAW_IP_REGEX = Regex(
-        "\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?::\\d+)?(?:/\\S*)?"
+        "\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?(?:/\\S*)?"
     )
+
+    // Every octet must be 0..255, so version numbers like 1.2.3.400 do not count.
+    private fun isValidIpv4(rawHost: String): Boolean {
+        val host = rawHost.substringBefore(':').substringBefore('/')
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { p ->
+            p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() ?: -1) in 0..255
+        }
+    }
     private val PUNYCODE_REGEX = Regex("(?i)\\bxn--[a-z0-9-]+")
 
     private val SUSPICIOUS_TLDS = listOf(
@@ -52,8 +62,8 @@ object ScamShield {
         "chinabank.ph", "rcbc.com", "pnb.com.ph", "eastwestbanker.com",
         "gotyme.com.ph", "seabank.ph", "cimbbank.com.ph", "tonikbank.ph",
         "diskar-tech.com", "lbc.com.ph", "jtexpress.ph", "shopee.ph", "shopee.com",
-        "lazada.com.ph", "lazada.com", "tiktok.com", "spx.ph", "flashexpress.ph",
-        "ninjavan.co", "2go.com.ph"
+        "lazada.com.ph", "lazada.com", "tiktok.com", "tiktokshop.com", "spx.ph",
+        "flashexpress.ph", "ninjavan.co", "2go.com.ph"
     )
 
     private val FINANCE_WORDS = listOf(
@@ -112,7 +122,9 @@ object ScamShield {
             val u = m.value.trimEnd('.', ',', ';', ')', ']', '!', '?')
             if (u.isNotBlank()) urls.add(u)
         }
-        RAW_IP_REGEX.findAll(raw).forEach { m -> urls.add(m.value) }
+        RAW_IP_REGEX.findAll(raw).forEach { m ->
+            if (isValidIpv4(hostOf(m.value))) urls.add(m.value)
+        }
 
         var score = 0
 
@@ -122,7 +134,7 @@ object ScamShield {
         }
         for (url in urls) {
             val host = hostOf(url)
-            if (RAW_IP_REGEX.matches(url.substringBefore('/'))) {
+            if (isValidIpv4(host)) {
                 score += 3
                 reasons.add("Raw IP address link")
             }
@@ -144,10 +156,11 @@ object ScamShield {
                 score += 2
                 reasons.add("Suspicious domain ending (.${host.substringAfterLast('.')})")
             }
-            val labels = host.split('.').map { it.replace("-", "") }.filter { it.isNotEmpty() }
+            // Label-token match only: "himalaya.com" must not match "maya".
+            val labels = host.lowercase().split('.', '-').filter { it.isNotEmpty() }
             val namedBrand = BRANDS.firstOrNull { brand ->
                 val key = brand.replace(" ", "").replace("&", "")
-                labels.any { label -> label == key || label.startsWith(key) }
+                labels.any { label -> label == key }
             }
             if (namedBrand != null && OFFICIAL_DOMAINS.none { host == it || host.endsWith(".$it") }) {
                 score += 4

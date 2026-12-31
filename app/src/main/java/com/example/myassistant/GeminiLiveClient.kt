@@ -37,18 +37,43 @@ class GeminiLiveClient(
     private val onInterrupted: () -> Unit = {}
 ) {
     companion object {
-        const val DEFAULT_LIVE_MODEL = "models/gemini-3.8-live"
+        // Fast real-time audio model: no extended thinking overhead.
+        const val DEFAULT_LIVE_MODEL = "models/gemini-4-live"
         // Turn detection (server-side VAD) tuning constants.
         const val VAD_START_SENSITIVITY = "START_SENSITIVITY_HIGH"
         const val VAD_END_SENSITIVITY = "END_SENSITIVITY_HIGH"
         const val VAD_PREFIX_PADDING_MS = 100
-        const val VAD_SILENCE_DURATION_MS = 800
+        const val VAD_SILENCE_DURATION_MS = 850
+        const val VAD_SILENCE_MIN_MS = 400
+        const val VAD_SILENCE_MAX_MS = 1400
         const val DICTATION_VAD_SILENCE_DURATION_MS = 1150
-        const val FALLBACK_LIVE_MODEL = "models/gemini-4-live"
+        const val FALLBACK_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         const val PRODUCTION_LIVE_MODEL = "models/gemini-live-1"
         const val THINKING_LIVE_MODEL = "models/gemini-3.8-live-extended-thinking"
         const val LEGACY_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
         private const val THINKING_LEVEL = "LOW"
+        private const val KEY_VAD_SILENCE_MS = "vad_silence_ms"
+
+        // User-adjustable end-of-speech silence window, clamped to 400..1400 ms.
+        fun userVadSilenceMs(context: Context): Int = try {
+            context.applicationContext
+                .getSharedPreferences(LIVE_PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_VAD_SILENCE_MS, VAD_SILENCE_DURATION_MS)
+                .coerceIn(VAD_SILENCE_MIN_MS, VAD_SILENCE_MAX_MS)
+        } catch (ignored: Exception) {
+            VAD_SILENCE_DURATION_MS
+        }
+
+        fun setUserVadSilenceMs(context: Context, valueMs: Int) {
+            try {
+                context.applicationContext
+                    .getSharedPreferences(LIVE_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_VAD_SILENCE_MS, valueMs.coerceIn(VAD_SILENCE_MIN_MS, VAD_SILENCE_MAX_MS))
+                    .apply()
+            } catch (ignored: Exception) {
+            }
+        }
         private const val MAX_WS_FRAME_BYTES = 4L * 1024L * 1024L
         private const val LIVE_PREFS = "maple_live_prefs"
         private const val KEY_LIVE_MODEL = "last_working_live_model"
@@ -202,11 +227,11 @@ class GeminiLiveClient(
             }
             val candidates = listOf(
                 cached,
-                LEGACY_LIVE_MODEL,
+                DEFAULT_LIVE_MODEL,
                 modelId,
+                LEGACY_LIVE_MODEL,
                 FALLBACK_LIVE_MODEL,
-                PRODUCTION_LIVE_MODEL,
-                THINKING_LIVE_MODEL
+                PRODUCTION_LIVE_MODEL
             )
                 .filter { it.isNotBlank() }
                 .map { raw ->
@@ -751,7 +776,8 @@ class GeminiLiveClient(
             replyRule + autopilotRule + observeRule + upgradeBlock +
             "$opinionRules $longTermMem $mem Installed apps: $apps. " +
             "The screen is not described in this prompt. Use the live screenshots you receive, and call read_screen for exact labels and coordinates of the current screen."
-        val thinkingModel = isThinkingModel()
+        // Thinking config is skipped for the fast live models (gemini-4-live and native audio).
+        val thinkingModel = isThinkingModel() && !activeModelId.contains("4-live")
         val normalizedModel = if (activeModelId.startsWith("models/")) activeModelId else "models/$activeModelId"
         // SILENT mode uses TEXT modality (no audio output) to save tokens and data.
         val generationConfig = JSONObject()
@@ -1246,17 +1272,24 @@ class GeminiLiveClient(
             }
             try {
                 val responses = JSONArray()
+                var cancelledMidBatch = false
                 for (i in 0 until calls.length()) {
                     val c = calls.getJSONObject(i)
                     val id = c.optString("id")
                     val name = c.optString("name")
-                    if (CommandCancel.isCancelled()) {
-                        // Reply for every call ID so the Live turn does not stall.
+                    if (cancelledMidBatch || CommandCancel.isCancelled()) {
+                        cancelledMidBatch = true
+                        // Reply for every remaining call ID so the Live turn does not stall.
                         responses.put(
                             JSONObject()
                                 .put("id", id)
                                 .put("name", name)
-                                .put("response", JSONObject().put("result", "Cancelled by the user. The command was stopped."))
+                                .put(
+                                    "response",
+                                    JSONObject()
+                                        .put("result", "cancelled_by_user")
+                                        .put("cancelled_by_user", true)
+                                )
                         )
                         continue
                     }
@@ -1265,6 +1298,9 @@ class GeminiLiveClient(
                     Log.d("MapleDecision", "executing tool $name args=${args.take(300)}")
                     val result = try {
                         ToolExecutor.executeTool(context, name, args)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        cancelledMidBatch = true
+                        "cancelled_by_user"
                     } catch (e: Exception) {
                         "Tool failed: ${e.message ?: name}"
                     }

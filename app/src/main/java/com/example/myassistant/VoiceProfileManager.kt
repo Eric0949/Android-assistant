@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -683,12 +684,52 @@ object VoiceProfileManager {
                 "capture[$tag]: captured=${result.size} samples (${result.size * 1000 / SAMPLE_RATE}ms), " +
                     "rms=${rms}, peak=$peak, clipCount=$clipCount, offset=$offset"
             )
+            dumpPcmToFile(context, tag, result)
         } else {
             Log.w("MapleVoice", "capture[$tag]: no audio captured (offset=$offset)")
         }
 
         if (switchedMode) try { audioManager?.mode = prevMode } catch (ignored: Exception) {}
         return result
+    }
+
+    // Debug-only clip dump. Release builds never write voice audio to disk.
+    // Clips live in cacheDir/voice_debug and only the 3 newest files are kept.
+    private fun dumpPcmToFile(context: Context, tag: String, samples: ShortArray) {
+        if (!BuildConfig.DEBUG) return
+        try {
+            val dir = File(context.applicationContext.cacheDir, "voice_debug").apply { mkdirs() }
+            val safeTag = tag.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifEmpty { "clip" }
+            val out = File(dir, "${safeTag}_${System.currentTimeMillis()}.wav")
+            val dataBytes = samples.size * 2
+            val header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray())
+                putInt(36 + dataBytes)
+                put("WAVE".toByteArray())
+                put("fmt ".toByteArray())
+                putInt(16)
+                putShort(1)
+                putShort(1)
+                putInt(SAMPLE_RATE)
+                putInt(SAMPLE_RATE * 2)
+                putShort(2)
+                putShort(16)
+                put("data".toByteArray())
+                putInt(dataBytes)
+            }.array()
+            val body = ByteArray(dataBytes)
+            for (i in samples.indices) {
+                val v = samples[i].toInt()
+                body[i * 2] = (v and 0xFF).toByte()
+                body[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+            }
+            out.outputStream().use { it.write(header); it.write(body) }
+            val clips = dir.listFiles { f -> f.isFile && f.name.endsWith(".wav") }
+                ?.sortedByDescending { it.lastModified() }
+                ?: emptyList()
+            clips.drop(3).forEach { old -> try { old.delete() } catch (ignored: Exception) {} }
+        } catch (ignored: Exception) {
+        }
     }
 
     // Shared live mic ring: the live session pushes every mic chunk here, so

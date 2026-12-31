@@ -180,7 +180,7 @@ class LlmClient(
         }
 
         fun loadFromPrefs(context: Context): LlmClient {
-            val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+            val prefs = SecurePrefs.get(context, "llm_prefs")
             val url = prefs.getString("base_url", DEFAULT_BASE_URL).orEmpty().ifBlank { DEFAULT_BASE_URL }
             val key = prefs.getString("api_key", "").orEmpty().trim()
             val mod = normalizeModel(prefs.getString("model", DEFAULT_MODEL).orEmpty())
@@ -190,7 +190,7 @@ class LlmClient(
         fun saveToPrefs(context: Context, baseUrl: String, apiKey: String, model: String) {
             cachedWorkingModel = null
             val cleanedUrl = baseUrl.trim().trimEnd('/').ifBlank { DEFAULT_BASE_URL }
-            context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE).edit()
+            SecurePrefs.get(context, "llm_prefs").edit()
                 .putString("base_url", cleanedUrl)
                 .putString("api_key", apiKey.trim())
                 .putString("model", normalizeModel(model))
@@ -200,7 +200,7 @@ class LlmClient(
         // Model discovery
 
         fun resolveGeminiKey(context: Context): String {
-            val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+            val prefs = SecurePrefs.get(context, "llm_prefs")
             val primaryUrl = prefs.getString("base_url", "").orEmpty()
             val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
             if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis", ignoreCase = true))) {
@@ -475,7 +475,7 @@ class LlmClient(
                 return false to "No Gemini API key found. Open Settings > API Pool and tap Save."
             }
             val savedModel = normalizeModel(
-                context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+                SecurePrefs.get(context, "llm_prefs")
                     .getString("model", DEFAULT_MODEL)
                     .orEmpty()
             )

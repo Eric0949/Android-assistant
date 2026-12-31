@@ -10,6 +10,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import org.json.JSONObject
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -245,12 +246,9 @@ object AIAvatar {
             val params = Bundle()
             ttsSpeaking = true
             val queueMode = if (enqueue) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
-            val utteranceId = if (enqueue) {
-                "maple_avatar_tts_${++utteranceSeq}"
-            } else {
-                pendingUtterances.clear()
-                "maple_avatar_tts_${++utteranceSeq}"
-            }
+            if (!enqueue) pendingUtterances.clear()
+            // Unique ID for every queued segment, so lip-sync ends cleanly after multi-line replies.
+            val utteranceId = "maple_tts_${UUID.randomUUID()}"
             pendingUtterances.add(utteranceId)
             val speakResult = tts?.speak(clean, queueMode, params, utteranceId)
             if (speakResult == TextToSpeech.ERROR) {
@@ -260,6 +258,18 @@ object AIAvatar {
             // TTS is not ready yet: speak this line as soon as it is ready.
             pendingSpeech = clean
         }
+    }
+
+    // Stop TTS and lip-sync at once, for example on a user barge-in.
+    fun stopSpeaking() {
+        pendingUtterances.clear()
+        pendingSpeech = null
+        ttsSpeaking = false
+        try { tts?.stop() } catch (ignored: Exception) {}
+        stopLipSyncLoop()
+        setVisemes(0f, 0f, 0f)
+        setAudioLevel(0f)
+        if (state == AvatarState.RESPONDING) setState("idle")
     }
 
     private fun finishUtterance(utteranceId: String?) {

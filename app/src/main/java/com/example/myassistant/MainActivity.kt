@@ -111,6 +111,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.util.Locale
@@ -166,6 +167,60 @@ object HudStyleStore {
         "EMERALD" -> Triple(16, 185, 129) to Triple(132, 204, 22)
         else -> Triple(255, 184, 28) to Triple(234, 88, 12)
     }
+}
+
+private data class ModeUiPalette(
+    val accent: Color,
+    val secondary: Color,
+    val background: Color,
+    val surface: Color,
+    val variant: Color,
+    val onSurface: Color,
+    val muted: Color,
+    val border: Color
+)
+
+private fun modePalette(mode: MapleHudMode): ModeUiPalette = when (mode) {
+    MapleHudMode.STANDARD -> ModeUiPalette(
+        accent = Color(0xFF38BDF8),
+        secondary = Color(0xFF6366F1),
+        background = Color(0xFF04121E),
+        surface = Color(0xFF0A1C2C),
+        variant = Color(0xFF10283C),
+        onSurface = Color(0xFFE6F4FF),
+        muted = Color(0xFF8FB3CC),
+        border = Color(0xFF1E4059)
+    )
+    MapleHudMode.STEALTH -> ModeUiPalette(
+        accent = Color(0xFF10B981),
+        secondary = Color(0xFF34D399),
+        background = Color(0xFF03140F),
+        surface = Color(0xFF072018),
+        variant = Color(0xFF0C3024),
+        onSurface = Color(0xFFE6FFF7),
+        muted = Color(0xFF7FB8A4),
+        border = Color(0xFF14503C)
+    )
+    MapleHudMode.SILENT -> ModeUiPalette(
+        accent = Color(0xFF94A3B8),
+        secondary = Color(0xFF64748B),
+        background = Color(0xFF0D1015),
+        surface = Color(0xFF161A21),
+        variant = Color(0xFF1F252E),
+        onSurface = Color(0xFFE2E8F0),
+        muted = Color(0xFF7C8798),
+        border = Color(0xFF2C3440)
+    )
+    MapleHudMode.AUTOPILOT -> ModeUiPalette(
+        accent = Color(0xFFF59E0B),
+        secondary = Color(0xFFFBBF24),
+        background = Color(0xFF171004),
+        surface = Color(0xFF231908),
+        variant = Color(0xFF33250C),
+        onSurface = Color(0xFFFFF4DB),
+        muted = Color(0xFFC7A76A),
+        border = Color(0xFF553D14)
+    )
 }
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
@@ -342,18 +397,33 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
 
         setContent {
-            val primaryAccent = Color(0xFF0A84FF)
-            val secondaryAccent = Color(0xFFBF5AF2)
+            // Mode-reactive theme: STANDARD sky, STEALTH emerald, SILENT slate, AUTOPILOT amber.
+            var activeHudMode by remember { mutableStateOf(AIAvatar.hudMode) }
+            var liveRunning by remember { mutableStateOf(FloatingAssistantService.isLiveSessionActive()) }
+            var avatarConfigRev by remember { mutableStateOf(0) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    val m = AIAvatar.hudMode
+                    if (m != activeHudMode) activeHudMode = m
+                    val r = FloatingAssistantService.isLiveSessionActive()
+                    if (r != liveRunning) liveRunning = r
+                    delay(300)
+                }
+            }
+            val modePal = modePalette(activeHudMode)
+            val primaryAccent = modePal.accent
+            val secondaryAccent = modePal.secondary
             val themeColors = darkColorScheme(
                 primary = primaryAccent,
-                onPrimary = Color.White,
+                onPrimary = Color.Black,
                 secondary = secondaryAccent,
-                background = Color(0xFF000000),
-                surface = Color(0xFF141416),
-                surfaceVariant = Color(0xFF1C1C1E),
+                background = modePal.background,
+                surface = modePal.surface,
+                surfaceVariant = modePal.variant,
                 onBackground = Color.White,
-                onSurface = Color(0xFFF5F5F7),
-                onSurfaceVariant = Color(0xFF98989F)
+                onSurface = modePal.onSurface,
+                onSurfaceVariant = modePal.muted,
+                outline = modePal.border
             )
             MaterialTheme(colorScheme = themeColors) {
                 Surface(modifier = Modifier.fillMaxSize(), color = themeColors.background) {
@@ -381,9 +451,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                SiriOrb(
+                                MapleReactiveAvatar(
                                     responding = isGenerating || ChatUiBridge.isResponding,
-                                    size = 36.dp
+                                    size = 36.dp,
+                                    style = avatarStyle,
+                                    mode = activeHudMode,
+                                    configRev = avatarConfigRev
                                 )
                                 Column {
                                     Text(
@@ -416,6 +489,75 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
                         }
+                        // Mode tabs: one strip for all four HUD modes.
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(themeColors.surface)
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                MapleHudMode.STANDARD,
+                                MapleHudMode.STEALTH,
+                                MapleHudMode.SILENT,
+                                MapleHudMode.AUTOPILOT
+                            ).forEach { mode ->
+                                val active = mode == activeHudMode
+                                val tabColor = modePalette(mode).accent
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(
+                                            if (active) tabColor.copy(alpha = 0.22f)
+                                            else Color.Transparent
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (active) tabColor else themeColors.outline.copy(alpha = 0.5f),
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .padding(vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = mode.label.uppercase(),
+                                        color = if (active) tabColor else themeColors.onSurfaceVariant,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                        // Autopilot HUD: no idle Start Conversation button, only a hands-free status.
+                        if (activeHudMode == MapleHudMode.AUTOPILOT) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(modePal.variant)
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (liveRunning) "Hands-free autopilot is live"
+                                    else "Hands-free autopilot is active",
+                                    color = modePal.onSurface,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (liveRunning) {
+                                    OutlinedButton(
+                                        onClick = { FloatingAssistantService.cancelLiveSession() },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        shape = RoundedCornerShape(50)
+                                    ) {
+                                        Text("End Live / Cancel", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
                         if (messages.isEmpty()) {
                             Column(
                                 modifier = Modifier
@@ -425,9 +567,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 verticalArrangement = Arrangement.Center,
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                SiriOrb(
+                                MapleReactiveAvatar(
                                     responding = isGenerating || ChatUiBridge.isResponding,
-                                    size = 190.dp
+                                    size = 190.dp,
+                                    style = avatarStyle,
+                                    mode = activeHudMode,
+                                    configRev = avatarConfigRev
                                 )
                                 Spacer(modifier = Modifier.height(18.dp))
                                 Text(
@@ -484,9 +629,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                     .padding(vertical = 4.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                SiriOrb(
+                                MapleReactiveAvatar(
                                     responding = ChatUiBridge.isResponding || isGenerating,
-                                    size = 76.dp
+                                    size = 76.dp,
+                                    style = avatarStyle,
+                                    mode = activeHudMode,
+                                    configRev = avatarConfigRev
                                 )
                             }
                         }
@@ -823,9 +971,52 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                                 MaplePersonaStore.setCommandPromptHidden(this@MainActivity, next)
                                 hideCommandPrompt = next
                             },
+                            currentAvatarMotion = MaplePersonaStore.getAvatarMotion(this@MainActivity),
+                            currentAvatarFollowMode = MaplePersonaStore.isAvatarColorFollowingMode(this@MainActivity),
+                            currentAvatarAccent = MaplePersonaStore.getAvatarAccentColor(this@MainActivity),
+                            currentAvatarSize = MaplePersonaStore.getAvatarSize(this@MainActivity),
+                            currentAvatarRings = MaplePersonaStore.isAvatarRingsEnabled(this@MainActivity),
+                            currentAvatarParticles = MaplePersonaStore.isAvatarParticlesEnabled(this@MainActivity),
+                            currentVadMs = GeminiLiveClient.userVadSilenceMs(this@MainActivity),
+                            onSelectAvatarMotion = { motion ->
+                                MaplePersonaStore.setAvatarMotion(this@MainActivity, motion)
+                                avatarConfigRev++
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onSelectAvatarColorFollow = { follow ->
+                                MaplePersonaStore.setAvatarColorFollowMode(this@MainActivity, follow)
+                                avatarConfigRev++
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onSelectAvatarAccent = { hex ->
+                                MaplePersonaStore.setAvatarAccentColor(this@MainActivity, hex)
+                                avatarConfigRev++
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onSelectAvatarSize = { sizeKey ->
+                                MaplePersonaStore.setAvatarSize(this@MainActivity, sizeKey)
+                                avatarConfigRev++
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onToggleAvatarRings = {
+                                MaplePersonaStore.setAvatarRingsEnabled(this@MainActivity, !MaplePersonaStore.isAvatarRingsEnabled(this@MainActivity))
+                                avatarConfigRev++
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onToggleAvatarParticles = {
+                                MaplePersonaStore.setAvatarParticlesEnabled(this@MainActivity, !MaplePersonaStore.isAvatarParticlesEnabled(this@MainActivity))
+                                avatarConfigRev++
+                                FloatingAssistantService.refreshWaveHudView()
+                            },
+                            onSelectVadMs = { ms ->
+                                GeminiLiveClient.setUserVadSilenceMs(this@MainActivity, ms)
+                                avatarConfigRev++
+                            },
                             onSelectAvatar = { chosen ->
                                 avatarStyle = chosen
                                 MaplePersonaStore.setAvatar(this@MainActivity, chosen)
+                                avatarConfigRev++
+                                FloatingAssistantService.refreshWaveHudView()
                             },
                             onSelectVoice = { chosen ->
                                 voiceStyle = chosen
@@ -971,6 +1162,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        FloatingAssistantService.setAppInForeground(this, true)
+    }
+
+    override fun onStop() {
+        FloatingAssistantService.setAppInForeground(this, false)
+        super.onStop()
     }
 
     override fun onResume() {
@@ -1425,6 +1626,116 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 }
 
 @Composable
+private fun MapleReactiveAvatar(
+    responding: Boolean,
+    size: Dp = 180.dp,
+    style: MapleAvatarStyle = MapleAvatarStyle.NEURAL_ORB,
+    mode: MapleHudMode = AIAvatar.hudMode,
+    configRev: Int = 0,
+    modifier: Modifier = Modifier
+) {
+    val ctx = LocalContext.current
+    if (configRev < 0) return
+    MaplePersonaStore.refreshAvatarRuntime(ctx)
+    val motion = MaplePersonaStore.getAvatarMotion(ctx)
+    val follow = MaplePersonaStore.isAvatarColorFollowingMode(ctx)
+    val pal = modePalette(mode)
+    val accent = if (follow) pal.accent else try {
+        Color(android.graphics.Color.parseColor(MaplePersonaStore.getAvatarAccentColor(ctx)))
+    } catch (ignored: Exception) {
+        pal.accent
+    }
+    val secondary = if (follow) pal.secondary else accent.copy(alpha = 0.75f)
+    val sizeScale = when (MaplePersonaStore.getAvatarSize(ctx)) {
+        "S" -> 0.86f
+        "L" -> 1.12f
+        else -> 1f
+    }
+    val drawStyle = if (style == MapleAvatarStyle.HOLO) MapleAvatarStyle.NEURAL_ORB else style
+    // Silent mode stays calm and still. Idle avatars also pause redraws to save battery.
+    val silentStill = mode == MapleHudMode.SILENT
+    val active = !silentStill && (responding || AIAvatar.state != AvatarState.IDLE)
+    val duration = (2600 / motion.speed).toInt().coerceAtLeast(600)
+    val phase: Float = if (active) {
+        val tr = rememberInfiniteTransition(label = "maple_avatar_phase")
+        val p by tr.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = duration, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "avatar_phase"
+        )
+        p
+    } else if (silentStill) 12f else 40f
+    val pulse: Float = if (active) {
+        val tr2 = rememberInfiniteTransition(label = "maple_avatar_pulse")
+        val p by tr2.animateFloat(
+            initialValue = 0.95f,
+            targetValue = 1.05f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = if (responding) 560 else (1400f / motion.speed).toInt().coerceAtLeast(400),
+                    easing = FastOutSlowInEasing
+                ),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "avatar_pulse"
+        )
+        p
+    } else 1f
+    Canvas(modifier = modifier.size(size)) {
+        val c = Offset(this.size.width / 2f, this.size.height / 2f)
+        val radius = this.size.minDimension * 0.40f * sizeScale * pulse
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    accent.copy(alpha = if (silentStill) 0.10f else 0.24f),
+                    Color.Transparent
+                ),
+                center = c,
+                radius = radius * 1.9f
+            ),
+            radius = radius * 1.9f,
+            center = c
+        )
+        drawIntoCanvas { canvas ->
+            MaplePersonaStore.drawAvatar(
+                canvas = canvas.nativeCanvas,
+                style = drawStyle,
+                cx = c.x,
+                cy = c.y,
+                radius = radius,
+                responding = responding && !silentStill,
+                phase = Math.toRadians(phase.toDouble()).toFloat(),
+                primaryColor = accent.toArgb(),
+                accentColor = secondary.toArgb()
+            )
+        }
+        if (silentStill) {
+            // Subtle mute indicator for Silent mode.
+            val mx = c.x + radius * 0.62f
+            val my = c.y + radius * 0.62f
+            drawLine(
+                color = Color.White.copy(alpha = 0.85f),
+                start = Offset(mx - radius * 0.08f, my - radius * 0.08f),
+                end = Offset(mx + radius * 0.08f, my + radius * 0.08f),
+                strokeWidth = 2.4f,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = Color.White.copy(alpha = 0.85f),
+                start = Offset(mx + radius * 0.08f, my - radius * 0.08f),
+                end = Offset(mx - radius * 0.08f, my + radius * 0.08f),
+                strokeWidth = 2.4f,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+@Composable
 private fun SiriOrb(
     responding: Boolean,
     size: Dp = 180.dp,
@@ -1690,6 +2001,20 @@ fun AvatarAndVoiceDialog(
     onSelectAvatar: (MapleAvatarStyle) -> Unit,
     onSelectVoice: (MapleVoiceStyle) -> Unit,
     onSelectLiveHud: (MapleLiveHudStyle) -> Unit,
+    currentAvatarMotion: AvatarMotion = AvatarMotion.BALANCED,
+    currentAvatarFollowMode: Boolean = true,
+    currentAvatarAccent: String = "#38BDF8",
+    currentAvatarSize: String = "M",
+    currentAvatarRings: Boolean = true,
+    currentAvatarParticles: Boolean = true,
+    currentVadMs: Int = GeminiLiveClient.VAD_SILENCE_DURATION_MS,
+    onSelectAvatarMotion: (AvatarMotion) -> Unit = {},
+    onSelectAvatarColorFollow: (Boolean) -> Unit = {},
+    onSelectAvatarAccent: (String) -> Unit = {},
+    onSelectAvatarSize: (String) -> Unit = {},
+    onToggleAvatarRings: () -> Unit = {},
+    onToggleAvatarParticles: () -> Unit = {},
+    onSelectVadMs: (Int) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val upgradeContext = LocalContext.current
@@ -1714,8 +2039,85 @@ fun AvatarAndVoiceDialog(
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
-                Text("Live Avatar", style = MaterialTheme.typography.titleSmall)
-                MapleAvatarStyle.entries.forEach { avatar ->
+                Text("AI Avatar Style", style = MaterialTheme.typography.titleSmall)
+                listOf(
+                    MapleAvatarStyle.NEURAL_ORB,
+                    MapleAvatarStyle.SYNAPSE_IRIS,
+                    MapleAvatarStyle.HARMONIC_WAVE,
+                    MapleAvatarStyle.QUANTUM_LATTICE
+                ).forEach { avatar ->
+                    OutlinedButton(
+                        onClick = { onSelectAvatar(avatar) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (avatar == currentAvatar) "${avatar.label} (Active)" else avatar.label)
+                    }
+                }
+                Text("Avatar Motion", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AvatarMotion.entries.forEach { motion ->
+                        OutlinedButton(onClick = { onSelectAvatarMotion(motion) }) {
+                            Text(if (motion == currentAvatarMotion) "${motion.label}*" else motion.label)
+                        }
+                    }
+                }
+                Text("Avatar Color", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { onSelectAvatarColorFollow(true) }) {
+                        Text(if (currentAvatarFollowMode) "Follow Mode*" else "Follow Mode")
+                    }
+                    OutlinedButton(onClick = { onSelectAvatarColorFollow(false) }) {
+                        Text(if (!currentAvatarFollowMode) "Custom*" else "Custom")
+                    }
+                }
+                if (!currentAvatarFollowMode) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MaplePersonaStore.AVATAR_ACCENT_CHOICES.split(',').forEach { hex ->
+                            val c = try { Color(android.graphics.Color.parseColor(hex)) } catch (e: Exception) { Color.White }
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(c)
+                                    .border(
+                                        if (hex == currentAvatarAccent) 3.dp else 1.dp,
+                                        if (hex == currentAvatarAccent) Color.White else Color.Gray,
+                                        CircleShape
+                                    )
+                                    .clickable { onSelectAvatarAccent(hex) }
+                            )
+                        }
+                    }
+                }
+                Text("Avatar Size", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("S", "M", "L").forEach { sizeKey ->
+                        OutlinedButton(onClick = { onSelectAvatarSize(sizeKey) }) {
+                            Text(if (sizeKey == currentAvatarSize) "$sizeKey*" else sizeKey)
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = onToggleAvatarRings, modifier = Modifier.weight(1f)) {
+                        Text(if (currentAvatarRings) "Rings: ON" else "Rings: OFF")
+                    }
+                    OutlinedButton(onClick = onToggleAvatarParticles, modifier = Modifier.weight(1f)) {
+                        Text(if (currentAvatarParticles) "Particles: ON" else "Particles: OFF")
+                    }
+                }
+                Text("Voice End Silence: $currentVadMs ms", style = MaterialTheme.typography.titleSmall)
+                Slider(
+                    value = currentVadMs.toFloat(),
+                    onValueChange = { onSelectVadMs(it.toInt()) },
+                    valueRange = GeminiLiveClient.VAD_SILENCE_MIN_MS.toFloat()..GeminiLiveClient.VAD_SILENCE_MAX_MS.toFloat(),
+                    steps = 9
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Legacy Avatars", style = MaterialTheme.typography.titleSmall)
+                MapleAvatarStyle.entries.filter {
+                    it != MapleAvatarStyle.NEURAL_ORB && it != MapleAvatarStyle.SYNAPSE_IRIS &&
+                        it != MapleAvatarStyle.HARMONIC_WAVE && it != MapleAvatarStyle.QUANTUM_LATTICE
+                }.forEach { avatar ->
                     OutlinedButton(
                         onClick = { onSelectAvatar(avatar) },
                         modifier = Modifier.fillMaxWidth()
@@ -2825,7 +3227,7 @@ fun UiAgentDialog(onDismiss: () -> Unit) {
 @Composable
 fun ApiSettingsDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
-    val prefs = remember { ctx.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember { SecurePrefs.get(ctx, "llm_prefs") }
     var baseUrl by remember { mutableStateOf(prefs.getString("base_url", LlmClient.DEFAULT_BASE_URL) ?: "") }
     var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
     var model by remember { mutableStateOf(LlmClient.normalizeModel(prefs.getString("model", LlmClient.DEFAULT_MODEL) ?: "")) }

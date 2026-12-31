@@ -21,6 +21,10 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 enum class MapleAvatarStyle(val id: String, val label: String) {
+    NEURAL_ORB("NEURAL_ORB", "Neural Orb"),
+    SYNAPSE_IRIS("SYNAPSE_IRIS", "Synapse Iris"),
+    HARMONIC_WAVE("HARMONIC_WAVE", "Harmonic Wave"),
+    QUANTUM_LATTICE("QUANTUM_LATTICE", "Quantum Lattice"),
     HOLO("HOLO", "Holo Core"),
     DATA_MESH("DATA_MESH", "Data Mesh"),
     GLOWING_ORB("GLOWING_ORB", "Glowing Orb"),
@@ -32,6 +36,17 @@ enum class MapleAvatarStyle(val id: String, val label: String) {
     MAN("MAN", "Man Avatar"),
     ROBOT("ROBOT", "Robot Avatar"),
     SIREN("SIREN", "Glam Avatar")
+}
+
+enum class AvatarMotion(val id: String, val label: String, val speed: Float) {
+    CALM("CALM", "Calm", 0.5f),
+    BALANCED("BALANCED", "Balanced", 1.0f),
+    VIVID("VIVID", "Vivid", 1.8f);
+
+    companion object {
+        fun from(raw: String): AvatarMotion =
+            entries.firstOrNull { it.id.equals(raw.trim(), ignoreCase = true) } ?: BALANCED
+    }
 }
 
 enum class MapleVoiceStyle(
@@ -306,9 +321,9 @@ object MaplePersonaStore {
 
     fun getAvatar(context: Context): MapleAvatarStyle {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_AVATAR, MapleAvatarStyle.HOLO.id)
+            .getString(KEY_AVATAR, MapleAvatarStyle.NEURAL_ORB.id)
             .orEmpty()
-        return MapleAvatarStyle.entries.firstOrNull { it.id == raw } ?: MapleAvatarStyle.HOLO
+        return MapleAvatarStyle.entries.firstOrNull { it.id == raw } ?: MapleAvatarStyle.NEURAL_ORB
     }
 
     fun setAvatar(context: Context, style: MapleAvatarStyle) {
@@ -316,6 +331,106 @@ object MaplePersonaStore {
             .edit()
             .putString(KEY_AVATAR, style.id)
             .apply()
+        refreshAvatarRuntime(context)
+    }
+
+    // --- AI avatar look customization (style, color, motion, size, rings, particles) ---
+
+    private const val KEY_AVATAR_MOTION = "maple_avatar_motion"
+    private const val KEY_AVATAR_FOLLOW_MODE = "maple_avatar_follow_mode"
+    private const val KEY_AVATAR_ACCENT = "maple_avatar_accent"
+    private const val KEY_AVATAR_SIZE = "maple_avatar_size"
+    private const val KEY_AVATAR_RINGS = "maple_avatar_rings"
+    private const val KEY_AVATAR_PARTICLES = "maple_avatar_particles"
+    const val AVATAR_ACCENT_CHOICES = "#38BDF8,#10B981,#F59E0B,#A855F7,#F43F5E,#E2E8F0"
+
+    fun getAvatarMotion(context: Context): AvatarMotion =
+        AvatarMotion.from(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_AVATAR_MOTION, AvatarMotion.BALANCED.id).orEmpty()
+        )
+
+    fun setAvatarMotion(context: Context, motion: AvatarMotion) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_AVATAR_MOTION, motion.id).apply()
+        refreshAvatarRuntime(context)
+    }
+
+    fun isAvatarColorFollowingMode(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AVATAR_FOLLOW_MODE, true)
+
+    fun setAvatarColorFollowMode(context: Context, follow: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AVATAR_FOLLOW_MODE, follow).apply()
+        refreshAvatarRuntime(context)
+    }
+
+    fun getAvatarAccentColor(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_AVATAR_ACCENT, "#38BDF8").orEmpty().ifBlank { "#38BDF8" }
+
+    fun setAvatarAccentColor(context: Context, hex: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_AVATAR_ACCENT, hex).apply()
+        refreshAvatarRuntime(context)
+    }
+
+    fun getAvatarSize(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_AVATAR_SIZE, "M").orEmpty().uppercase().let {
+                if (it == "S" || it == "L") it else "M"
+            }
+
+    fun setAvatarSize(context: Context, sizeKey: String) {
+        val clean = sizeKey.uppercase().let { if (it == "S" || it == "L") it else "M" }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_AVATAR_SIZE, clean).apply()
+        refreshAvatarRuntime(context)
+    }
+
+    fun isAvatarRingsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AVATAR_RINGS, true)
+
+    fun setAvatarRingsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AVATAR_RINGS, enabled).apply()
+        refreshAvatarRuntime(context)
+    }
+
+    fun isAvatarParticlesEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AVATAR_PARTICLES, true)
+
+    fun setAvatarParticlesEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AVATAR_PARTICLES, enabled).apply()
+        refreshAvatarRuntime(context)
+    }
+
+    @Volatile private var avatarRuntimeAccent: Int = 0
+    @Volatile private var avatarRuntimeMotion: Float = 1f
+    @Volatile private var avatarRuntimeSize: Float = 1f
+    @Volatile private var avatarRuntimeRings: Boolean = true
+    @Volatile private var avatarRuntimeParticles: Boolean = true
+
+    fun refreshAvatarRuntime(context: Context) {
+        val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        avatarRuntimeMotion = AvatarMotion.from(p.getString(KEY_AVATAR_MOTION, AvatarMotion.BALANCED.id).orEmpty()).speed
+        avatarRuntimeSize = when (p.getString(KEY_AVATAR_SIZE, "M").orEmpty().uppercase()) {
+            "S" -> 0.84f
+            "L" -> 1.16f
+            else -> 1f
+        }
+        avatarRuntimeRings = p.getBoolean(KEY_AVATAR_RINGS, true)
+        avatarRuntimeParticles = p.getBoolean(KEY_AVATAR_PARTICLES, true)
+        val follow = p.getBoolean(KEY_AVATAR_FOLLOW_MODE, true)
+        avatarRuntimeAccent = if (follow) 0 else try {
+            Color.parseColor(p.getString(KEY_AVATAR_ACCENT, "#38BDF8").orEmpty())
+        } catch (ignored: Exception) {
+            0
+        }
     }
 
     fun getVoice(context: Context): MapleVoiceStyle {
@@ -461,6 +576,12 @@ object MaplePersonaStore {
         primaryColor: Int,
         accentColor: Int
     ) {
+        if (style == MapleAvatarStyle.NEURAL_ORB || style == MapleAvatarStyle.SYNAPSE_IRIS ||
+            style == MapleAvatarStyle.HARMONIC_WAVE || style == MapleAvatarStyle.QUANTUM_LATTICE
+        ) {
+            drawReactiveAvatar(canvas, style, cx, cy, radius, responding, phase, primaryColor, accentColor)
+            return
+        }
         if (style == MapleAvatarStyle.HOLO) return
         if (style == MapleAvatarStyle.DATA_MESH) {
             drawDataMeshAvatar(
@@ -615,7 +736,221 @@ object MaplePersonaStore {
             MapleAvatarStyle.QUANTUM_RINGS,
             MapleAvatarStyle.NEURAL_NETWORK,
             MapleAvatarStyle.WARP_APERTURE,
-            MapleAvatarStyle.ULTRON_CORE -> Unit
+            MapleAvatarStyle.ULTRON_CORE,
+            MapleAvatarStyle.NEURAL_ORB,
+            MapleAvatarStyle.SYNAPSE_IRIS,
+            MapleAvatarStyle.HARMONIC_WAVE,
+            MapleAvatarStyle.QUANTUM_LATTICE -> Unit
+        }
+    }
+
+    private fun alphaColor(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+    // Modern reactive AI avatar styles: Neural Orb, Synapse Iris, Harmonic Wave, Quantum Lattice.
+    private fun drawReactiveAvatar(
+        canvas: Canvas,
+        avatarStyle: MapleAvatarStyle,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        responding: Boolean,
+        phase: Float,
+        primaryColor: Int,
+        accentColor: Int
+    ) {
+        val silent = AIAvatar.silentMode
+        val custom = avatarRuntimeAccent
+        val col = if (custom != 0) custom else primaryColor
+        val col2 = if (custom != 0) alphaColor(custom, 180) else accentColor
+        val rBase = radius * avatarRuntimeSize
+        val speed = if (silent) 0.12f else avatarRuntimeMotion * (if (responding) 1.5f else 1f)
+        val ph = phase * speed
+        val pulse = 1f + 0.04f * sin(ph.toDouble() * 2.0).toFloat() * (if (responding) 1f else 0.4f)
+        val rr = rBase * pulse
+        val glow = Paint(Paint.ANTI_ALIAS_FLAG)
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        glow.shader = RadialGradient(
+            cx, cy, rr * 1.75f,
+            intArrayOf(alphaColor(col, if (silent) 55 else 125), alphaColor(col2, 35), Color.TRANSPARENT),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, rr * 1.75f, glow)
+        glow.shader = null
+
+        when (avatarStyle) {
+            MapleAvatarStyle.NEURAL_ORB -> {
+                fill.shader = RadialGradient(
+                    cx - rr * 0.25f, cy - rr * 0.30f, rr * 1.3f,
+                    intArrayOf(Color.rgb(24, 44, 70), Color.rgb(8, 16, 34), Color.rgb(2, 5, 14)),
+                    floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, rr, fill)
+                fill.shader = null
+                val arcRect = RectF(cx - rr * 0.82f, cy - rr * 0.82f, cx + rr * 0.82f, cy + rr * 0.82f)
+                stroke.strokeWidth = rr * 0.16f
+                for (i in 0 until 3) {
+                    stroke.color = alphaColor(if (i % 2 == 0) col else col2, if (silent) 65 else 175 - i * 25)
+                    canvas.drawArc(arcRect, ph * (0.9f + i * 0.35f) + i * 120f, 95f, false, stroke)
+                }
+                fill.shader = RadialGradient(
+                    cx - rr * 0.32f, cy - rr * 0.36f, rr * 0.3f,
+                    intArrayOf(Color.argb(125, 255, 255, 255), Color.TRANSPARENT),
+                    floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx - rr * 0.32f, cy - rr * 0.36f, rr * 0.26f, fill)
+                fill.shader = null
+            }
+            MapleAvatarStyle.SYNAPSE_IRIS -> {
+                fill.shader = RadialGradient(
+                    cx, cy, rr,
+                    intArrayOf(Color.rgb(10, 24, 34), Color.rgb(3, 10, 16)),
+                    floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, rr, fill)
+                fill.shader = null
+                stroke.strokeWidth = rr * 0.055f
+                stroke.color = alphaColor(col, if (silent) 60 else 150)
+                canvas.drawCircle(cx, cy, rr * 0.9f, stroke)
+                stroke.strokeWidth = rr * 0.04f
+                for (i in 0 until 16) {
+                    val ang = (ph * 1.2f + i * 22.5f) * PI / 180.0
+                    val inner = rr * if (i % 2 == 0) 0.34f else 0.46f
+                    val outer = rr * if (i % 2 == 0) 0.84f else 0.72f
+                    stroke.color = alphaColor(if (i % 2 == 0) col else col2, if (silent) 70 else 190)
+                    canvas.drawLine(
+                        cx + cos(ang).toFloat() * inner, cy + sin(ang).toFloat() * inner,
+                        cx + cos(ang).toFloat() * outer, cy + sin(ang).toFloat() * outer,
+                        stroke
+                    )
+                }
+                val apRect = RectF(cx - rr * 0.62f, cy - rr * 0.62f, cx + rr * 0.62f, cy + rr * 0.62f)
+                stroke.strokeWidth = rr * 0.08f
+                stroke.color = alphaColor(col, if (silent) 80 else 220)
+                for (i in 0 until 4) canvas.drawArc(apRect, ph * 1.5f + i * 90f, 58f, false, stroke)
+                fill.shader = RadialGradient(
+                    cx, cy, rr * 0.42f,
+                    intArrayOf(Color.argb(240, 255, 255, 255), alphaColor(col, 180), Color.TRANSPARENT),
+                    floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, rr * 0.42f, fill)
+                fill.shader = null
+            }
+            MapleAvatarStyle.HARMONIC_WAVE -> {
+                canvas.save()
+                clipPath.reset()
+                clipPath.addCircle(cx, cy, rr, Path.Direction.CW)
+                canvas.clipPath(clipPath)
+                fill.color = Color.rgb(5, 12, 22)
+                fill.shader = null
+                canvas.drawCircle(cx, cy, rr, fill)
+                val wavePath = Path()
+                stroke.strokeWidth = rr * 0.11f
+                for (layer in 0 until 4) {
+                    wavePath.reset()
+                    val amp = rr * (0.14f + layer * 0.035f) * (if (responding) 1.35f else 1f)
+                    val freq = 1.4f + layer * 0.35f
+                    val yOff = cy + (layer - 1.5f) * rr * 0.26f
+                    val steps = 48
+                    for (s in 0..steps) {
+                        val x = cx - rr + (2f * rr * s / steps)
+                        val y = yOff + sin((s.toFloat() / steps) * freq * 2.0 * PI + ph * (1.1f + layer * 0.22f)).toFloat() * amp
+                        if (s == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
+                    }
+                    stroke.color = alphaColor(if (layer % 2 == 0) col else col2, if (silent) 80 else 205 - layer * 24)
+                    canvas.drawPath(wavePath, stroke)
+                }
+                canvas.restore()
+            }
+            MapleAvatarStyle.QUANTUM_LATTICE -> {
+                val verts = arrayOf(
+                    floatArrayOf(-1f, -1f, -1f), floatArrayOf(1f, -1f, -1f),
+                    floatArrayOf(1f, 1f, -1f), floatArrayOf(-1f, 1f, -1f),
+                    floatArrayOf(-1f, -1f, 1f), floatArrayOf(1f, -1f, 1f),
+                    floatArrayOf(1f, 1f, 1f), floatArrayOf(-1f, 1f, 1f)
+                )
+                val edges = listOf(
+                    0 to 1, 1 to 2, 2 to 3, 3 to 0, 4 to 5, 5 to 6, 6 to 7, 7 to 4,
+                    0 to 4, 1 to 5, 2 to 6, 3 to 7
+                )
+                val yaw = ph * 0.8f
+                val pitch = 0.45f + sin((ph * 0.5f).toDouble()).toFloat() * 0.18f
+                val cyaw = cos(yaw.toDouble()).toFloat()
+                val syaw = sin(yaw.toDouble()).toFloat()
+                val cp = cos(pitch.toDouble()).toFloat()
+                val sp = sin(pitch.toDouble()).toFloat()
+                val px = FloatArray(8)
+                val py = FloatArray(8)
+                val pz = FloatArray(8)
+                for (i in 0 until 8) {
+                    val v = verts[i]
+                    val x1 = v[0] * cyaw + v[2] * syaw
+                    val z1 = -v[0] * syaw + v[2] * cyaw
+                    val y2 = v[1] * cp - z1 * sp
+                    val z2 = v[1] * sp + z1 * cp
+                    val persp = 2.9f / (2.9f - z2)
+                    px[i] = cx + x1 * rr * 0.62f * persp
+                    py[i] = cy + y2 * rr * 0.62f * persp
+                    pz[i] = z2
+                }
+                stroke.strokeWidth = rr * 0.045f
+                for ((a, b) in edges) {
+                    val depth = (((pz[a] + pz[b]) * 0.5f + 1f) * 0.5f).coerceIn(0f, 1f)
+                    stroke.color = alphaColor(if (depth > 0.55f) col else col2, if (silent) 60 else (60 + depth * 160).toInt())
+                    canvas.drawLine(px[a], py[a], px[b], py[b], stroke)
+                }
+                for (i in 0 until 8) {
+                    val depth = ((pz[i] + 1f) * 0.5f).coerceIn(0f, 1f)
+                    fill.color = alphaColor(if (depth > 0.7f) Color.WHITE else col, if (silent) 100 else (110 + depth * 140).toInt())
+                    fill.shader = null
+                    canvas.drawCircle(px[i], py[i], rr * (0.045f + depth * 0.055f), fill)
+                }
+                fill.shader = RadialGradient(
+                    cx, cy, rr * 0.55f,
+                    intArrayOf(alphaColor(col, 210), alphaColor(col2, 80), Color.TRANSPARENT),
+                    floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, rr * 0.55f, fill)
+                fill.shader = null
+            }
+            else -> Unit
+        }
+
+        if (avatarRuntimeRings) {
+            stroke.strokeWidth = (rr * 0.03f).coerceAtLeast(1.5f)
+            stroke.color = alphaColor(col, if (silent) 45 else 110)
+            canvas.drawCircle(cx, cy, rr * 1.2f, stroke)
+            val rect = RectF(cx - rr * 1.3f, cy - rr * 1.3f, cx + rr * 1.3f, cy + rr * 1.3f)
+            stroke.color = alphaColor(col2, if (silent) 55 else 160)
+            canvas.drawArc(rect, ph * 0.8f, 70f, false, stroke)
+            canvas.drawArc(rect, ph * 0.8f + 180f, 70f, false, stroke)
+        }
+        if (avatarRuntimeParticles) {
+            fill.shader = null
+            for (i in 0 until 8) {
+                val ang = (ph * 0.7f + i * 45f) * PI / 180.0
+                val d = rr * (1.22f + 0.08f * (i % 3))
+                fill.color = alphaColor(if (i % 2 == 0) col2 else col, if (silent) 70 else 200)
+                canvas.drawCircle(cx + cos(ang).toFloat() * d, cy + sin(ang).toFloat() * d, rr * 0.035f, fill)
+            }
+        }
+        if (silent) {
+            // Silent mode: calm still avatar with a subtle mute badge.
+            val mx = cx + rr * 0.68f
+            val my = cy + rr * 0.68f
+            val mr = rr * 0.22f
+            fill.shader = null
+            fill.color = Color.argb(230, 15, 23, 42)
+            canvas.drawCircle(mx, my, mr, fill)
+            stroke.strokeWidth = (mr * 0.18f).coerceAtLeast(1.5f)
+            stroke.color = Color.WHITE
+            canvas.drawCircle(mx, my, mr, stroke)
+            canvas.drawLine(mx - mr * 0.45f, my + mr * 0.45f, mx + mr * 0.45f, my - mr * 0.45f, stroke)
         }
     }
 

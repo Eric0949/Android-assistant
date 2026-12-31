@@ -11,7 +11,7 @@ object ApiPoolManager {
 
     fun getAllEndpoints(context: Context): List<AiEndpoint> {
         val list = mutableListOf<AiEndpoint>()
-        val p = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val p = SecurePrefs.get(context, "llm_prefs")
         val primaryUrl = p.getString("base_url", LlmClient.DEFAULT_BASE_URL)?.trim().orEmpty()
         val primaryKey = p.getString("api_key", "")?.trim().orEmpty()
         val primaryModel = p.getString("model", LlmClient.DEFAULT_MODEL)?.trim().orEmpty()
@@ -19,7 +19,7 @@ object ApiPoolManager {
             list.add(AiEndpoint("Primary ($primaryModel)", primaryUrl, primaryKey, primaryModel))
         }
 
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = SecurePrefs.get(context, PREFS)
             .getString("backups_json", "[]") ?: "[]"
         try {
             val arr = JSONArray(raw)
@@ -42,16 +42,16 @@ object ApiPoolManager {
         val m = model.trim()
         if (u.isEmpty() || k.isEmpty() || m.isEmpty()) return
 
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = SecurePrefs.get(context, PREFS)
             .getString("backups_json", "[]") ?: "[]"
         val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
         arr.put(JSONObject().put("url", u).put("key", k).put("model", m))
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        SecurePrefs.get(context, PREFS).edit()
             .putString("backups_json", arr.toString()).apply()
     }
 
     fun removeBackupAt(context: Context, index: Int) {
-        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = SecurePrefs.get(context, PREFS)
             .getString("backups_json", "[]") ?: "[]"
         try {
             val arr = JSONArray(raw)
@@ -59,7 +59,7 @@ object ApiPoolManager {
             for (i in 0 until arr.length()) {
                 if (i != index) updated.put(arr.getJSONObject(i))
             }
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            SecurePrefs.get(context, PREFS).edit()
                 .putString("backups_json", updated.toString()).apply()
         } catch (_: Exception) {}
     }

@@ -128,7 +128,7 @@ class FloatingAssistantService : Service() {
         private const val KEY_VOICE_LOCK_BYPASSED = "voice_lock_bypassed"
         private const val KEY_BUBBLE_RIGHT = "floating_bubble_dock_right"
         private const val KEY_BUBBLE_Y_DP = "floating_bubble_y_dp"
-        private const val BUBBLE_SIZE_DP = 96f
+        private const val BUBBLE_SIZE_DP = 40f
         private const val BUBBLE_EDGE_MARGIN_DP = 8f
         private const val MIC_RATE = 16000
         private const val SPK_RATE = 24000
@@ -148,6 +148,20 @@ class FloatingAssistantService : Service() {
 
         @Volatile
         private var activeInstance: FloatingAssistantService? = null
+        @Volatile
+        private var appInForeground = false
+
+        // True while the Maple activity is visible; the floating bubble hides then.
+        fun setAppInForeground(context: Context, inForeground: Boolean) {
+            appInForeground = inForeground
+            activeInstance?.mainHandler?.post { activeInstance?.applyBubbleVisibility() }
+        }
+
+        fun isLiveSessionActive(): Boolean = activeInstance?.liveSessionActive == true
+
+        fun cancelLiveSession() {
+            activeInstance?.mainHandler?.post { activeInstance?.stopLiveSession() }
+        }
 
         fun onForegroundAppChanged() {
             activeInstance?.handleForegroundAppChanged()
@@ -220,6 +234,9 @@ class FloatingAssistantService : Service() {
         private var liveHudStyle = MaplePersonaStore.getLiveHud(context)
         private var hudAvatarStyle = MaplePersonaStore.getAvatar(context)
         private val modePalette = IntArray(4)
+        init {
+            MaplePersonaStore.refreshAvatarRuntime(context)
+        }
         private var stealthLook = false
         private var silentLook = false
         private var autopilotLook = false
@@ -292,6 +309,8 @@ class FloatingAssistantService : Service() {
         // Reload wave settings after a voice command or side-channel intent.
         fun refreshVisualConfig() {
             hudConfig = HudVisualizer.config(context)
+            hudAvatarStyle = MaplePersonaStore.getAvatar(context)
+            MaplePersonaStore.refreshAvatarRuntime(context)
             invalidate()
         }
 
@@ -1347,7 +1366,7 @@ class FloatingAssistantService : Service() {
                 MaplePower.setStopped(this, true)
                 CommandCancel.requestCancel()
                 stopSelf()
-                return START_NOT_STICKY
+                return START_STICKY
             }
             ACTION_EMERGENCY_STOP -> {
                 ActionSafetyGate.triggerEmergencyStop()
@@ -1799,7 +1818,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun resolveGeminiApiKey(): String {
-        val prefs = getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val prefs = SecurePrefs.get(this, "llm_prefs")
         val primaryUrl = prefs.getString("base_url", "").orEmpty()
         val primaryKey = prefs.getString("api_key", "").orEmpty().trim()
         if (primaryKey.isNotBlank() && (primaryUrl.isBlank() || primaryUrl.contains("googleapis"))) {
@@ -1879,19 +1898,8 @@ class FloatingAssistantService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - touchX).toInt()
-                    val dy = (event.rawY - touchY).toInt()
-                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
-                        moved = true
-                    }
-                    if (moved) {
-                        lp.x = (initX + dx).coerceIn(0, (dm.widthPixels - bubblePx).coerceAtLeast(0))
-                        lp.y = (initY + dy).coerceIn(minY, maxY)
-                        try {
-                            windowManager.updateViewLayout(view, lp)
-                        } catch (ignored: Exception) {
-                        }
-                    }
+                    // The bubble is fixed at top-center; dragging is disabled.
+                    moved = false
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -2054,33 +2062,24 @@ class FloatingAssistantService : Service() {
             val params = hudLayoutParams
             // The live HUD stays as a floating bubble at all times.
             val compact = true
-            if (effectiveMode != HudMode.HIDDEN && params != null) {
+            if ((effectiveMode != HudMode.HIDDEN || !appInForeground) && params != null) {
                 val modeBubblePx = bubbleSizePx()
                 val switchingLayout = (isCompactOverlay != compact) ||
-                    (compact && params.gravity != (Gravity.TOP or Gravity.START)) ||
+                    (compact && params.gravity != (Gravity.TOP or Gravity.CENTER_HORIZONTAL)) ||
                     (compact && (params.width != modeBubblePx || params.height != modeBubblePx)) ||
+                    (compact && (params.x != 0 || params.y != statusBarHeightPx() + dpToPx(8f))) ||
                     (!compact && params.width != WindowManager.LayoutParams.MATCH_PARENT)
                 if (switchingLayout) {
                     snapAnimator?.cancel()
                     isCompactOverlay = compact
                     if (compact) {
-                        val dm = resources.displayMetrics
+                        // Small 40dp button fixed at top-center, below the status bar / cutout.
                         val bubblePx = modeBubblePx
-                        val marginPx = dpToPx(BUBBLE_EDGE_MARGIN_DP)
-                        val prefs = getSharedPreferences(PREFS_STATE, Context.MODE_PRIVATE)
-                        val dockRight = prefs.getBoolean(KEY_BUBBLE_RIGHT, true)
-                        val savedYDp = prefs.getFloat(KEY_BUBBLE_Y_DP, 130f)
-                        val minY = dpToPx(44f)
-                        val maxY = (dm.heightPixels - bubblePx - dpToPx(72f)).coerceAtLeast(minY)
                         params.width = bubblePx
                         params.height = bubblePx
-                        params.gravity = Gravity.TOP or Gravity.START
-                        params.x = if (dockRight) {
-                            (dm.widthPixels - bubblePx - marginPx).coerceAtLeast(marginPx)
-                        } else {
-                            marginPx
-                        }
-                        params.y = dpToPx(savedYDp).coerceIn(minY, maxY)
+                        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                        params.x = 0
+                        params.y = statusBarHeightPx() + dpToPx(8f)
                         params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                     } else {
                         params.width = WindowManager.LayoutParams.MATCH_PARENT
@@ -2109,7 +2108,28 @@ class FloatingAssistantService : Service() {
                     }
                 }
             }
-            view.setState(effectiveMode, compact)
+            // Hide the bubble while the Maple app is open; show it only in the background.
+            view.visibility = if (appInForeground) View.GONE else View.VISIBLE
+            val visualMode = if (effectiveMode == HudMode.HIDDEN && !appInForeground && !isSleeping && !isDestroying) {
+                HudMode.LISTENING
+            } else {
+                effectiveMode
+            }
+            view.setState(visualMode, compact)
+    }
+
+    private fun applyBubbleVisibility() {
+        val view = hudOverlayView ?: return
+        view.visibility = if (appInForeground) View.GONE else View.VISIBLE
+        if (!appInForeground) {
+            applyHudState(currentHudMode)
+        }
+    }
+
+    private fun statusBarHeightPx(): Int {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val base = if (id > 0) resources.getDimensionPixelSize(id) else dpToPx(24f)
+        return maxOf(base, dpToPx(24f))
     }
 
     // --- Modes (Standby & Sleep) ---
@@ -2166,7 +2186,10 @@ class FloatingAssistantService : Service() {
             text = stripped.trim().lowercase().trim('.', '!', '?', ',', ';', ':', '-')
         }
         text = text
-            .replace(Regex("^(?:please|can you|could you|maple|hey maple|ok maple)\\s+"), "")
+            .replace(
+                Regex("^(?:please|can you|could you|(?:hey |ok |okay |oi )?(?:maple|mapel|maypel|mabel|maipel|maypol|mapol))\\s+"),
+                ""
+            )
             .replace(Regex("\\s+"), " ")
             .trim()
             .trim('.', '!', '?', ',', ';', ':', '-')
@@ -2845,7 +2868,7 @@ class FloatingAssistantService : Service() {
         val stealth = ConversationManager.isStealthModeOn(this)
         val normalizedWake = wake.trim().lowercase()
         val phoneticAliases = if (normalizedWake == "maple") {
-            listOf("maple", "mapel", "maypel", "mabel", "maipel", "hey maple", "ok maple")
+            listOf("maple", "mapel", "maypel", "mabel", "maipel", "maypol", "mapol", "hey maple", "ok maple")
         } else {
             listOf(normalizedWake, "hey $normalizedWake", "ok $normalizedWake")
         }
@@ -3691,10 +3714,11 @@ class FloatingAssistantService : Service() {
             "dictate", "take a note", "take note", "write a note", "make a note",
             "draft a message", "write a message", "compose a message", "type this", "type out"
         ).any { p.contains(it) }
+        val userMs = GeminiLiveClient.userVadSilenceMs(this)
         return if (dictating) {
-            GeminiLiveClient.DICTATION_VAD_SILENCE_DURATION_MS
+            maxOf(userMs, GeminiLiveClient.DICTATION_VAD_SILENCE_DURATION_MS)
         } else {
-            GeminiLiveClient.VAD_SILENCE_DURATION_MS
+            userMs
         }
     }
 
@@ -4113,17 +4137,15 @@ class FloatingAssistantService : Service() {
     // --- Draft preview card: show the message and quick tone chips before sending ---
 
     private fun showDraftPreviewCard(draft: String) {
-        if (draft.isBlank() || isDestroying || isStandby || isSleeping) return
-        if (liveClient?.isStealthTurn() == true) {
-            hideDraftPreviewCard()
-            return
-        }
-        if (MaplePersonaStore.getActiveModeBehavior().hideMessagePreviews) {
-            hideDraftPreviewCard()
-            return
-        }
+        if (draft.isBlank() || isDestroying) return
         val card = ensureDraftCardView() ?: return
-        draftCardLabel?.text = "SEND THIS MESSAGE?"
+        val appLabel = ToolExecutor.pendingChatDraftPackage
+            .takeIf { it.isNotBlank() }
+            ?.substringAfterLast('.')
+            ?.replaceFirstChar { it.uppercase() }
+            .orEmpty()
+        draftCardLabel?.text =
+            "SEND THIS MESSAGE?" + (if (appLabel.isNotBlank()) " · $appLabel" else "") + " · HARD CONFIRM"
         draftCardBody?.text = draft
         card.animate().cancel()
         if (card.visibility != View.VISIBLE) {
@@ -4328,10 +4350,11 @@ class FloatingAssistantService : Service() {
         if (outThread != null && outThread !== Thread.currentThread()) {
             outThread.interrupt()
             try {
-                outThread.join(300L)
-            } catch (ignored: InterruptedException) {
+                outThread.join(250L)
+            } catch (_: InterruptedException) {
             }
         }
+        AIAvatar.stopSpeaking()
         releaseAudioTrack()
         if (btScoRouted) routeBluetoothMic(false)
         releaseDuckFocus()
@@ -4364,8 +4387,8 @@ class FloatingAssistantService : Service() {
         if (oldThread != null && oldThread !== Thread.currentThread()) {
             oldThread.interrupt()
             try {
-                oldThread.join(300L)
-            } catch (ignored: InterruptedException) {
+                oldThread.join(250L)
+            } catch (_: InterruptedException) {
             }
         }
         playbackThread = null
@@ -4444,17 +4467,30 @@ class FloatingAssistantService : Service() {
     }
 
     private fun interruptPlayback() {
+        // Barge-in: stop queued audio, the playback thread, and offline TTS at once.
+        playbackGeneration++
         playbackQueue.clear()
+        val oldThread = playbackThread
+        playbackThread = null
+        if (oldThread != null && oldThread !== Thread.currentThread()) {
+            oldThread.interrupt()
+            try {
+                oldThread.join(250L)
+            } catch (_: InterruptedException) {
+            }
+        }
         try {
             audioTrack?.pause()
             audioTrack?.flush()
             audioTrack?.play()
         } catch (ignored: Exception) {
         }
+        AIAvatar.stopSpeaking()
         modelSpeaking = false
         hudOverlayView?.setAudioLevel(0f)
         AIAvatar.setAudioLevel(0f)
         liveClient?.setAudioPriority(false)
+        if (liveSessionActive) startPlaybackLoop()
     }
 
     private fun releaseAudioTrack() {

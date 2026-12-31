@@ -125,7 +125,7 @@ object MemoryExtractor {
         userText: String,
         assistantReply: String
     ): List<JSONObject> {
-        val prefs = context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+        val prefs = SecurePrefs.get(context, "llm_prefs")
         val model = LlmClient.normalizeModel(prefs.getString("model", LlmClient.DEFAULT_MODEL).orEmpty())
         val prompt = buildString {
             append("Read this short conversation and extract NEW compact long-term memories about the USER only.\n")

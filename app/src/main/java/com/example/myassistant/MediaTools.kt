@@ -795,7 +795,7 @@ object MediaTools {
         val key = LlmClient.resolveGeminiKey(context)
         if (key.isBlank()) return false to "No Gemini API key configured. Open Settings > API Pool."
         val savedModel = LlmClient.normalizeModel(
-            context.getSharedPreferences("llm_prefs", Context.MODE_PRIVATE)
+            SecurePrefs.get(context, "llm_prefs")
                 .getString("model", LlmClient.DEFAULT_MODEL)
                 .orEmpty()
         )

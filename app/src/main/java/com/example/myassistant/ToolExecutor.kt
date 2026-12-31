@@ -514,6 +514,9 @@ object ToolExecutor {
                 // Only the reply text can trigger the protected keyword check.
                 // Do not test the tool name, because "send" is always a keyword.
                 val hitsProtectedKeyword = SafetyGuard.isSensitiveAction(context, replyText)
+                // A second message within 10 minutes after any sent message needs hard confirmation.
+                val secondSendHard = ActionSafetyGate.shouldForceSecondSendConfirm()
+                val needsHardConfirm = hitsProtectedKeyword || secondSendHard
 
                 suspend fun sendNow(): String {
                     toolDelay(700)
@@ -531,9 +534,9 @@ object ToolExecutor {
                 // Stealth mode: send at once, but never auto-send a protected message.
                 val stealthOn = ConversationManager.isStealthModeOn(context)
                 if (stealthOn) {
-                    if (hitsProtectedKeyword) {
+                    if (needsHardConfirm) {
                         rememberPendingDraft(svc, replyText, nowMs)
-                        return "Stealth mode: protected keyword found. Reply left as draft without sending: $replyText"
+                        return "Stealth mode: hard confirmation is needed. Reply left as draft without sending: $replyText"
                     }
                     return sendNow()
                 }
@@ -551,10 +554,11 @@ object ToolExecutor {
                     return sendNow()
                 }
 
-                // Sending a protected message always needs the user's yes.
-                if (hitsProtectedKeyword && !userConfirmedNow) {
+                // Sending a protected message or a second message in 10 minutes always needs the user's yes.
+                if (needsHardConfirm && !userConfirmedNow) {
                     rememberPendingDraft(svc, replyText, nowMs)
-                    return "Drafted reply in chat box: $replyText. The user must first allow sending. " +
+                    val reason = if (hitsProtectedKeyword) "protected keyword" else "second message within 10 minutes"
+                    return "Drafted reply in chat box: $replyText. Hard confirmation needed ($reason). The user must first allow sending. " +
                         "Read the draft aloud and ask the user to say yes or allow. " +
                         "Maple will send it automatically when the user confirms; do not call send_chat_reply again."
                 }
