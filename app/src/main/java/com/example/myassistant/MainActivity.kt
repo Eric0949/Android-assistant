@@ -85,6 +85,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1098,7 +1099,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         ActionHistoryDialog { showActionHistoryDialog = false }
                     }
                     if (showChecklistDialog) {
-                        InspectionChecklistDialog { showChecklistDialog = false }
+                        InspectionChecklistDialog(attachedPhoto) { showChecklistDialog = false }
                     }
                     if (showBillsDialog) {
                         BillsDialog { showBillsDialog = false }
@@ -1354,7 +1355,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 RichMediaHelper.isVideoGenerationPrompt(command)
             if (!wantsMedia && currentPhoto == null) {
                 // Built-in SO1-SO4 / PCO guide, SAFETY and ENVIRONMENTAL finding detection + one-tap save.
-                val safetyEnv = SafetyEnvAnalyzer.handleCommandDetailed(this@MainActivity, command)
+                val safetyEnv = SafetyEnvAnalyzer.handleCommandWithAi(this@MainActivity, command)
                 if (safetyEnv != null) {
                     isGenerating = false
                     ChatUiBridge.updateStatus("")
@@ -1466,6 +1467,23 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     if (bmp != null) attachedPhoto = bmp
                     isGenerating = false
                     appendAssistantMessage(caption, bitmap = bmp, silent = stealth)
+                }
+                currentPhoto != null && !RichMediaHelper.isImageGenerationPrompt(command) &&
+                    (command.isBlank() || EhsKnowledge.looksLikeEhsInspection(command) || PhotoAnalyzer.isSafetyQuestion(command)) -> {
+                    // EHS photo inspection: strict JSON analyzer with offline fallback.
+                    val jpegBytes = bitmapToUploadJpeg(currentPhoto)
+                    val ehsPhoto = SafetyEnvAnalyzer.inspectPhotoDetailed(
+                        context = this@MainActivity,
+                        text = command,
+                        jpegBytes = jpegBytes,
+                        source = "chat photo",
+                        savePrimary = false
+                    )
+                    isGenerating = false
+                    appendAssistantMessage(ehsPhoto.reply, silent = stealth, safetyBatchId = ehsPhoto.batchId)
+                    if (!stealth && ehsPhoto.findingCount > 1 && ehsPhoto.batchId.isNotBlank()) {
+                        SafetyFindingsStore.openPopup(ehsPhoto.batchId)
+                    }
                 }
                 currentPhoto != null && !RichMediaHelper.isImageGenerationPrompt(command) -> {
                     val jpegBytes = bitmapToUploadJpeg(currentPhoto)
@@ -2432,7 +2450,7 @@ private fun SafetyFindingInlineCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "#${card.number} of ${card.total} | ${card.category}",
+                    text = "#${card.number} of ${card.total} | ${ehsCategoryLabel(card.category)}",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary
@@ -2452,7 +2470,7 @@ private fun SafetyFindingInlineCard(
             )
             if (card.regulation.isNotBlank()) {
                 Text(
-                    text = "Law: ${card.regulation}",
+                    text = "Reference: ${card.regulation}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -2488,7 +2506,7 @@ private fun SafetyFindingInlineCard(
                             onClick = onSave,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("Save to report", style = MaterialTheme.typography.labelSmall)
+                            Text("Save", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -2502,6 +2520,15 @@ private fun safetySeverityColor(severity: String): Color = when (severity.upperc
     SafetyReportManager.SEVERITY_HIGH -> Color(0xFFFF9F0A)
     SafetyReportManager.SEVERITY_MEDIUM -> Color(0xFFFFD60A)
     else -> Color(0xFF64D2FF)
+}
+
+private fun ehsCategoryLabel(category: String): String =
+    if (category.equals(EhsKnowledge.CATEGORY_ENVIRONMENTAL, true)) "Environmental" else "Safety"
+
+private fun ehsJpegBytes(bitmap: Bitmap): ByteArray {
+    val out = ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
+    return out.toByteArray()
 }
 
 @Composable
@@ -2650,7 +2677,7 @@ private fun ChatBubbleRow(
                         onClick = { SafetyFindingsStore.openPopup(item.safetyBatchId) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
-                        Text("View all in pop-up", style = MaterialTheme.typography.labelSmall)
+                        Text("View all (${findingCards.size})", style = MaterialTheme.typography.labelSmall)
                     }
                 } else {
                     SelectionContainer {
@@ -3004,7 +3031,7 @@ private fun ControlsDialog(
                     Text("Action History & Undo")
                 }
                 OutlinedButton(onClick = onOpenChecklist, modifier = Modifier.fillMaxWidth()) {
-                    Text("Safety & Env Checklist (SO / PCO)")
+                    Text("Safety & Env (SO / PCO)")
                 }
                 OutlinedButton(onClick = onOpenBills, modifier = Modifier.fillMaxWidth()) {
                     Text("Bills & Due Dates")
@@ -3218,89 +3245,209 @@ private fun BillsDialog(onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
+private fun InspectionChecklistDialog(attachedPhoto: Bitmap?, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var categoryFilter by remember { mutableStateOf("ALL") }
     var items by remember { mutableStateOf(InspectionChecklist.items(ctx)) }
+    var allItems by remember { mutableStateOf(InspectionChecklist.items(ctx)) }
     var input by remember { mutableStateOf("") }
+    var referenceInput by remember { mutableStateOf("") }
+    var formCategory by remember { mutableStateOf("AUTO") }
+    var categoryMenu by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
-    var showGuide by remember { mutableStateOf(false) }
+    var showReference by remember { mutableStateOf(false) }
+    var referenceTab by remember { mutableStateOf("SO") }
+    var detecting by remember { mutableStateOf(false) }
     val revision = SafetyFindingsStore.revision
     fun refresh() {
+        allItems = InspectionChecklist.items(ctx)
         items = InspectionChecklist.items(ctx, categoryFilter)
     }
-    LaunchedEffect(revision, categoryFilter) {
-        items = InspectionChecklist.items(ctx, categoryFilter)
-    }
+    LaunchedEffect(revision, categoryFilter) { refresh() }
     val latestBatchId = SafetyFindingsStore.latestDetectionBatchId
     val latestCards = SafetyFindingsStore.cardsFor(latestBatchId)
-    if (showGuide) {
-        AlertDialog(
-            onDismissRequest = { showGuide = false },
-            title = { Text("SO & PCO Reference Guide") },
-            text = {
-                Column(
-                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())
-                ) {
-                    Text(SafetyEnvReference.guideText(), style = MaterialTheme.typography.bodySmall)
-                }
-            },
-            confirmButton = { TextButton(onClick = { showGuide = false }) { Text("Close") } }
-        )
-    }
+    val safetyCount = allItems.count { it.category == EhsKnowledge.CATEGORY_SAFETY }
+    val envCount = allItems.count { it.category == EhsKnowledge.CATEGORY_ENVIRONMENTAL }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Safety & Env Checklist") },
+        title = { Text("Safety & Env") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 500.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
-                    "SO1-SO4 (DOLE RA 11058 / OSHS) and PCO (DENR-EMB DAO 2014-02). Type or say a finding; Maple detects SAFETY or ENVIRONMENTAL, severity, regulation, impact, and corrective action, then saves it in one tap.",
+                    "SO1-SO4 (DOLE RA 11058 / OSHS) and PCO (DENR-EMB DAO 2014-02). Type or attach a photo; Maple detects SAFETY and ENVIRONMENTAL findings with severity, reference, impact, and corrective action.",
                     style = MaterialTheme.typography.bodySmall
                 )
+                OutlinedButton(
+                    onClick = { showReference = !showReference },
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        if (showReference) "Hide Safety Officer & PCO Knowledge Reference"
+                        else "Safety Officer & PCO Knowledge Reference",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+                if (showReference) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("SO" to "Safety Officer (SO)", "PCO" to "PCO").forEach { (id, label) ->
+                            val selected = referenceTab == id
+                            val padding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            if (selected) {
+                                Button(onClick = { referenceTab = id }, contentPadding = padding) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall)
+                                }
+                            } else {
+                                OutlinedButton(onClick = { referenceTab = id }, contentPadding = padding) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = EhsKnowledge.roleGuideText(referenceTab),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
-                    label = { Text("Finding (e.g. no helmet; oil spill near drain)") },
+                    label = { Text("Finding (e.g. no helmet; oil leak near drain)") },
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 2
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(
-                        onClick = {
-                            val q = input.trim()
-                            if (q.isBlank()) {
-                                notice = "Type a safety or environmental finding first."
-                            } else {
-                                val res = SafetyEnvAnalyzer.recordFindingDetailed(ctx, q, source = "tab")
-                                notice = res.reply.take(500)
-                                input = ""
-                                refresh()
-                                if (res.findingCount > 1 && res.batchId.isNotBlank()) {
-                                    SafetyFindingsStore.openPopup(res.batchId)
-                                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        OutlinedButton(
+                            onClick = { categoryMenu = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                when (formCategory) {
+                                    EhsKnowledge.CATEGORY_SAFETY -> "Safety (OSH)"
+                                    EhsKnowledge.CATEGORY_ENVIRONMENTAL -> "Environmental (PCO)"
+                                    else -> "Auto detect"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+                        DropdownMenu(expanded = categoryMenu, onDismissRequest = { categoryMenu = false }) {
+                            listOf(
+                                "AUTO" to "Auto detect",
+                                EhsKnowledge.CATEGORY_SAFETY to "Safety (OSH)",
+                                EhsKnowledge.CATEGORY_ENVIRONMENTAL to "Environmental (PCO)"
+                            ).forEach { (key, label) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    onClick = { formCategory = key; categoryMenu = false }
+                                )
                             }
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Analyze & Save") }
-                    OutlinedButton(onClick = { showGuide = true }) { Text("SO & PCO Guide") }
-                }
-                // Category filter chips: All / Safety / Environmental.
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        "ALL" to "All",
-                        SafetyEnvReference.CATEGORY_SAFETY to "Safety",
-                        SafetyEnvReference.CATEGORY_ENVIRONMENTAL to "Environmental"
-                    ).forEach { (key, label) ->
-                        val selected = categoryFilter == key
-                        if (selected) {
-                            Button(onClick = { categoryFilter = key; refresh() }) { Text(label) }
-                        } else {
-                            OutlinedButton(onClick = { categoryFilter = key; refresh() }) { Text(label) }
                         }
                     }
+                    OutlinedTextField(
+                        value = referenceInput,
+                        onValueChange = { referenceInput = it },
+                        label = { Text("Regulation Reference") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.4f)
+                    )
                 }
+                Button(
+                    onClick = {
+                        val q = input.trim()
+                        if (q.isBlank()) {
+                            notice = "Type a safety or environmental finding first."
+                        } else {
+                            val cat = if (formCategory == "AUTO") "" else formCategory
+                            val res = SafetyEnvAnalyzer.recordFindingDetailed(
+                                ctx, q, source = "tab",
+                                forceCategory = cat,
+                                referenceOverride = referenceInput.trim()
+                            )
+                            notice = res.reply.take(500)
+                            input = ""
+                            refresh()
+                            if (res.findingCount > 1 && res.batchId.isNotBlank()) {
+                                SafetyFindingsStore.openPopup(res.batchId)
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Analyze & Save") }
+                OutlinedButton(
+                    onClick = {
+                        if (!detecting) {
+                            val q = input.trim()
+                            val bmp = attachedPhoto
+                            if (q.isBlank() && bmp == null) {
+                                notice = "Type a finding or attach a photo first."
+                            } else {
+                                detecting = true
+                                notice = "Detecting safety and environmental findings..."
+                                scope.launch {
+                                    val res = if (bmp != null) {
+                                        SafetyEnvAnalyzer.inspectPhotoDetailed(
+                                            ctx, q, ehsJpegBytes(bmp),
+                                            source = "Safety & Env tab", savePrimary = false
+                                        )
+                                    } else {
+                                        SafetyEnvAnalyzer.detectAndPublish(
+                                            ctx, q, source = "Safety & Env tab", savePrimary = false
+                                        )
+                                    }
+                                    detecting = false
+                                    notice = res.reply.take(500)
+                                    refresh()
+                                    if (res.findingCount > 1 && res.batchId.isNotBlank()) {
+                                        SafetyFindingsStore.openPopup(res.batchId)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    enabled = !detecting,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (detecting) "Detecting..." else "AI Detect Safety & Env Findings") }
                 if (notice.isNotBlank()) {
                     Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+                // Report filter tabs with live counts.
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "ALL" to "All (${allItems.size})",
+                        EhsKnowledge.CATEGORY_SAFETY to "Safety ($safetyCount)",
+                        EhsKnowledge.CATEGORY_ENVIRONMENTAL to "Environmental ($envCount)"
+                    ).forEach { (key, label) ->
+                        val selected = categoryFilter == key
+                        val padding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        if (selected) {
+                            Button(onClick = { categoryFilter = key; refresh() }, contentPadding = padding) {
+                                Text(label, style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else {
+                            OutlinedButton(onClick = { categoryFilter = key; refresh() }, contentPadding = padding) {
+                                Text(label, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3308,10 +3455,11 @@ private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (latestCards.isNotEmpty()) "Latest detection (${latestCards.size})" else "Checklist (${items.size})",
+                        text = if (latestCards.isNotEmpty()) "Latest detection (${latestCards.size})" else "Saved findings (${items.size})",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
+                    val buttonCount = if (latestCards.isNotEmpty()) latestCards.size else items.size
                     OutlinedButton(
                         onClick = {
                             val opened = if (latestCards.isNotEmpty() && latestBatchId.isNotBlank()) {
@@ -3323,41 +3471,80 @@ private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
                             if (!opened) notice = "No findings to show yet."
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) { Text("View all in pop-up", style = MaterialTheme.typography.labelSmall) }
+                    ) { Text("View all ($buttonCount)", style = MaterialTheme.typography.labelSmall) }
                 }
-                Column(
-                    modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (latestCards.isNotEmpty()) {
-                        latestCards.forEach { card ->
-                            SafetyFindingInlineCard(
-                                card = card,
-                                onSave = {
-                                    notice = SafetyFindingsStore.saveCard(ctx, card.id)
-                                    refresh()
-                                }
-                            )
-                        }
-                        Text("Checklist", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                    }
-                    if (items.isEmpty()) {
-                        Text("No findings for this category yet.", style = MaterialTheme.typography.bodySmall)
-                    }
-                    items.forEach { item ->
-                        val photo = if (item.photoPath.isNullOrBlank()) "" else " (photo)"
-                        Text(
-                            "${item.index}. [${item.category} / ${item.severity}] ${item.finding}$photo",
-                            style = MaterialTheme.typography.bodySmall
+                if (latestCards.isNotEmpty()) {
+                    latestCards.forEach { card ->
+                        SafetyFindingInlineCard(
+                            card = card,
+                            onSave = {
+                                notice = SafetyFindingsStore.saveCard(ctx, card.id)
+                                refresh()
+                            }
                         )
-                        if (item.regulation.isNotBlank()) {
-                            Text("Law: ${item.regulation}", style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (item.impact.isNotBlank()) {
-                            Text("Impact: ${item.impact}", style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (item.correctiveAction.isNotBlank()) {
-                            Text("Fix: ${item.correctiveAction}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("Saved findings", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                }
+                if (items.isEmpty()) {
+                    Text("No findings for this category yet.", style = MaterialTheme.typography.bodySmall)
+                }
+                items.forEach { item ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "#${item.itemNumber} | ${ehsCategoryLabel(item.category)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = item.severity,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = safetySeverityColor(item.severity)
+                                )
+                            }
+                            val photo = if (item.photoPath.isNullOrBlank()) "" else " (photo)"
+                            Text(
+                                text = item.finding + photo,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            val ref = item.reference.ifBlank { item.regulation }
+                            if (ref.isNotBlank()) {
+                                Text(
+                                    text = "Reference: $ref",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (item.impact.isNotBlank()) {
+                                Text(
+                                    text = "Impact: ${item.impact}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (item.correctiveAction.isNotBlank()) {
+                                Text(
+                                    text = "Fix: ${item.correctiveAction}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -3380,12 +3567,12 @@ private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
                         notice = if (file != null) "Report PDF saved: ${file.name}" else "Could not save report PDF."
                         refresh()
                     }) { Text("Report PDF") }
-                    OutlinedButton(onClick = {
-                        InspectionChecklist.clear(ctx)
-                        items = emptyList()
-                        notice = "Checklist cleared."
-                    }) { Text("Clear") }
                 }
+                OutlinedButton(onClick = {
+                    InspectionChecklist.clear(ctx)
+                    refresh()
+                    notice = "Checklist cleared."
+                }) { Text("Clear") }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }

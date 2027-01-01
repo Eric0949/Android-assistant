@@ -11,6 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 
 // Voice-to-inspection checklist. Speak items during a site walk, snap photos,
 // then export everything into one PDF report.
@@ -23,7 +24,10 @@ object InspectionChecklist {
         val category: String = SafetyEnvReference.CATEGORY_SAFETY,
         val regulation: String = "",
         val impact: String = "",
-        val correctiveAction: String = ""
+        val correctiveAction: String = "",
+        val id: String = "",
+        val itemNumber: Int = index,
+        val reference: String = regulation
     )
 
     private const val PREFS = "maple_inspection_checklist"
@@ -48,17 +52,22 @@ object InspectionChecklist {
                 val obj = arr.optJSONObject(i) ?: continue
                 val finding = obj.optString("f").trim()
                 if (finding.isEmpty()) continue
+                val idx = obj.optInt("i", out.size + 1)
+                val reg = obj.optString("r").orEmpty()
                 out.add(
                     Item(
-                        index = obj.optInt("i", out.size + 1),
+                        index = idx,
                         finding = finding,
                         severity = obj.optString("s", SafetyReportManager.SEVERITY_MEDIUM),
                         photoPath = obj.optString("p").takeIf { it.isNotBlank() },
                         category = obj.optString("c", SafetyEnvReference.CATEGORY_SAFETY)
                             .ifBlank { SafetyEnvReference.CATEGORY_SAFETY },
-                        regulation = obj.optString("r").orEmpty(),
+                        regulation = reg,
                         impact = obj.optString("imp").orEmpty(),
-                        correctiveAction = obj.optString("ca").orEmpty()
+                        correctiveAction = obj.optString("ca").orEmpty(),
+                        id = obj.optString("id").ifBlank { "legacy-$idx-${finding.hashCode()}" },
+                        itemNumber = obj.optInt("n", idx),
+                        reference = obj.optString("ref").ifBlank { reg }
                     )
                 )
             }
@@ -82,6 +91,9 @@ object InspectionChecklist {
                         .put("r", item.regulation)
                         .put("imp", item.impact)
                         .put("ca", item.correctiveAction)
+                        .put("id", item.id)
+                        .put("n", item.itemNumber)
+                        .put("ref", item.reference)
                 )
             }
             prefs(context).edit().putString(KEY_ITEMS, arr.toString()).apply()
@@ -109,7 +121,8 @@ object InspectionChecklist {
         category: String = "",
         regulation: String = "",
         impact: String = "",
-        correctiveAction: String = ""
+        correctiveAction: String = "",
+        reference: String = ""
     ): Item {
         val list = itemsRaw(context).toMutableList()
         val nextIndex = index ?: ((list.maxOfOrNull { it.index } ?: 0) + 1)
@@ -117,25 +130,41 @@ object InspectionChecklist {
         val cleanFinding = finding.trim().take(500)
         val sev = severity.ifBlank { auto?.severity ?: detectSeverity(finding) }
         val cat = category.ifBlank { auto?.category ?: SafetyEnvReference.CATEGORY_SAFETY }
+        val resolvedRef = reference.ifBlank { regulation.ifBlank { auto?.regulation.orEmpty() } }
+        val uniqueId = "EHS-${System.currentTimeMillis()}-$nextIndex-${UUID.randomUUID().toString().take(6)}"
         val item = Item(
             index = nextIndex,
             finding = cleanFinding,
             severity = sev,
             photoPath = null,
             category = cat,
-            regulation = regulation.ifBlank { auto?.regulation.orEmpty() },
+            regulation = resolvedRef,
             impact = impact.ifBlank { auto?.impact.orEmpty() },
-            correctiveAction = correctiveAction.ifBlank { auto?.correctiveAction.orEmpty() }
+            correctiveAction = correctiveAction.ifBlank { auto?.correctiveAction.orEmpty() },
+            id = uniqueId,
+            itemNumber = nextIndex,
+            reference = resolvedRef
         )
         val existing = list.indexOfFirst { it.index == nextIndex }
-        if (existing >= 0) list[existing] = list[existing].copy(
-            finding = item.finding,
-            severity = item.severity,
-            category = item.category,
-            regulation = item.regulation,
-            impact = item.impact,
-            correctiveAction = item.correctiveAction
-        ) else list.add(item)
+        if (existing >= 0) {
+            val old = list[existing]
+            val updated = old.copy(
+                finding = item.finding,
+                severity = item.severity,
+                category = item.category,
+                regulation = item.regulation,
+                impact = item.impact,
+                correctiveAction = item.correctiveAction,
+                reference = item.reference,
+                id = old.id.ifBlank { uniqueId },
+                itemNumber = old.itemNumber
+            )
+            list[existing] = updated
+            list.sortBy { it.index }
+            save(context, list)
+            return updated
+        }
+        list.add(item)
         list.sortBy { it.index }
         save(context, list)
         return item
@@ -152,9 +181,15 @@ object InspectionChecklist {
             category = finding.category,
             regulation = finding.regulation,
             impact = finding.impact,
-            correctiveAction = finding.correctiveAction
+            correctiveAction = finding.correctiveAction,
+            reference = finding.regulation
         )
     }
+
+    // Saves a batch in order. Each item gets a unique ID and sequential itemNumber.
+    @Synchronized
+    fun addAllFromAnalysis(context: Context, findings: List<SafetyEnvAnalyzer.EnvFinding>): List<Item> =
+        findings.map { addFromAnalysis(context, it) }
 
     // Attach the next photo to the newest checklist item that has no photo yet.
     @Synchronized
@@ -180,8 +215,9 @@ object InspectionChecklist {
         val sb = StringBuilder("Safety & Env inspection checklist$label (${list.size} items):\n")
         for (item in list) {
             val photo = if (item.photoPath.isNullOrBlank()) "no photo" else "photo attached"
-            sb.append("${item.index}. [${item.category}/${item.severity}] ${item.finding}")
-            if (item.regulation.isNotBlank()) sb.append(" - ${item.regulation}")
+            sb.append("${item.itemNumber}. [${item.category}/${item.severity}] ${item.finding}")
+            val ref = item.reference.ifBlank { item.regulation }
+            if (ref.isNotBlank()) sb.append(" - $ref")
             sb.append(" ($photo)\n")
         }
         sb.append("Say finish checklist to make the PDF report.")
@@ -247,22 +283,25 @@ object InspectionChecklist {
         return try {
             val date = SafetyReportManager.todayKey()
             val suffix = if (cleanCat.isBlank() || cleanCat == "ALL") "" else "_${cleanCat.lowercase()}"
-            val file = File(SafetyReportManager.reportsDir(context), "inspection_checklist_${date}${suffix}.csv")
+            val file = File(SafetyReportManager.reportsDir(context), "maple-ehs-report-${date}${suffix}.csv")
             val sb = StringBuilder()
-            sb.append("Index,Category,Severity,Finding,Regulation,Hazard/Impact,Corrective Action,Photo Path\n")
+            sb.append("Item ID,Item Number,Index,Category,Severity,Finding,Reference,Regulation,Hazard/Impact,Corrective Action,Photo Path\n")
             fun q(v: String?): String = "\"" + v.orEmpty().replace("\"", "\"\"") + "\""
             for (item in list) {
-                sb.append(item.index).append(',')
+                sb.append(q(item.id)).append(',')
+                    .append(item.itemNumber).append(',')
+                    .append(item.index).append(',')
                     .append(q(item.category)).append(',')
                     .append(q(item.severity)).append(',')
                     .append(q(item.finding)).append(',')
+                    .append(q(item.reference.ifBlank { item.regulation })).append(',')
                     .append(q(item.regulation)).append(',')
                     .append(q(item.impact)).append(',')
                     .append(q(item.correctiveAction)).append(',')
                     .append(q(item.photoPath)).append('\n')
             }
             file.writeText(sb.toString(), Charsets.UTF_8)
-            file to "Checklist CSV saved: ${file.name} (${list.size} items)."
+            file to "EHS CSV saved: ${file.name} (${list.size} items)."
         } catch (ignored: Exception) {
             null to "Could not save the checklist CSV."
         }
@@ -347,9 +386,10 @@ object InspectionChecklist {
                 y += 16f
 
                 for (item in list) {
+                    val ref = item.reference.ifBlank { item.regulation }
                     val detail = buildString {
                         append(item.finding)
-                        if (item.regulation.isNotBlank()) append("\nRegulation: ${item.regulation}")
+                        if (ref.isNotBlank()) append("\nReference: $ref")
                         if (item.impact.isNotBlank()) append("\nHazard/Impact: ${item.impact}")
                         if (item.correctiveAction.isNotBlank()) append("\nCorrective Action: ${item.correctiveAction}")
                     }
@@ -357,7 +397,7 @@ object InspectionChecklist {
                     val hasPhoto = !item.photoPath.isNullOrBlank() && File(item.photoPath).isFile
                     val textH = 16f + findingLines.size * 15f + if (hasPhoto) 140f else 0f
                     if (y + textH + 14f > pageH - margin) newPage()
-                    canvas.drawText("${item.index}. [${item.category}] ${item.severity}", margin, y, labelPaint)
+                    canvas.drawText("${item.itemNumber}. [${item.category}] ${item.severity}", margin, y, labelPaint)
                     y += 15f
                     for (line in findingLines) {
                         canvas.drawText(line, margin + 8f, y, bodyPaint)

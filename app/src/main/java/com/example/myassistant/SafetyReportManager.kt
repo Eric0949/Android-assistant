@@ -35,7 +35,7 @@ object SafetyReportManager {
     const val STATUS_RESOLVED = "RESOLVED"
 
     private const val DB_NAME = "maple_safety.db"
-    private const val DB_VERSION = 2
+    private const val DB_VERSION = 3
     private const val TABLE = "safety_reports"
     private const val FOLDER = "safety_reports"
     private const val THUMB_MAX_DIM = 480
@@ -58,7 +58,8 @@ object SafetyReportManager {
         val closeoutNote: String?,
         val rawReply: String,
         val category: String = SafetyEnvReference.CATEGORY_SAFETY,
-        val regulation: String = ""
+        val regulation: String = "",
+        val reference: String = ""
     )
 
     data class ParsedFinding(
@@ -67,7 +68,8 @@ object SafetyReportManager {
         val risk: String,
         val correctiveAction: String,
         val category: String = SafetyEnvReference.CATEGORY_SAFETY,
-        val regulation: String = ""
+        val regulation: String = "",
+        val reference: String = ""
     )
 
     private class SafetyDb(context: Context) : SQLiteOpenHelper(
@@ -91,7 +93,8 @@ object SafetyReportManager {
                     "closeout_note TEXT, " +
                     "raw_reply TEXT NOT NULL DEFAULT '', " +
                     "category TEXT NOT NULL DEFAULT 'SAFETY', " +
-                    "regulation TEXT NOT NULL DEFAULT '')"
+                    "regulation TEXT NOT NULL DEFAULT '', " +
+                    "reference TEXT NOT NULL DEFAULT '')"
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_safety_ts ON $TABLE(timestamp)")
         }
@@ -102,6 +105,10 @@ object SafetyReportManager {
             if (oldVersion < 2) {
                 try { db.execSQL("ALTER TABLE $TABLE ADD COLUMN category TEXT NOT NULL DEFAULT 'SAFETY'") } catch (ignored: Exception) {}
                 try { db.execSQL("ALTER TABLE $TABLE ADD COLUMN regulation TEXT NOT NULL DEFAULT ''") } catch (ignored: Exception) {}
+            }
+            if (oldVersion < 3) {
+                try { db.execSQL("ALTER TABLE $TABLE ADD COLUMN reference TEXT NOT NULL DEFAULT ''") } catch (ignored: Exception) {}
+                try { db.execSQL("UPDATE $TABLE SET reference = regulation WHERE reference = ''") } catch (ignored: Exception) {}
             }
         }
     }
@@ -164,6 +171,7 @@ object SafetyReportManager {
         var corrective = ""
         var category = ""
         var regulation = ""
+        var reference = ""
         var leftover = StringBuilder()
 
         fun capture(rest: String) {
@@ -183,8 +191,11 @@ object SafetyReportManager {
                     lower.startsWith("risk")) && clean.contains(':') ->
                     risk = clean.substringAfter(':').trim()
                 (lower.startsWith("regulation") || lower.startsWith("law reference") ||
-                    lower.startsWith("rules")) && clean.contains(':') ->
-                    regulation = clean.substringAfter(':').trim()
+                    lower.startsWith("reference") || lower.startsWith("rules")) && clean.contains(':') -> {
+                    val value = clean.substringAfter(':').trim()
+                    regulation = value
+                    if (reference.isBlank()) reference = value
+                }
                 lower.startsWith("category") && clean.contains(':') ->
                     category = normalizeCategory(clean.substringAfter(':'))
                 (lower.startsWith("corrective action") || lower.startsWith("corrective") ||
@@ -222,7 +233,7 @@ object SafetyReportManager {
                     combined.contains("effluent") || combined.contains("emission") || combined.contains("denr"))
             ) SafetyEnvReference.CATEGORY_ENVIRONMENTAL else SafetyEnvReference.CATEGORY_SAFETY
         }
-        return ParsedFinding(finding, severity, risk, corrective, category, regulation)
+        return ParsedFinding(finding, severity, risk, corrective, category, regulation, reference.ifBlank { regulation })
     }
 
     // Extracts a concise closeout statement from a before/after reply.
@@ -315,6 +326,7 @@ object SafetyReportManager {
                 put("raw_reply", raw.take(2000))
                 put("category", parsed.category)
                 put("regulation", parsed.regulation)
+                put("reference", parsed.reference.ifBlank { parsed.regulation })
             }
             val id = database.insert(TABLE, null, values)
             if (id <= 0L) null else getById(context, id)
@@ -363,7 +375,8 @@ object SafetyReportManager {
             closeoutNote = optStr("closeout_note"),
             rawReply = if (rawIdx >= 0) c.getString(rawIdx).orEmpty() else "",
             category = normalizeCategory(optStr("category").orEmpty()),
-            regulation = optStr("regulation").orEmpty()
+            regulation = optStr("regulation").orEmpty().ifBlank { optStr("reference").orEmpty() },
+            reference = optStr("reference").orEmpty().ifBlank { optStr("regulation").orEmpty() }
         )
     }
 
@@ -477,9 +490,9 @@ object SafetyReportManager {
         }
         return try {
             val suffix = if (cleanCat.isBlank() || cleanCat == "ALL") "" else "_${cleanCat.lowercase()}"
-            val file = File(reportsDir(context), "safety_report_${dateKey}${suffix}.csv")
+            val file = File(reportsDir(context), "maple-ehs-report-${dateKey}${suffix}.csv")
             val sb = StringBuilder()
-            sb.append("ID,Timestamp,Date,Location,Latitude,Longitude,Category,Regulation,Finding,Severity,Risk,")
+            sb.append("ID,Timestamp,Date,Location,Latitude,Longitude,Category,Reference,Regulation,Finding,Severity,Risk,")
                 .append("Corrective Action,Status,Closeout Note,Photo Path,After Photo Path\n")
             val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = MANILA }
             fun q(value: String?): String {
@@ -495,6 +508,7 @@ object SafetyReportManager {
                     .append(f.lat?.toString().orEmpty()).append(',')
                     .append(f.lon?.toString().orEmpty()).append(',')
                     .append(q(f.category)).append(',')
+                    .append(q(f.reference.ifBlank { f.regulation })).append(',')
                     .append(q(f.regulation)).append(',')
                     .append(q(f.finding)).append(',')
                     .append(q(f.severity)).append(',')
@@ -701,8 +715,9 @@ object SafetyReportManager {
                 val hasBefore = !f.photoPath.isNullOrBlank() && File(f.photoPath).isFile
                 val hasAfter = f.status == STATUS_RESOLVED &&
                     !f.afterPhotoPath.isNullOrBlank() && File(f.afterPhotoPath!!).isFile
+                val refText = f.reference.ifBlank { f.regulation }
                 val textBlockH = 16f +
-                    13f + wrap("${f.category}  ${f.regulation}", bodyPaint, innerW).size * 13f + 6f +
+                    13f + wrap("${f.category}  $refText", bodyPaint, innerW).size * 13f + 6f +
                     13f + wrap(f.finding, bodyPaint, innerW).size * 13f + 6f +
                     13f + wrap(f.risk, bodyPaint, innerW).size * 13f + 6f +
                     13f + wrap(f.correctiveAction, bodyPaint, innerW).size * 13f + 6f +
@@ -725,7 +740,7 @@ object SafetyReportManager {
                 canvas.drawText(badgeText, pageW - margin - 10f - badgeW / 2f, y - 1f, badgePaint)
                 y += 16f
 
-                drawLabeled("CATEGORY / REGULATION", "${f.category} - ${f.regulation}", innerX, innerW, bodyPaint)
+                drawLabeled("CATEGORY / REFERENCE", "${f.category} - $refText", innerX, innerW, bodyPaint)
                 drawLabeled("FINDING", f.finding, innerX, innerW, bodyPaint)
                 drawLabeled("HAZARD / IMPACT", f.risk, innerX, innerW, bodyPaint)
                 drawLabeled("CORRECTIVE ACTION", f.correctiveAction, innerX, innerW, bodyPaint)

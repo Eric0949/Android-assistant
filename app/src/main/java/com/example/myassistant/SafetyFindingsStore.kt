@@ -68,8 +68,7 @@ object SafetyFindingsStore {
             val checklistIndex = savedChecklistIndexes.getOrNull(index)
             val saved = reportId != null || checklistIndex != null
             val label = when {
-                reportId != null -> "Saved #$reportId"
-                checklistIndex != null -> "Saved checklist #$checklistIndex"
+                reportId != null || checklistIndex != null -> "Saved"
                 else -> ""
             }
             Card(
@@ -122,7 +121,7 @@ object SafetyFindingsStore {
                 impact = item.impact,
                 correctiveAction = item.correctiveAction,
                 saved = true,
-                savedLabel = "Checklist #${item.index}"
+                savedLabel = "Saved"
             )
         }
         batches[batchId] = cards
@@ -158,11 +157,7 @@ object SafetyFindingsStore {
         val reportId = outcome.reportId
         val checklistIndex = outcome.checklistIndex
         val saved = reportId != null || checklistIndex != null
-        val label = when {
-            reportId != null -> "Saved #$reportId"
-            checklistIndex != null -> "Saved checklist #$checklistIndex"
-            else -> "Could not save this finding."
-        }
+        val label = if (saved) "Saved" else "Could not save this finding."
         batches[batchId] = batches[batchId].orEmpty().map { existing ->
             if (existing.id == cardId) {
                 existing.copy(saved = saved, savedLabel = if (saved) label else "")

@@ -93,6 +93,7 @@ class LlmClient(
                     "content",
                     buildString {
                         append("You are Maple. ").append(AgentRouter.systemExtra(role)).append(' ')
+                        append(EhsKnowledge.EHS_SYSTEM_PROMPT_SUMMARY).append(' ')
                         append(SelfUpgradeStore.buildPromptBlock(context)).append(' ')
                         val mem = LongTermMemoryStore.buildPromptBlock(context, userText, 6)
                         if (mem.isNotBlank()) append(mem).append(' ')
@@ -249,6 +250,7 @@ class LlmClient(
 
         private fun buildAgentSystemPrompt(context: Context, role: AgentRole, screenContext: String, userText: String): String = buildString {
             append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
+            append(EhsKnowledge.EHS_SYSTEM_PROMPT_SUMMARY).append(' ')
             val upgrades = SelfUpgradeStore.buildPromptBlock(context)
             if (upgrades.isNotBlank()) append(upgrades)
             if (Autopilot.isEnabled(context)) {
@@ -491,6 +493,7 @@ class LlmClient(
 
             val sysText = buildString {
                 append("You are Maple, a concise Android assistant in San Rafael, Bulacan, Philippines. ")
+                append(EhsKnowledge.EHS_SYSTEM_PROMPT_SUMMARY).append(' ')
                 val upgrades = SelfUpgradeStore.buildPromptBlock(context)
                 if (upgrades.isNotBlank()) append(upgrades).append(" ")
                 val longMem = LongTermMemoryStore.buildPromptBlock(context, query, 6)

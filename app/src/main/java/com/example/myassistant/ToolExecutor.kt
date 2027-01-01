@@ -1192,6 +1192,38 @@ object ToolExecutor {
                 }
             }
 
+            "detect_ehs_finding" -> {
+                val obs = args.optString("observation").trim()
+                val usePhoto = args.optString("use_photo").trim().lowercase() in setOf("true", "1", "yes", "on")
+                val bytes = if (usePhoto || obs.isBlank()) {
+                    try {
+                        PhotoAnalyzer.loadPendingPhotoBytes(context)
+                    } catch (ignored: Exception) {
+                        null
+                    }
+                } else null
+                val res = if (bytes != null && bytes.isNotEmpty()) {
+                    SafetyEnvAnalyzer.inspectPhotoDetailed(
+                        context = context,
+                        text = obs,
+                        jpegBytes = bytes,
+                        source = "tool",
+                        savePrimary = false
+                    )
+                } else {
+                    SafetyEnvAnalyzer.detectAndPublish(
+                        context = context,
+                        text = obs,
+                        source = "tool",
+                        savePrimary = false
+                    )
+                }
+                if (res.findingCount > 1 && res.batchId.isNotBlank()) {
+                    withContext(Dispatchers.Main) { SafetyFindingsStore.openPopup(res.batchId) }
+                }
+                res.reply
+            }
+
             "screen_observe" -> {
                 val raw = args.optString("enabled", "on").lowercase().trim()
                 val on = raw == "on" || raw == "true" || raw == "yes" || raw == "1"

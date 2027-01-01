@@ -101,7 +101,8 @@ object AgentRouter {
         "copy_to_clipboard",
         "paste_from_clipboard",
         "open_url",
-        "copy_screen_text"
+        "copy_screen_text",
+        "detect_ehs_finding"
     )
 
     // Agent that is active in the live voice session (set by assign_agent).

@@ -268,16 +268,38 @@ object SafetyEnvAnalyzer {
         val q = text.lowercase().trim()
         if (q.isEmpty()) return false
         if (COMMAND_PREFIXES.any { q.startsWith(it) || q.contains(it) }) return true
+        if (EhsKnowledge.detectEhsFindingsLocal(q).isNotEmpty()) return true
         val hasHint = SAFETY_HINTS.any { q.contains(it) } || ENV_HINTS.any { q.contains(it) }
         val hasReportWord = listOf("finding", "hazard", "unsafe", "violation", "record", "log", "save",
             "report", "check", "inspect").any { q.contains(it) }
         return hasHint && hasReportWord
     }
 
+    private fun severityForEhs(raw: String): String = when {
+        raw.equals("HIGH", true) || raw.equals("CRITICAL", true) -> SafetyReportManager.SEVERITY_HIGH
+        raw.equals("LOW", true) -> SafetyReportManager.SEVERITY_LOW
+        else -> SafetyReportManager.SEVERITY_MEDIUM
+    }
+
+    fun fromDetected(f: EhsKnowledge.DetectedEhsFinding): EnvFinding = EnvFinding(
+        category = if (f.type == EhsKnowledge.EhsFindingType.ENVIRONMENTAL) ENV else SAFETY,
+        finding = f.title,
+        severity = severityForEhs(f.severity),
+        regulation = f.reference,
+        impact = f.hazardOrImpact,
+        correctiveAction = f.correctiveAction
+    )
+
     fun analyze(text: String): Analysis {
         val query = text.trim()
         val lower = query.lowercase()
         if (query.isEmpty()) return Analysis(emptyList(), "")
+        // EhsKnowledge is the single source of truth for local EHS findings.
+        val localEhs = EhsKnowledge.detectEhsFindingsLocal(query)
+        if (localEhs.isNotEmpty()) {
+            val findings = localEhs.take(6).map { fromDetected(it) }
+            return Analysis(findings, formatReply(findings))
+        }
         val matched = RULES.filter { matchRule(it, lower) }
         // Cap at 4 distinct rules; order keeps most specific hits first.
         val picked = matched.distinctBy { it.name }.take(4)
@@ -467,20 +489,35 @@ object SafetyEnvAnalyzer {
 
     // One-tap save: analyze text, save the primary finding, publish all detected
     // findings as numbered cards, and return a readable reply.
-    fun recordFindingDetailed(context: Context, text: String, source: String = "text"): RecordResult {
+    fun recordFindingDetailed(
+        context: Context,
+        text: String,
+        source: String = "text",
+        forceCategory: String = "",
+        referenceOverride: String = ""
+    ): RecordResult {
         val analysis = analyze(text)
-        val finding = analysis.primary
-        if (finding == null) {
+        if (analysis.findings.isEmpty()) {
             return RecordResult("No safety or environmental finding detected. Example: safety finding: no helmet in welding area; environmental finding: oil spill near drain.")
         }
-        val reply = formatReply(analysis.findings)
+        val adjusted = analysis.findings.map { original ->
+            var f = original
+            if (forceCategory.isNotBlank()) {
+                val cat = if (forceCategory.uppercase().contains("ENV")) ENV else SAFETY
+                f = f.copy(category = cat)
+            }
+            if (referenceOverride.isNotBlank()) f = f.copy(regulation = referenceOverride)
+            f
+        }
+        val finding = adjusted.first()
+        val reply = formatReply(adjusted)
         val outcome = saveFinding(context, finding)
         val batchId = SafetyFindingsStore.publish(
-            findings = analysis.findings,
+            findings = adjusted,
             savedReportIds = listOf(outcome.reportId),
             savedChecklistIndexes = listOf(outcome.checklistIndex)
         )
-        val extra = analysis.findings.drop(1).joinToString("; ") { it.finding }
+        val extra = adjusted.drop(1).joinToString("; ") { it.finding }
         val idText = if (outcome.reportId != null) "Saved to inspection report #${outcome.reportId}."
             else "Saved to inspection checklist."
         val replyText = buildString {
@@ -490,7 +527,133 @@ object SafetyEnvAnalyzer {
             append(idText)
             append(" Source: $source. Say export safety report for the PDF, or open Safety & Env Checklist to filter by category.")
         }
-        return RecordResult(replyText, batchId, analysis.findings.size)
+        return RecordResult(replyText, batchId, adjusted.size)
+    }
+
+    data class DetectResult(
+        val reply: String,
+        val batchId: String = "",
+        val findingCount: Int = 0,
+        val offline: Boolean = false
+    )
+
+    // Structured AI detection for text and/or Base64 image, with offline fallback.
+    suspend fun detectAndPublish(
+        context: Context,
+        text: String,
+        imageBase64: String? = null,
+        mimeType: String = "image/jpeg",
+        source: String = "ai",
+        savePrimary: Boolean = false
+    ): DetectResult {
+        val result = EhsKnowledge.analyzeWithAi(context, text, imageBase64, mimeType)
+        var findings = result.findings.map { fromDetected(it) }
+        var offline = result.offline
+        var note = result.note
+        if (findings.isEmpty() && offline) {
+            val fallbackReply = offlinePhotoFallback(context, text.ifBlank { "safety and environmental photo inspection" })
+            val parsed = parseFindings(fallbackReply)
+            if (parsed.isNotEmpty()) {
+                findings = parsed
+                offline = true
+                if (note.isBlank()) note = "Offline fallback used. Verify on site."
+            }
+        }
+        if (findings.isEmpty()) {
+            val msg = buildString {
+                append(result.summary.ifBlank { "No safety or environmental finding detected." })
+                if (note.isNotBlank()) append("\n").append(note)
+                append("\nExample: safety finding: no helmet; environmental finding: oil leak near drain.")
+            }
+            return DetectResult(msg, "", 0, offline)
+        }
+        val outcome = if (savePrimary) saveFinding(context, findings.first()) else SaveOutcome(null, null)
+        val batchId = SafetyFindingsStore.publish(
+            findings = findings,
+            savedReportIds = if (savePrimary) listOf(outcome.reportId) else emptyList(),
+            savedChecklistIndexes = if (savePrimary) listOf(outcome.checklistIndex) else emptyList()
+        )
+        val reply = buildString {
+            if (result.summary.isNotBlank()) append(result.summary).append("\n")
+            append(formatReply(findings))
+            if (note.isNotBlank()) append("\n").append(note)
+            if (savePrimary) append("\nSaved primary finding. ")
+            append("\nFound ${findings.size} finding${if (findings.size == 1) "" else "s"}. ")
+            append("Use the cards or View all (${findings.size}) to save all to the report. Source: $source.")
+        }.trim()
+        return DetectResult(reply, batchId, findings.size, offline)
+    }
+
+    // Photo inspection path: strict JSON AI analyzer with offline fallback.
+    suspend fun inspectPhotoDetailed(
+        context: Context,
+        text: String,
+        jpegBytes: ByteArray,
+        mimeType: String = "image/jpeg",
+        source: String = "photo",
+        savePrimary: Boolean = false
+    ): DetectResult {
+        val prompt = text.trim().ifBlank { "Inspect this photo for workplace safety and environmental findings." }
+        val result = EhsKnowledge.analyzeBytesWithAi(context, prompt, jpegBytes, mimeType)
+        var findings = result.findings.map { fromDetected(it) }
+        var offline = result.offline
+        var note = result.note
+        if (findings.isEmpty() && offline) {
+            val fallbackReply = offlinePhotoFallback(context, prompt)
+            val parsed = parseFindings(fallbackReply)
+            if (parsed.isNotEmpty()) {
+                findings = parsed
+                offline = true
+                if (note.isBlank()) note = "Offline fallback. The photo was not read by AI. Verify on site."
+            }
+        }
+        if (findings.isEmpty()) {
+            return DetectResult(result.summary.ifBlank { "No safety or environmental finding detected." }, "", 0, offline)
+        }
+        val outcome = if (savePrimary) saveFinding(context, findings.first()) else SaveOutcome(null, null)
+        val batchId = SafetyFindingsStore.publish(
+            findings = findings,
+            savedReportIds = if (savePrimary) listOf(outcome.reportId) else emptyList(),
+            savedChecklistIndexes = if (savePrimary) listOf(outcome.checklistIndex) else emptyList()
+        )
+        val reply = buildString {
+            if (result.summary.isNotBlank()) append(result.summary).append("\n")
+            append(formatReply(findings))
+            if (note.isNotBlank()) append("\n").append(note)
+            append("\nFound ${findings.size} finding${if (findings.size == 1) "" else "s"}. Open the cards or View all (${findings.size}) to save to the report.")
+        }.trim()
+        return DetectResult(reply, batchId, findings.size, offline)
+    }
+
+    suspend fun recordFindingWithAiDetailed(context: Context, text: String, source: String = "voice or text"): RecordResult {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            return RecordResult("No safety or environmental finding detected. Example: safety finding: no helmet; environmental finding: oil leak near drain.")
+        }
+        val res = detectAndPublish(context, clean, source = source, savePrimary = true)
+        if (res.findingCount == 0) return RecordResult(res.reply)
+        return RecordResult(res.reply, res.batchId, res.findingCount)
+    }
+
+    // AI-backed command router for chat and voice. Falls back to offline rules inside the analyzer.
+    suspend fun handleCommandWithAi(context: Context, rawQuery: String): CommandResult? {
+        val query = VoiceGlossary.apply(context, rawQuery).trim()
+        if (query.isBlank()) return null
+        val lower = query.lowercase()
+        SafetyEnvReference.referenceAnswer(query)?.let { return CommandResult(it) }
+        // Exports, report commands, and reference guide commands keep the sync path.
+        if (SafetyReportManager.isReportCommand(query) ||
+            (lower.contains("export") && (lower.contains("environmental") || lower.contains("safety"))) ||
+            lower.contains("so and pco") || lower.contains("so pco guide") ||
+            lower.contains("pco guide") || lower.contains("safety reference guide")
+        ) {
+            return handleCommandDetailed(context, rawQuery)
+        }
+        val isFinding = looksLikeFinding(query) || lower.startsWith("save finding") ||
+            lower.startsWith("record finding") || lower.startsWith("log finding") || lower.startsWith("add finding")
+        if (!isFinding) return handleCommandDetailed(context, rawQuery)
+        val res = recordFindingWithAiDetailed(context, query, source = "voice or text")
+        return CommandResult(res.reply, res.batchId, res.findingCount)
     }
 
     fun recordFinding(context: Context, text: String, source: String = "text"): String =

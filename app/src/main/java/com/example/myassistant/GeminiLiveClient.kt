@@ -734,6 +734,7 @@ class GeminiLiveClient(
         val echoMemory = EchoMemoryGraph.buildPromptBlock(context)
         val emotionRule = EmotionalResonance.promptDirective() + SpeculativeWarmer.promptPrefix()
         val sys = "You are Maple, a friendly Android voice assistant. " +
+            EhsKnowledge.EHS_SYSTEM_PROMPT_SUMMARY + " " +
             "Understand English, Tagalog, and Taglish. Use short, casual spoken replies, one idea at a time. " +
             modeRule + emotionRule + echoMemory +
             "Voice style: ${voice.speakingStyleInstruction} " +

@@ -2447,7 +2447,7 @@ class FloatingAssistantService : Service() {
             return true
         }
         // SAFETY and ENVIRONMENTAL finding detection + one-tap save (text, voice, checklist).
-        SafetyEnvAnalyzer.handleCommandDetailed(this, clean)?.let { result ->
+        SafetyEnvAnalyzer.handleCommandWithAi(this, clean)?.let { result ->
             mainHandler.post {
                 if (!stealth) {
                     showLiveCard(result.reply)
@@ -3283,6 +3283,11 @@ class FloatingAssistantService : Service() {
     private fun runPhotoAnalysis(jpegBytes: ByteArray, question: String, fieldSnap: Boolean = false) {
         if (MaplePower.isStopped(this) || isDestroying) return
         val safety = PhotoAnalyzer.isSafetyQuestion(question)
+        // Route photo safety/EHS inspections through the strict-JSON EHS analyzer.
+        if (question.isBlank() || safety || EhsKnowledge.looksLikeEhsInspection(question)) {
+            runEhsPhotoAnalysis(jpegBytes, question, fieldSnap)
+            return
+        }
         releaseSpeechRecognizer()
         isSleeping = false
         setHudMode(HudMode.THINKING, if (safety) "SAFETY CHECK" else "PHOTO AI")
@@ -3361,6 +3366,63 @@ class FloatingAssistantService : Service() {
                     setHudMode(HudMode.HIDDEN)
                     listenForWakeWord()
                 }, estimateSpeakDelayMs(res.reply))
+            }
+        }
+    }
+
+    // EHS photo inspection: EhsKnowledge AI analyzer with offline fallback, numbered cards, and pop-up.
+    private fun runEhsPhotoAnalysis(jpegBytes: ByteArray, question: String, fieldSnap: Boolean) {
+        if (MaplePower.isStopped(this) || isDestroying) return
+        releaseSpeechRecognizer()
+        isSleeping = false
+        setHudMode(HudMode.THINKING, "EHS INSPECTION")
+        serviceScope.launch(Dispatchers.IO) {
+            val res = SafetyEnvAnalyzer.inspectPhotoDetailed(
+                context = this@FloatingAssistantService,
+                text = question,
+                jpegBytes = jpegBytes,
+                source = "photo",
+                savePrimary = true
+            )
+            if (res.findingCount > 0) {
+                try {
+                    InspectionChecklist.attachPhoto(this@FloatingAssistantService, jpegBytes)
+                } catch (ignored: Exception) {
+                }
+            }
+            val replyText = if (fieldSnap && res.findingCount > 0) {
+                res.reply.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.take(3).joinToString(" ").take(260)
+            } else res.reply
+            mainHandler.post {
+                if (isDestroying) return@post
+                val behavior = MaplePersonaStore.getActiveModeBehavior()
+                if (behavior.muteVoice) {
+                    setHudMode(HudMode.LISTENING, "EHS RESULT")
+                } else {
+                    setHudMode(HudMode.RESPONDING, "EHS FINDING")
+                }
+                if (res.findingCount > 0) {
+                    val alertLines = res.reply.lines().map { it.trim() }.filter { it.isNotBlank() }.take(4)
+                    if (alertLines.isNotEmpty()) {
+                        GuideOverlay.showSafetyAlert(
+                            this@FloatingAssistantService,
+                            "Safety & Env Alert",
+                            alertLines
+                        )
+                    }
+                }
+                if (replyText.isNotBlank()) {
+                    if (!fieldSnap && !behavior.hideMessagePreviews) showLiveCard(replyText, status = false)
+                    OfflineCommandEngine.speak(this@FloatingAssistantService, replyText)
+                }
+                if (res.findingCount > 1 && res.batchId.isNotBlank()) {
+                    SafetyFindingsStore.openPopup(res.batchId)
+                }
+                mainHandler.postDelayed({
+                    if (isDestroying) return@postDelayed
+                    setHudMode(HudMode.HIDDEN)
+                    listenForWakeWord()
+                }, estimateSpeakDelayMs(replyText))
             }
         }
     }

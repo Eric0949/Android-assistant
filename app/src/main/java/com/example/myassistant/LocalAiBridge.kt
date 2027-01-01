@@ -246,6 +246,7 @@ object LocalAiBridge {
     private fun buildLocalSystemPrompt(context: Context, screenContext: String): String {
         val sb = StringBuilder()
         sb.append("You are Maple, a concise offline Android assistant. Reply in 1-2 short sentences. Answer only the user's question. If you do not know, say so. Do not add unrelated facts. ")
+        sb.append(EhsKnowledge.EHS_SYSTEM_PROMPT_SUMMARY).append(' ')
         val behavior = MaplePersonaStore.getActiveModeBehavior()
         sb.append("HUD mode: ").append(AIAvatar.hudMode.label).append(". ")
         if (behavior.hideMessagePreviews) sb.append("Stealth: ultra-brief and discreet. ")
