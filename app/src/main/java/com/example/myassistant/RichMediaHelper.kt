@@ -28,7 +28,8 @@ data class ChatMessageItem(
     val text: String,
     val imageBitmap: Bitmap? = null,
     val links: List<WebLinkCard> = emptyList(),
-    val extraImages: List<Bitmap> = emptyList()
+    val extraImages: List<Bitmap> = emptyList(),
+    val safetyBatchId: String = ""
 )
 
 // Rich media helper

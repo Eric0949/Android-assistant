@@ -2447,11 +2447,14 @@ class FloatingAssistantService : Service() {
             return true
         }
         // SAFETY and ENVIRONMENTAL finding detection + one-tap save (text, voice, checklist).
-        SafetyEnvAnalyzer.handleCommand(this, clean)?.let { msg ->
+        SafetyEnvAnalyzer.handleCommandDetailed(this, clean)?.let { result ->
             mainHandler.post {
                 if (!stealth) {
-                    showLiveCard(msg)
-                    if (!AIAvatar.silentMode) AIAvatar.speak(msg, this@FloatingAssistantService)
+                    showLiveCard(result.reply)
+                    if (!AIAvatar.silentMode) AIAvatar.speak(result.reply, this@FloatingAssistantService)
+                    if (result.findingCount > 1 && result.batchId.isNotBlank()) {
+                        SafetyFindingsStore.openPopup(result.batchId)
+                    }
                 }
                 if (!liveSessionActive && !isStandby && !isSleeping) {
                     mainHandler.postDelayed({ listenForWakeWord() }, 1400L)
@@ -3303,11 +3306,21 @@ class FloatingAssistantService : Service() {
             // Every successful safety scan goes into the live safety log automatically.
             if (res.ok && res.isSafetyInspection && res.reply.isNotBlank()) {
                 try {
-                    SafetyReportManager.recordScan(
+                    val saved = SafetyReportManager.recordScan(
                         context = this@FloatingAssistantService,
                         reply = res.reply,
                         photoBytes = jpegBytes
                     )
+                    val parsed = SafetyEnvAnalyzer.parseFindings(res.reply)
+                    if (parsed.isNotEmpty()) {
+                        val batchId = SafetyFindingsStore.publish(
+                            findings = parsed,
+                            savedReportIds = listOf(saved?.id)
+                        )
+                        if (parsed.size > 1) {
+                            mainHandler.post { SafetyFindingsStore.openPopup(batchId) }
+                        }
+                    }
                     // Attach the next field snap to the open checklist item.
                     InspectionChecklist.attachPhoto(this@FloatingAssistantService, jpegBytes)
                 } catch (ignored: Exception) {

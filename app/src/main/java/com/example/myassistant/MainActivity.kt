@@ -1159,6 +1159,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             onDismiss = { showVoiceEnrollDialog = false }
                         )
                     }
+                    SafetyFindingsDialog()
                 }
             }
         }
@@ -1200,10 +1201,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         bitmap: Bitmap? = null,
         links: List<WebLinkCard> = emptyList(),
         silent: Boolean = false,
-        images: List<Bitmap> = emptyList()
+        images: List<Bitmap> = emptyList(),
+        safetyBatchId: String = ""
     ) {
         if (silent) return
-        ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links, images = images)
+        ChatUiBridge.addAssistant(text, bitmap = bitmap, links = links, images = images, safetyBatchId = safetyBatchId)
         if (speakReplies && text.isNotBlank()) {
             ChatUiBridge.setResponding(true)
             tts.setPitch(voiceStyle.playbackPitch)
@@ -1352,11 +1354,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 RichMediaHelper.isVideoGenerationPrompt(command)
             if (!wantsMedia && currentPhoto == null) {
                 // Built-in SO1-SO4 / PCO guide, SAFETY and ENVIRONMENTAL finding detection + one-tap save.
-                val safetyEnvReply = SafetyEnvAnalyzer.handleCommand(this@MainActivity, command)
-                if (safetyEnvReply != null) {
+                val safetyEnv = SafetyEnvAnalyzer.handleCommandDetailed(this@MainActivity, command)
+                if (safetyEnv != null) {
                     isGenerating = false
                     ChatUiBridge.updateStatus("")
-                    appendAssistantMessage(safetyEnvReply, silent = stealth)
+                    appendAssistantMessage(safetyEnv.reply, silent = stealth, safetyBatchId = safetyEnv.batchId)
+                    if (!stealth && safetyEnv.findingCount > 1 && safetyEnv.batchId.isNotBlank()) {
+                        SafetyFindingsStore.openPopup(safetyEnv.batchId)
+                    }
                     return@launch
                 }
                 val reflexReply = DualBrainRouter.tryReflex(this@MainActivity, command)
@@ -2408,6 +2413,176 @@ private fun WaveCustomizeDialog(
 }
 
 @Composable
+private fun SafetyFindingInlineCard(
+    card: SafetyFindingsStore.Card,
+    onSave: (() -> Unit)? = null
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "#${card.number} of ${card.total} | ${card.category}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = card.severity,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = safetySeverityColor(card.severity)
+                )
+            }
+            Text(
+                text = card.finding,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (card.regulation.isNotBlank()) {
+                Text(
+                    text = "Law: ${card.regulation}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (card.impact.isNotBlank()) {
+                Text(
+                    text = "Impact: ${card.impact}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (card.correctiveAction.isNotBlank()) {
+                Text(
+                    text = "Fix: ${card.correctiveAction}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (card.saved || onSave != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (card.saved) {
+                        Text(
+                            text = card.savedLabel.ifBlank { "Saved" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else if (onSave != null) {
+                        TextButton(
+                            onClick = onSave,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Save to report", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun safetySeverityColor(severity: String): Color = when (severity.uppercase()) {
+    SafetyReportManager.SEVERITY_CRITICAL -> Color(0xFFFF453A)
+    SafetyReportManager.SEVERITY_HIGH -> Color(0xFFFF9F0A)
+    SafetyReportManager.SEVERITY_MEDIUM -> Color(0xFFFFD60A)
+    else -> Color(0xFF64D2FF)
+}
+
+@Composable
+private fun SafetyFindingsDialog() {
+    if (!SafetyFindingsStore.popupVisible) return
+    val ctx = LocalContext.current
+    val batchId = SafetyFindingsStore.activeBatchId
+    val cards = SafetyFindingsStore.cardsFor(batchId)
+    val filter = SafetyFindingsStore.popupFilter
+    val filtered = if (filter == "ALL") cards else cards.filter { it.category.equals(filter, true) }
+    val savedCount = cards.count { it.saved }
+    var notice by remember(batchId) { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = { SafetyFindingsStore.closePopup() },
+        title = { Text("Findings (${cards.size})") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "ALL" to "All",
+                        SafetyEnvReference.CATEGORY_SAFETY to "Safety",
+                        SafetyEnvReference.CATEGORY_ENVIRONMENTAL to "Environmental"
+                    ).forEach { (key, label) ->
+                        val selected = filter == key
+                        val padding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        if (selected) {
+                            Button(onClick = { SafetyFindingsStore.setFilter(key) }, contentPadding = padding) {
+                                Text(label, style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else {
+                            OutlinedButton(onClick = { SafetyFindingsStore.setFilter(key) }, contentPadding = padding) {
+                                Text(label, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = "$savedCount of ${cards.size} saved",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (filtered.isEmpty()) {
+                        Text("No findings for this category.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    filtered.forEach { card ->
+                        SafetyFindingInlineCard(
+                            card = card,
+                            onSave = { notice = SafetyFindingsStore.saveCard(ctx, card.id) }
+                        )
+                    }
+                }
+                if (notice.isNotBlank()) {
+                    Text(
+                        text = notice,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { notice = SafetyFindingsStore.saveAll(ctx, batchId) },
+                enabled = cards.any { !it.saved }
+            ) {
+                Text(if (cards.any { !it.saved }) "Save all to report" else "All saved")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { SafetyFindingsStore.closePopup() }) { Text("Close") }
+        }
+    )
+}
+
+@Composable
 private fun StarterChip(text: String, accentColor: Color, onClick: (String) -> Unit) {
     Surface(
         modifier = Modifier
@@ -2439,6 +2614,9 @@ private fun ChatBubbleRow(
         cm?.setPrimaryClip(ClipData.newPlainText("Maple reply", item.text))
         Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
     }
+    val findingCards = if (!item.isUser && item.safetyBatchId.isNotBlank()) {
+        SafetyFindingsStore.cardsFor(item.safetyBatchId)
+    } else emptyList()
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (item.isUser) Arrangement.End else Arrangement.Start
@@ -2455,12 +2633,33 @@ private fun ChatBubbleRow(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SelectionContainer {
+                if (findingCards.isNotEmpty()) {
                     Text(
-                        text = item.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        text = "Safety & Environmental findings",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = primaryColor
                     )
+                    findingCards.forEach { card ->
+                        SafetyFindingInlineCard(
+                            card = card,
+                            onSave = { SafetyFindingsStore.saveCard(ctx, card.id) }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { SafetyFindingsStore.openPopup(item.safetyBatchId) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("View all in pop-up", style = MaterialTheme.typography.labelSmall)
+                    }
+                } else {
+                    SelectionContainer {
+                        Text(
+                            text = item.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
                 if (!item.isUser && item.text.isNotBlank()) {
                     Row(
@@ -3026,9 +3225,15 @@ private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
     var input by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf("") }
     var showGuide by remember { mutableStateOf(false) }
+    val revision = SafetyFindingsStore.revision
     fun refresh() {
         items = InspectionChecklist.items(ctx, categoryFilter)
     }
+    LaunchedEffect(revision, categoryFilter) {
+        items = InspectionChecklist.items(ctx, categoryFilter)
+    }
+    val latestBatchId = SafetyFindingsStore.latestDetectionBatchId
+    val latestCards = SafetyFindingsStore.cardsFor(latestBatchId)
     if (showGuide) {
         AlertDialog(
             onDismissRequest = { showGuide = false },
@@ -3066,10 +3271,13 @@ private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
                             if (q.isBlank()) {
                                 notice = "Type a safety or environmental finding first."
                             } else {
-                                val reply = SafetyEnvAnalyzer.recordFinding(ctx, q, source = "tab")
-                                notice = reply.take(500)
+                                val res = SafetyEnvAnalyzer.recordFindingDetailed(ctx, q, source = "tab")
+                                notice = res.reply.take(500)
                                 input = ""
                                 refresh()
+                                if (res.findingCount > 1 && res.batchId.isNotBlank()) {
+                                    SafetyFindingsStore.openPopup(res.batchId)
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -3094,10 +3302,45 @@ private fun InspectionChecklistDialog(onDismiss: () -> Unit) {
                 if (notice.isNotBlank()) {
                     Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (latestCards.isNotEmpty()) "Latest detection (${latestCards.size})" else "Checklist (${items.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val opened = if (latestCards.isNotEmpty() && latestBatchId.isNotBlank()) {
+                                SafetyFindingsStore.openPopup(latestBatchId)
+                                true
+                            } else if (items.isNotEmpty()) {
+                                SafetyFindingsStore.openChecklistPopup(ctx)
+                            } else false
+                            if (!opened) notice = "No findings to show yet."
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) { Text("View all in pop-up", style = MaterialTheme.typography.labelSmall) }
+                }
                 Column(
-                    modifier = Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
+                    modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (latestCards.isNotEmpty()) {
+                        latestCards.forEach { card ->
+                            SafetyFindingInlineCard(
+                                card = card,
+                                onSave = {
+                                    notice = SafetyFindingsStore.saveCard(ctx, card.id)
+                                    refresh()
+                                }
+                            )
+                        }
+                        Text("Checklist", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
                     if (items.isEmpty()) {
                         Text("No findings for this category yet.", style = MaterialTheme.typography.bodySmall)
                     }

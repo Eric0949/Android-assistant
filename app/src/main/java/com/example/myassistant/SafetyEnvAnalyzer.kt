@@ -34,6 +34,23 @@ object SafetyEnvAnalyzer {
         val primary: EnvFinding? get() = findings.firstOrNull()
     }
 
+    data class SaveOutcome(
+        val reportId: Long?,
+        val checklistIndex: Int?
+    )
+
+    data class RecordResult(
+        val reply: String,
+        val batchId: String = "",
+        val findingCount: Int = 0
+    )
+
+    data class CommandResult(
+        val reply: String,
+        val batchId: String = "",
+        val findingCount: Int = 0
+    )
+
     private val SAFETY = SafetyEnvReference.CATEGORY_SAFETY
     private val ENV = SafetyEnvReference.CATEGORY_ENVIRONMENTAL
 
@@ -300,6 +317,50 @@ object SafetyEnvAnalyzer {
         return Analysis(findings, formatReply(findings))
     }
 
+    // Parses one or more formatted finding blocks from an AI photo reply.
+    fun parseFindings(reply: String): List<EnvFinding> {
+        val raw = reply.trim()
+        if (raw.isEmpty()) return emptyList()
+        val blocks = raw.split(Regex("(?m)(?=^\\s*Category\\s*:)"))
+            .map { it.trim() }
+            .filter { it.contains("Finding:", true) && it.contains("Severity:", true) }
+        if (blocks.isEmpty()) return emptyList()
+        return blocks.mapNotNull { block ->
+            var category = ""
+            var finding = ""
+            var severity = ""
+            var regulation = ""
+            var impact = ""
+            var corrective = ""
+            for (line in block.lines()) {
+                val clean = line.trim().trimStart('-', '*', '•').trim()
+                if (clean.isEmpty() || !clean.contains(':')) continue
+                val lower = clean.lowercase()
+                when {
+                    lower.startsWith("category") -> category = clean.substringAfter(':').trim()
+                    lower.startsWith("finding") -> finding = clean.substringAfter(':').trim()
+                    lower.startsWith("severity") -> severity = clean.substringAfter(':').trim()
+                    lower.startsWith("regulation") || lower.startsWith("law reference") ->
+                        regulation = clean.substringAfter(':').trim()
+                    lower.startsWith("hazard/impact") || lower.startsWith("impact") ||
+                        lower.startsWith("risk") -> impact = clean.substringAfter(':').trim()
+                    lower.startsWith("corrective") || lower.startsWith("action") ->
+                        corrective = clean.substringAfter(':').trim()
+                }
+            }
+            if (finding.isBlank()) return@mapNotNull null
+            EnvFinding(
+                category = if (category == ENV || category.contains("ENV", true)) ENV else SAFETY,
+                finding = finding,
+                severity = SafetyReportManager.normalizeSeverity(severity)
+                    .ifBlank { SafetyReportManager.SEVERITY_MEDIUM },
+                regulation = regulation,
+                impact = impact.ifBlank { "Verify on site." },
+                correctiveAction = corrective.ifBlank { "Document the finding and correct the cause." }
+            )
+        }
+    }
+
     fun formatReply(findings: List<EnvFinding>): String {
         if (findings.isEmpty()) return ""
         return buildString {
@@ -382,14 +443,10 @@ object SafetyEnvAnalyzer {
         }
     }
 
-    // One-tap save: analyze text, add to the inspection report and checklist, return a readable reply.
-    fun recordFinding(context: Context, text: String, source: String = "text"): String {
-        val analysis = analyze(text)
-        val finding = analysis.primary
-        if (finding == null) {
-            return "No safety or environmental finding detected. Example: safety finding: no helmet in welding area; environmental finding: oil spill near drain."
-        }
-        val reply = formatReply(analysis.findings)
+    // Saves one finding as a new report row and checklist item. Each call inserts
+    // a new row, so batch saves never overwrite earlier findings.
+    fun saveFinding(context: Context, finding: EnvFinding): SaveOutcome {
+        val reply = formatReply(listOf(finding))
         val saved = try {
             SafetyReportManager.recordScan(
                 context = context,
@@ -400,35 +457,59 @@ object SafetyEnvAnalyzer {
         } catch (ignored: Exception) {
             null
         }
-        try {
+        val item = try {
             InspectionChecklist.addFromAnalysis(context, finding)
         } catch (ignored: Exception) {
+            null
         }
+        return SaveOutcome(saved?.id, item?.index)
+    }
+
+    // One-tap save: analyze text, save the primary finding, publish all detected
+    // findings as numbered cards, and return a readable reply.
+    fun recordFindingDetailed(context: Context, text: String, source: String = "text"): RecordResult {
+        val analysis = analyze(text)
+        val finding = analysis.primary
+        if (finding == null) {
+            return RecordResult("No safety or environmental finding detected. Example: safety finding: no helmet in welding area; environmental finding: oil spill near drain.")
+        }
+        val reply = formatReply(analysis.findings)
+        val outcome = saveFinding(context, finding)
+        val batchId = SafetyFindingsStore.publish(
+            findings = analysis.findings,
+            savedReportIds = listOf(outcome.reportId),
+            savedChecklistIndexes = listOf(outcome.checklistIndex)
+        )
         val extra = analysis.findings.drop(1).joinToString("; ") { it.finding }
-        val idText = if (saved != null) "Saved to inspection report #${saved.id}." else "Saved to inspection checklist."
-        return buildString {
+        val idText = if (outcome.reportId != null) "Saved to inspection report #${outcome.reportId}."
+            else "Saved to inspection checklist."
+        val replyText = buildString {
             append(reply)
             if (extra.isNotBlank()) append("\nOther findings: $extra")
             append("\n")
             append(idText)
             append(" Source: $source. Say export safety report for the PDF, or open Safety & Env Checklist to filter by category.")
         }
+        return RecordResult(replyText, batchId, analysis.findings.size)
     }
 
+    fun recordFinding(context: Context, text: String, source: String = "text"): String =
+        recordFindingDetailed(context, text, source).reply
+
     // Text/voice command router: SO/PCO reference, findings, category export, one-tap save.
-    fun handleCommand(context: Context, rawQuery: String): String? {
+    fun handleCommandDetailed(context: Context, rawQuery: String): CommandResult? {
         val query = VoiceGlossary.apply(context, rawQuery).trim()
         if (query.isBlank()) return null
         val lower = query.lowercase()
 
-        SafetyEnvReference.referenceAnswer(query)?.let { return it }
+        SafetyEnvReference.referenceAnswer(query)?.let { return CommandResult(it) }
 
         // Reference guide command: "open so and pco guide", "pco duties", "ra 11058".
         if (lower.contains("so and pco") || lower.contains("so & pco") || lower.contains("so pco guide") ||
             lower.contains("pco guide") || lower.contains("safety officer guide") ||
             lower.contains("safety and env reference") || lower == "safety reference guide"
         ) {
-            return SafetyEnvReference.guideText()
+            return CommandResult(SafetyEnvReference.guideText())
         }
 
         // Category export commands: "export environmental findings", "safety csv".
@@ -439,18 +520,22 @@ object SafetyEnvAnalyzer {
             val dateKey = SafetyReportManager.todayKey()
             if (lower.contains("csv")) {
                 val file = SafetyReportManager.exportCsv(context, dateKey, category)
-                return if (file != null) "$category CSV saved: ${file.name}" else "I could not save the $category CSV."
+                return CommandResult(if (file != null) "$category CSV saved: ${file.name}" else "I could not save the $category CSV.")
             }
             val file = SafetyReportManager.exportDailyPdf(context, dateKey, category)
-            return if (file != null) "$category PDF saved: ${file.name}" else "I could not save the $category PDF."
+            return CommandResult(if (file != null) "$category PDF saved: ${file.name}" else "I could not save the $category PDF.")
         }
 
         // "save finding ..." / "safety finding ..." / "environmental finding ..."
         if (looksLikeFinding(query) || lower.startsWith("save finding") || lower.startsWith("record finding") ||
             lower.startsWith("log finding") || lower.startsWith("add finding")
         ) {
-            return recordFinding(context, query, source = "voice or text")
+            val res = recordFindingDetailed(context, query, source = "voice or text")
+            return CommandResult(res.reply, res.batchId, res.findingCount)
         }
         return null
     }
+
+    fun handleCommand(context: Context, rawQuery: String): String? =
+        handleCommandDetailed(context, rawQuery)?.reply
 }

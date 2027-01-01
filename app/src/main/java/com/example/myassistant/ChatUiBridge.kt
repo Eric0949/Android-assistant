@@ -61,7 +61,8 @@ object ChatUiBridge {
         text: String,
         bitmap: Bitmap? = null,
         links: List<WebLinkCard> = emptyList(),
-        images: List<Bitmap> = emptyList()
+        images: List<Bitmap> = emptyList(),
+        safetyBatchId: String = ""
     ) {
         val clean = text.trim()
         if (clean.isEmpty() && bitmap == null && links.isEmpty() && images.isEmpty()) return
@@ -73,7 +74,8 @@ object ChatUiBridge {
                     text = clean,
                     imageBitmap = bitmap,
                     links = links,
-                    extraImages = images
+                    extraImages = images,
+                    safetyBatchId = safetyBatchId
                 )
             )
             if (clean.isNotEmpty()) {
@@ -117,7 +119,8 @@ object ChatUiBridge {
         text: String,
         bitmap: Bitmap? = null,
         links: List<WebLinkCard> = emptyList(),
-        images: List<Bitmap> = emptyList()
+        images: List<Bitmap> = emptyList(),
+        safetyBatchId: String = ""
     ) {
         val clean = text.trim()
         mainHandler.post {
@@ -130,14 +133,15 @@ object ChatUiBridge {
                     text = finalText,
                     imageBitmap = bitmap,
                     links = links,
-                    extraImages = images
+                    extraImages = images,
+                    safetyBatchId = safetyBatchId.ifBlank { messages[idx].safetyBatchId }
                 )
                 if (finalText.isNotEmpty()) {
                     lastAssistantText = finalText
                     liveAssistantListener?.invoke(finalText, links)
                 }
             } else {
-                addAssistant(text, bitmap = bitmap, links = links, images = images)
+                addAssistant(text, bitmap = bitmap, links = links, images = images, safetyBatchId = safetyBatchId)
             }
         }
     }
