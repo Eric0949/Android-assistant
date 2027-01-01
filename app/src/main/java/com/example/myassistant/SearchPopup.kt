@@ -110,6 +110,7 @@ object SearchPopup {
     private var placesDots: LinearLayout? = null
     private var placesDirectionsButton: TextView? = null
     private var placesTitleLabel: TextView? = null
+    private var placesCounter: TextView? = null
     private var currentPlaces: List<PlaceChoice> = emptyList()
     private var placesImageJobs: MutableList<Job> = mutableListOf()
 
@@ -707,6 +708,7 @@ object SearchPopup {
         placesCard?.visibility = View.VISIBLE
         currentPlaces = places
         placesTitleLabel?.text = title.uppercase()
+        placesCounter?.text = "(1/${places.size.coerceAtLeast(1)})"
 
         val pager = placesPager ?: return
         val cardWidthPx = pager.cardWidthPx
@@ -717,7 +719,10 @@ object SearchPopup {
             val place = currentPlaces.getOrNull(pager.currentIndex) ?: return@setOnClickListener
             openDirections(ctx, place)
         }
-        pager.onIndexChanged = { idx -> buildDots(ctx, places.size, idx) }
+        pager.onIndexChanged = { idx ->
+            buildDots(ctx, places.size, idx)
+            placesCounter?.text = "(${idx + 1}/${places.size})"
+        }
 
         // Load each place photo off the main thread. When a place has no photo,
         // or the photo fails to load, show a map of its location instead.
@@ -1013,6 +1018,17 @@ object SearchPopup {
             )
         )
 
+        val counter = TextView(ctx).apply {
+            setTextColor(Color.parseColor("#AEB3C0"))
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(ctx, 8), 0, 0)
+            text = "(1/1)"
+        }
+        placesCounter = counter
+        card.addView(counter)
+
         val dotsRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -1062,15 +1078,56 @@ object SearchPopup {
         var onIndexChanged: ((Int) -> Unit)? = null
 
         init {
+            clipChildren = true
+            clipToPadding = true
             addView(track, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         }
 
         fun setCards(views: List<View>) {
             track.removeAllViews()
             cardCount = views.size
-            views.forEach { v -> track.addView(v) }
+            val totalWidth = cardWidthPx * cardCount.coerceAtLeast(1)
+            // The track must be wider than the FrameLayout. Force its full
+            // width so the parent does not clamp the 2nd and 3rd cards to zero.
+            track.layoutParams = LayoutParams(totalWidth, LayoutParams.WRAP_CONTENT)
+            views.forEach { v ->
+                val lp = v.layoutParams as? LinearLayout.LayoutParams
+                    ?: LinearLayout.LayoutParams(cardWidthPx, LinearLayout.LayoutParams.WRAP_CONTENT)
+                lp.width = cardWidthPx
+                lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
+                v.layoutParams = lp
+                track.addView(v)
+            }
             currentIndex = 0
             track.translationX = 0f
+            requestLayout()
+            invalidate()
+            post {
+                requestLayout()
+                invalidate()
+            }
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val trackWidth = cardWidthPx * cardCount.coerceAtLeast(1)
+            val heightMode = MeasureSpec.getMode(heightMeasureSpec)
+            val trackHeightSpec = if (heightMode == MeasureSpec.UNSPECIFIED) {
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            } else {
+                MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(heightMeasureSpec), MeasureSpec.AT_MOST)
+            }
+            track.measure(
+                MeasureSpec.makeMeasureSpec(trackWidth, MeasureSpec.EXACTLY),
+                trackHeightSpec
+            )
+            setMeasuredDimension(
+                resolveSize(MeasureSpec.getSize(widthMeasureSpec), widthMeasureSpec),
+                resolveSize(track.measuredHeight, heightMeasureSpec)
+            )
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            track.layout(0, 0, track.measuredWidth, track.measuredHeight)
         }
 
         private fun goTo(newIndex: Int) {
@@ -1190,6 +1247,7 @@ object SearchPopup {
         placesDots = null
         placesDirectionsButton = null
         placesTitleLabel = null
+        placesCounter = null
         currentPlaces = emptyList()
     }
 

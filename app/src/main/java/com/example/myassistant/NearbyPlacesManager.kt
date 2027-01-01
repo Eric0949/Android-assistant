@@ -419,7 +419,6 @@ $union
                 val tags = e.optJSONObject("tags") ?: continue
                 val name = tags.optString("name").trim()
                 if (name.isEmpty()) continue
-                if (!seen.add(name.lowercase())) continue
                 val (plat, plon) = when {
                     e.has("lat") -> e.optDouble("lat") to e.optDouble("lon")
                     e.optJSONObject("center") != null -> {
@@ -428,6 +427,10 @@ $union
                     }
                     else -> continue
                 }
+                // Keep nearby branches of the same chain. Drop only duplicates
+                // with the same name and rounded coordinates (about 11 meters).
+                val coordKey = "${(plat * 10000).roundToInt()}|${(plon * 10000).roundToInt()}"
+                if (!seen.add("${name.lowercase()}|$coordKey")) continue
                 val cuisine = tags.optString("cuisine").trim()
                 val address = buildString {
                     val street = tags.optString("addr:street").trim()
